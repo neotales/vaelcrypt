@@ -471,17 +471,31 @@ Other deployment platforms are unconfirmed; a matching OS image or
 a successful build in a VM or container is not evidence of certificate coverage.
 
 Before considering production use, verify certificate applicability for the
-exact host and configuration, including processor algorithm acceleration (PAA)
-and the certificate's caveat on externally loaded keys. Record a clean,
-unmodified §11.1 build, source and artifact hashes, and static linkage in the
-final binary. On that host, verify module identity, integrity and self-tests,
-the actual policy-specified entropy path, and an affirmative approved-service
-indicator for each cryptographic operation. Require passing positive and
-negative end-to-end tests, including no output publication on failure, and
-independent review of the format and key lifecycle. The certificate covers the
-module in approved mode, not Vaelcrypt, its formats, or its builds as a whole.
+exact host and configuration, including processor algorithm acceleration (PAA).
+[CMVP #5596][cmvp-5596] applies to the module only when it operates in approved
+mode and is installed, initialized, and configured as specified in §11.1 of the
+[module security policy][policy-5596]. The certificate gives no assurance of
+minimum security for externally loaded sensitive security parameters (including
+keys) or for parameters established using them.
+
+Record a clean §11.1 build from unmodified policy source, source and artifact
+hashes, and static linkage in the final binary. On that host, verify module
+identity, integrity and self-tests, the actual policy-specified entropy path,
+and an affirmative approved-service indicator for each cryptographic operation.
+Require passing positive and negative end-to-end tests, including no output
+publication on failure, and independent review of the format and key lifecycle.
+
+**Open AES-GCM IV question:** [Policy §2.7][policy-5596] (Scenario 2) says the
+internally generated IV is not output to the calling application, while the
+[pinned AWS-LC API header][awslc-aead-5596] documents that
+`EVP_aead_aes_256_gcm_randnonce()` appends the nonce to the tag. Before
+considering deployment, resolve with the vendor or assessor whether returning
+it in the combined output satisfies the policy. A positive service indicator
+does not resolve this question. The certificate does not validate Vaelcrypt,
+its formats, or its builds as a whole.
 
 [age-spec]: https://c2sp.org/age@v1.1.0
+[awslc-aead-5596]: https://github.com/aws/aws-lc/blob/1276fc7d9cd0f509000294e9657914c3a23e65d2/include/openssl/aead.h#L159-L164
 [cmvp-5596]: https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596
 [policy-5596]: https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf
 
