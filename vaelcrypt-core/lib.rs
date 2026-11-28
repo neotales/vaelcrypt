@@ -34,6 +34,7 @@ mod keybook;
 mod native_archive;
 mod remote;
 mod sender;
+mod zip_export;
 
 pub use age::{Callbacks, NoCallbacks, secrecy::SecretString};
 pub use archive::encrypt_bundle;
@@ -46,6 +47,7 @@ pub use keybook::{Contact, Keybook, Member, PinUpdate};
 pub use native_archive::{create_archive, extract_archive};
 pub use remote::{FetchedKeys, RemoteSource, fetch_keys};
 pub use sender::SenderSettings;
+pub use zip_export::{ZipPasswordDelivery, create_encrypted_zip};
 
 /// Failures returned by the shared core. Messages do not echo user input or secrets.
 #[derive(Debug, thiserror::Error)]
@@ -130,6 +132,36 @@ pub enum Error {
     /// Extraction could not finish due to invalid data, late authentication, or input I/O.
     #[error("could not verify the archive (invalid or incomplete stream, or input I/O failure)")]
     ArchiveStream,
+    /// Encrypted ZIP creation is not supported on this platform.
+    #[error("encrypted ZIP creation requires Linux")]
+    ZipUnsupported,
+    /// Invalid ZIP member selection, name collision, or detected source change.
+    #[error("ZIP requires stable regular files with distinct portable basenames")]
+    ZipInput,
+    /// The ZIP destination parent could not be opened safely.
+    #[error(
+        "ZIP output needs an existing owner-controlled parent without symlinks, on a supported local Linux filesystem with procfs"
+    )]
+    ZipDestination,
+    /// ZIP writer could not start or finalize the stream.
+    #[error("ZIP encoding failed")]
+    ZipEncoding,
+    /// The OS could not produce a random ZIP password.
+    #[error("could not generate a ZIP password")]
+    ZipRandom,
+    /// The explicit plaintext channel was unavailable or failed before publication.
+    #[error(
+        "ZIP password handoff requires a working foreground controlling terminal; nothing was published"
+    )]
+    ZipPasswordHandoff,
+    /// The bundle is visible, but syncing the destination parent failed.
+    #[error(
+        "ZIP bundle was published, but its durability is uncertain; check the output before retrying"
+    )]
+    ZipPublishedNotSynced,
+    /// ZIP extraction or decryption was requested through the ZIP command.
+    #[error("ZIP extraction is disabled; no archive was opened")]
+    ZipExtractionDisabled,
     /// A trust mutation was requested without a terminal to present the diff.
     #[error("forge import and refresh require an interactive terminal")]
     ConfirmationTerminal,

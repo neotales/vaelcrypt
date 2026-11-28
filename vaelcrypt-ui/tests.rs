@@ -321,6 +321,38 @@ fn cleanup_warning_keeps_original_parent_after_retarget_and_success_until_acknow
 
 #[cfg(target_os = "linux")]
 #[test]
+fn zip_export_requires_recipients_and_has_no_decrypt_mode() {
+    use crate::model::Credential;
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("file.txt");
+    let folder = temp.path().join("folder");
+    fs::write(&input, b"synthetic fixture").unwrap();
+    fs::create_dir(&folder).unwrap();
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    click(&mut rt, "zip-mode");
+    assert!(rt.state.zip_export);
+    assert!(rt.state.credential == Credential::Identity);
+    assert!(rt.find("passphrase-mode").is_none());
+    assert!(rt.find("add-folder").is_none());
+    let target = rt.find("source-drop");
+    rt.drop_files(vec![input, folder], target);
+    rt.frame(0.02);
+    assert_eq!(rt.state.pending(), 1);
+    assert_eq!(
+        rt.state.archive_destination(),
+        temp.path().join("zip-delivery")
+    );
+    assert!(!rt.state.archive_destination().exists());
+    click(&mut rt, "start");
+    assert!(matches!(rt.state.phase, Phase::Error(_)));
+    click(&mut rt, "decrypt-mode");
+    assert!(!rt.state.zip_export);
+    assert!(rt.find("zip-mode").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cached_keys_cover_retries_but_not_new_queue_entries() {
     let dir = tempfile::tempdir().unwrap();
     let one = dir.path().join("one");

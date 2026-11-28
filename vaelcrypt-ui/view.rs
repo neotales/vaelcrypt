@@ -74,11 +74,15 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
     let p = &Palette::new(s.light);
     let enabled = s.editable();
     let is_encrypt = s.mode == Mode::Encrypt;
-    let action = match (is_encrypt, s.archive) {
-        (true, false) => "Encrypt queue",
-        (false, false) => "Decrypt queue",
-        (true, true) => "Create archive",
-        (false, true) => "Extract queue",
+    let action = if s.zip_export {
+        "Create encrypted ZIP"
+    } else {
+        match (is_encrypt, s.archive) {
+            (true, false) => "Encrypt queue",
+            (false, false) => "Decrypt queue",
+            (true, true) => "Create archive",
+            (false, true) => "Extract queue",
+        }
     };
     let header = row()
         .w_full()
@@ -210,6 +214,18 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             .role("checkbox")
             .checked(s.archive),
         )
+        .children((is_encrypt && cfg!(target_os = "linux")).then(|| {
+            button(
+                p,
+                "zip-mode",
+                "ZIP export",
+                s.zip_export,
+                enabled,
+                State::toggle_zip_export,
+            )
+            .role("checkbox")
+            .checked(s.zip_export)
+        }))
         .child(ink(
             if is_encrypt {
                 "MODE  /  ENCRYPT"
@@ -235,7 +251,9 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 .min_w(0.0)
                 .gap(4.0)
                 .child(ink(
-                    if s.packing() {
+                    if s.zip_export {
+                        "03  /  ZIP BUNDLE DIRECTORY"
+                    } else if s.packing() {
                         "03  /  ARCHIVE OUTPUT"
                     } else {
                         "03  /  OUTPUT FOLDER"
@@ -316,13 +334,15 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             .children((!s.cleanup_parents.is_empty()).then(|| cleanup_notices(s, p)))
             .child(mode)
             .children(s.queue.iter().any(|entry| entry.result.is_some() || entry.destination_override.is_some()).then(|| {
-                ink("Switching operation or archive mode clears results and custom output paths, but leaves saved files in place.", BODY, p.quiet).wrap()
+                ink("Switching operation or archive format clears results and custom output paths, but leaves saved files in place.", BODY, p.quiet).wrap()
             }))
             .child(source)
             .child(credential)
             .child(destination)
-            .children((!is_encrypt || s.archive).then(|| ink(
-                if s.packing() {
+            .children((!is_encrypt || s.packing()).then(|| ink(
+                if s.zip_export {
+                    "Creates archive.zip and an age-encrypted password.age together. ZIP metadata is visible and not authenticated by the ZIP. The envelope does not identify the sender. ZIP extraction is not supported."
+                } else if s.packing() {
                     "Packs pending files and folders into one binary age archive. Keep sources unchanged and save outside the selected folders."
                 } else if s.archive && cfg!(target_os = "linux") {
                     "Extraction writes named plaintext staging in the shown output’s parent. Use a private parent (mode 0700) with no symlinks or group/other-writable ancestors. An interruption or cleanup error can leave plaintext behind. Check that parent for owner-only .vaelcrypt-stage-* leftovers once no extraction is running."
@@ -605,9 +625,9 @@ fn queue(s: &State, p: &Palette) -> El {
                     p.accent,
                 ))
                 .child(ink(
-                    if s.packing() && s.over {
+                    if s.accepts_folders() && s.over {
                         "Release to queue files and folders"
-                    } else if s.packing() {
+                    } else if s.accepts_folders() {
                         "Drop files and folders to queue them"
                     } else if s.over {
                         "Release to add files"
@@ -634,7 +654,7 @@ fn queue(s: &State, p: &Palette) -> El {
             enabled,
             State::pick_sources,
         ))
-        .children(s.packing().then(|| {
+        .children(s.accepts_folders().then(|| {
             button(
                 p,
                 "add-folder",
@@ -656,7 +676,7 @@ fn queue(s: &State, p: &Palette) -> El {
         for (index, entry) in s.queue.iter().enumerate() {
             let id = entry.id;
             let name = name_or(Some(&entry.source), "Selected file");
-            let working = matches!(s.phase, Phase::Working { index: active, .. } if active == index || (s.packing() && entry.result != Some(Ok(()))));
+            let working = matches!(s.phase, Phase::Working { index: active, .. } if active == index || (s.packing() && entry.saved_to.is_none()));
             let (detail, color) = match &entry.result {
                 _ if working => ("Working…", p.accent),
                 None => ("Queued", p.quiet),
@@ -675,10 +695,10 @@ fn queue(s: &State, p: &Palette) -> El {
                 format!("output-{id}"),
                 "Output…",
                 false,
-                enabled && entry.result != Some(Ok(())),
+                enabled && entry.saved_to.is_none(),
             )
             .label(format!("Choose output for {name}"));
-            let rename = if enabled && entry.result != Some(Ok(())) {
+            let rename = if enabled && entry.saved_to.is_none() {
                 rename.on_press_tx(move |s: &mut State, tx| s.pick_entry_output(id, tx))
             } else {
                 rename
@@ -757,34 +777,38 @@ fn queue(s: &State, p: &Palette) -> El {
 fn credentials(s: &State, p: &Palette) -> El {
     let enabled = s.editable();
     let is_passphrase = s.credential == Credential::Passphrase;
-    let switch = row()
-        .items_center()
-        .justify_between()
-        .child(ink("02  /  CREDENTIAL", MICRO, p.accent))
-        .child(
-            row()
-                .key("credential-group")
-                .focus_group()
-                .role("radiogroup")
-                .label("Credential method")
-                .gap(6.0)
-                .child(choice(
-                    p,
-                    "passphrase-mode",
-                    "Passphrase",
-                    is_passphrase,
-                    enabled,
-                    |s, _| s.set_credential(Credential::Passphrase),
-                ))
-                .child(choice(
-                    p,
-                    "key-mode",
-                    "Age or SSH key",
-                    !is_passphrase,
-                    enabled,
-                    |s, _| s.set_credential(Credential::Identity),
-                )),
-        );
+    let switch = if s.zip_export {
+        ink("02  /  AGE PASSWORD ENVELOPE", MICRO, p.accent)
+    } else {
+        row()
+            .items_center()
+            .justify_between()
+            .child(ink("02  /  CREDENTIAL", MICRO, p.accent))
+            .child(
+                row()
+                    .key("credential-group")
+                    .focus_group()
+                    .role("radiogroup")
+                    .label("Credential method")
+                    .gap(6.0)
+                    .child(choice(
+                        p,
+                        "passphrase-mode",
+                        "Passphrase",
+                        is_passphrase,
+                        enabled,
+                        |s, _| s.set_credential(Credential::Passphrase),
+                    ))
+                    .child(choice(
+                        p,
+                        "key-mode",
+                        "Age or SSH key",
+                        !is_passphrase,
+                        enabled,
+                        |s, _| s.set_credential(Credential::Identity),
+                    )),
+            )
+    };
     let form = match (s.mode, s.credential) {
         (Mode::Encrypt, Credential::Passphrase) => row()
             .w_full()

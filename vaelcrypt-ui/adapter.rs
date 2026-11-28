@@ -61,6 +61,11 @@ pub(crate) enum Failure {
     ArchiveEntry,
     ArchiveLimit,
     ArchiveStream,
+    ZipInput,
+    ZipDestination,
+    ZipUnsupported,
+    ZipFailed,
+    ZipPublishedNotSynced,
 }
 
 impl Failure {
@@ -120,8 +125,45 @@ impl Failure {
             Self::ArchiveStream => {
                 "Couldn’t verify or extract the binary age archive. No output was published."
             }
+            Self::ZipInput => {
+                "ZIP needs stable regular files with distinct portable names. Remove folders, links, and conflicting or unsupported names."
+            }
+            Self::ZipDestination => {
+                "Choose a new ZIP bundle directory under a trusted owner-controlled parent with no symlinks."
+            }
+            Self::ZipUnsupported => "Encrypted ZIP creation requires Linux.",
+            Self::ZipFailed => "Couldn’t create the ZIP bundle. No output was published.",
+            Self::ZipPublishedNotSynced => {
+                "ZIP bundle was published but may not survive a crash. Check the shown output before retrying."
+            }
         }
     }
+}
+
+/// Create one ZIP directory for trusted public recipients; the worker never exposes its password.
+pub(crate) fn pack_zip(
+    inputs: &[PathBuf],
+    destination: &Path,
+    operation: Operation,
+    mut notify: impl FnMut(Progress),
+) -> Result<(), Failure> {
+    notify(Progress::Preparing);
+    let Operation::EncryptRecipients(recipients) = operation else {
+        return Err(Failure::ZipFailed);
+    };
+    core::create_encrypted_zip(
+        inputs,
+        destination,
+        core::ZipPasswordDelivery::Recipients(&recipients),
+    )
+    .map_err(|error| match error {
+        Error::OutputExists => Failure::ArchiveExists,
+        Error::ZipInput => Failure::ZipInput,
+        Error::ZipDestination | Error::ArchiveDirectoryPermissions => Failure::ZipDestination,
+        Error::ZipUnsupported => Failure::ZipUnsupported,
+        Error::ZipPublishedNotSynced => Failure::ZipPublishedNotSynced,
+        _ => Failure::ZipFailed,
+    })
 }
 
 /// Run on a worker. No destination is published for an incomplete or invalid stream.

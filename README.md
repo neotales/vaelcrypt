@@ -94,7 +94,7 @@ its entire tree. Use trusted, stable inputs and a trusted, stable output
 directory for creation. Links, special files, and conflicting or unsafe
 member names are rejected. The existing `bundle` command still creates flat
 bundles; `decrypt` still outputs a file, not a tree. `extract` does not accept
-ASCII-armored, raw TAR, or ZIP input. **Encrypted ZIP export and import are not implemented.**
+ASCII-armored, raw TAR, or ZIP input.
 
 Extraction is Linux-only. The new directory must not already exist. Its
 existing parent must be owned by your effective user, with no group/other
@@ -114,6 +114,11 @@ plaintext. Check the extraction parent after an interruption. Remove leftover
 staging only after verifying no extraction is running. This is not a
 disk-encryption or secure-deletion guarantee.
 
+If Rune reports a cleanup failure, check the **original extraction parent**
+listed in the warning, even if you changed the output and a retry succeeded.
+For the rest of the app session, the warning stays in the queue view until you
+acknowledge that location.
+
 Extraction limits include 10 GiB of ciphertext, 8 GiB of file payload, 8,192
 explicit entries plus at most 8,192 directories including implicit ones,
 1,024-byte member paths and 24 components, 32 MiB of TAR metadata, and an
@@ -121,6 +126,75 @@ explicit entries plus at most 8,192 directories including implicit ones,
 cooperative deadline; blocked reads, filesystem calls, and credential unlock
 cannot be interrupted by that deadline. This is an interactive local tool,
 not a service for unattended or concurrently submitted archives.
+
+### Encrypted ZIP export (Linux)
+
+Use ZIP export only when the recipient needs a ZIP reader. Otherwise prefer
+native age archives, which also hide archive metadata. ZIP export is
+creation-only. Vaelcrypt does not open or extract encrypted ZIPs; a ZIP
+reader's successful integrity check does not make an untrusted archive safe.
+
+In a trusted working directory, with your recipient’s verified public key:
+
+```sh
+vcrypt zip create --to "$RECIPIENT" -o delivery report.txt summary.txt
+ls delivery
+# archive.zip  password.age
+```
+
+In Rune, choose **Encrypt → ZIP export**, queue regular files, select public
+recipients (pasted or confirmed via the keybook), and choose **Archive output…**
+to name a new bundle directory. **Create encrypted ZIP** starts the job.
+Rune never displays the password and has no plaintext handoff mode. CLI
+`--to`, `--group`, `--db`, and `--no-self` follow the same recipient rules
+as other age encryption commands; verify keys through a trusted channel.
+
+By default the ZIP and its age-encrypted password envelope are published
+together. The binary `password.age` decrypts to three ASCII lines ending in LF:
+`vaelcrypt-zip-password-v1`, `sha256:` followed by 64 lowercase hex digits for
+the **entire** `archive.zip`, and `password:` followed by the 43-character
+unpadded base64url password. There is no in-app envelope verifier. When
+opening a trusted delivery, handle the decrypted envelope in a private
+session, verify the digest against the exact ZIP bytes before opening them,
+and enter the password at the reader’s password prompt. Never put the password
+in a command argument, shell history, log, or shared clipboard. The digest
+checks the ZIP against that envelope; it gives no sender authentication or
+replay protection. Anyone with the public recipients can create a matching
+pair. Authenticate the delivery separately if provenance matters.
+
+`vcrypt zip create --show-password -o delivery report.txt` explicitly opts out
+of the envelope. It writes the generated password only to a foreground
+controlling terminal, even when stdout and stderr are redirected, and only
+publishes `archive.zip` in the directory. Avoid this mode on shared or
+recorded terminals, including multiplexers or terminals with retained
+scrollback. A partial handoff or a later publication failure can expose a
+password even when no ZIP is published. Use recipient mode for automation.
+
+The ZIP uses WinZip AES-256 AE-2 with Deflate. WinZip AES uses a weak
+password KDF (PBKDF2-HMAC-SHA1, 1,000 rounds); Vaelcrypt generates a fresh
+32-byte OS-random password instead of accepting a human password. AE-2 tags
+protect individual member ciphertext, not names, counts, sizes, order, headers,
+or archive completeness. ZIP metadata remains visible.
+
+The exporter streams 1–1,024 explicit regular files with distinct,
+case-insensitive portable ASCII basenames up to 100 bytes. It does not take
+folders, symlinks, special files, or stdin. Use stable trusted inputs and
+trusted destination ancestors. ZIP export does not confine input paths to a
+root, snapshot contents, or impose a total byte, disk, or time budget. Use
+a trusted local filesystem with `openat2`, `renameat2(RENAME_NOREPLACE)`, and
+procfs. The destination parent must exist, be owned by the effective user,
+and not be group/other writable. Staging uses `0700`/`0600` permissions (the
+umask must permit `0700`), and publication never overwrites. After an
+interruption, private `.vaelcrypt-zip-*` staging with visible ZIP metadata
+may remain. If the app reports that publication succeeded but syncing failed,
+check the destination rather than retrying blindly.
+
+Verified with 7-Zip 26.03 on Linux: regular and empty members, wrong-password
+and damaged-tag rejection, and a compressible ZIP64 member of 4,294,967,419
+decoded bytes. Renaming just the member metadata still passed 7-Zip's
+integrity test but changed the whole-ZIP digest. This does not verify
+compressed sizes or offsets over 4 GiB, or compatibility with Windows
+Explorer, macOS Archive Utility, WinZip, or other readers.
 
 ### Desktop public keybook
 
@@ -196,7 +270,7 @@ cmp message.txt restored.txt
 ```
 
 Set only a key whose matching private identity you control, and keep that
-identity separately to decrypt. Recipient `encrypt`, `bundle`, and `archive` add your
+identity separately to decrypt. Recipient `encrypt`, `bundle`, `archive`, and `zip create` add your
 configured key to the explicit recipients and do not add it twice. You still
 need at least one explicit recipient; 128 total keys can be used. `--no-self`
 and the desktop opt-out skip the automatic addition, not any explicitly
@@ -221,7 +295,8 @@ there.
 
 ## Checks
 
-Linux workspace tests use `age`, `age-keygen`, `ssh-keygen`, GNU `tar`, and `zstd`.
+Linux workspace tests use `age`, `age-keygen`, `ssh-keygen`, GNU `tar`, `zstd`,
+`7z`, and util-linux `setsid`.
 Archive tests need a home directory with stable ancestors as described above. The headless
 desktop smoke test also needs Python 3 and a working headless GPU backend (a
 software Vulkan device is sufficient).
@@ -233,4 +308,6 @@ cargo test --locked --workspace
 bash eng/scripts/headless-smoke.sh
 # Separate disk-streaming check; needs >4 GiB of free space:
 cargo test --locked -p vaelcrypt-core --lib streams_native_archive_larger_than_four_gib -- --ignored
+# Sparse input; tests decoded size without writing expanded data:
+cargo test --locked --release -p vaelcrypt-core --test zip_export zip64_sparse_member_streams_through_7zip -- --ignored --nocapture
 ```

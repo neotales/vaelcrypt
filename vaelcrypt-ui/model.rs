@@ -94,6 +94,7 @@ pub(crate) struct State {
     pub(crate) handle: Option<AppHandle<Self>>,
     pub(crate) mode: Mode,
     pub(crate) archive: bool,
+    pub(crate) zip_export: bool,
     pub(crate) archive_output: Option<PathBuf>,
     pub(crate) cleanup_parents: Vec<PathBuf>,
     pub(crate) credential: Credential,
@@ -125,6 +126,7 @@ impl Default for State {
             handle: None,
             mode: Mode::default(),
             archive: false,
+            zip_export: false,
             archive_output: None,
             cleanup_parents: Vec::new(),
             credential: Credential::default(),
@@ -200,13 +202,14 @@ impl State {
     pub(crate) fn pending(&self) -> usize {
         self.queue
             .iter()
-            .filter(|entry| entry.result != Some(Ok(())))
+            .filter(|entry| entry.saved_to.is_none())
             .count()
     }
 
     pub(crate) fn set_mode(&mut self, mode: Mode) {
         if self.editable() && self.mode != mode {
             self.mode = mode;
+            self.zip_export = false;
             self.reset_operation();
         }
     }
@@ -215,11 +218,28 @@ impl State {
     pub(crate) fn toggle_archive(&mut self, _: &mut Tx) {
         if self.editable() {
             self.archive = !self.archive;
+            self.zip_export = false;
+            self.reset_operation();
+        }
+    }
+
+    /// Opt into recipient-only ZIP creation, never ZIP extraction.
+    pub(crate) fn toggle_zip_export(&mut self, _: &mut Tx) {
+        if cfg!(target_os = "linux") && self.editable() && self.mode == Mode::Encrypt {
+            self.zip_export = !self.zip_export;
+            self.archive = false;
+            if self.zip_export {
+                self.credential = Credential::Identity;
+            }
             self.reset_operation();
         }
     }
 
     pub(crate) fn packing(&self) -> bool {
+        self.zip_export || self.accepts_folders()
+    }
+
+    pub(crate) fn accepts_folders(&self) -> bool {
         self.archive && self.mode == Mode::Encrypt
     }
 
@@ -235,7 +255,7 @@ impl State {
     }
 
     pub(crate) fn set_credential(&mut self, credential: Credential) {
-        if self.editable() && self.credential != credential {
+        if self.editable() && !self.zip_export && self.credential != credential {
             self.credential = credential;
             self.reset_credential();
         }
@@ -330,10 +350,12 @@ impl State {
                 duplicate += 1;
                 continue;
             }
-            let suitable = if self.packing() {
+            let suitable = if self.accepts_folders() {
                 source
                     .symlink_metadata()
                     .is_ok_and(|m| m.is_file() || m.is_dir())
+            } else if self.zip_export {
+                source.symlink_metadata().is_ok_and(|m| m.is_file())
             } else {
                 source.metadata().is_ok_and(|m| m.is_file())
             };
@@ -352,7 +374,7 @@ impl State {
                 saved_to: None,
             });
         }
-        self.queue_notice = Some(if self.packing() {
+        self.queue_notice = Some(if self.accepts_folders() {
             format!(
                 "{added} added, {duplicate} duplicate, {invalid} unreadable or not a regular file or folder."
             )
@@ -399,7 +421,7 @@ impl State {
     }
 
     pub(crate) fn pick_source_folder(&mut self, tx: &mut Tx) {
-        if !self.editable() || !self.packing() {
+        if !self.editable() || !self.accepts_folders() {
             return;
         }
         self.dialog = true;
@@ -495,11 +517,15 @@ impl State {
                 .or_else(|| {
                     self.queue
                         .iter()
-                        .find(|entry| entry.result != Some(Ok(())))
+                        .find(|entry| entry.saved_to.is_none())
                         .and_then(|entry| entry.source.parent())
                 })
                 .unwrap_or_else(|| Path::new("."))
-                .join("archive.tar.zst.age")
+                .join(if self.zip_export {
+                    "zip-delivery"
+                } else {
+                    "archive.tar.zst.age"
+                })
         })
     }
 
@@ -517,7 +543,11 @@ impl State {
                     .parent()
                     .filter(|p| p.is_absolute())
                     .map(Path::to_path_buf),
-                ..dialog("Choose a new archive filename")
+                ..dialog(if self.zip_export {
+                    "Name a new ZIP bundle directory"
+                } else {
+                    "Choose a new archive filename"
+                })
             },
             |s: &mut Self, result, _| {
                 s.dialog = false;
@@ -538,7 +568,7 @@ impl State {
         let Some(entry) = self
             .queue
             .iter()
-            .find(|e| e.id == id && e.result != Some(Ok(())))
+            .find(|e| e.id == id && e.saved_to.is_none())
         else {
             return;
         };
@@ -584,12 +614,13 @@ impl State {
         self.confirmation.clear();
         self.over = false;
         let packing = self.packing();
+        let zip_export = self.zip_export;
         let unpacking = self.archive && !packing;
         let pending = self
             .queue
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.result != Some(Ok(())));
+            .filter(|(_, entry)| entry.saved_to.is_none());
         let jobs: Vec<_> = if packing {
             let (indices, sources) = pending.map(|(i, e)| (i, e.source.clone())).unzip();
             vec![(indices, sources, self.archive_destination())]
@@ -637,7 +668,9 @@ impl State {
                             }
                         });
                     };
-                    let result = if packing {
+                    let result = if zip_export {
+                        adapter::pack_zip(&sources, &destination, operation.clone(), notify)
+                    } else if packing {
                         adapter::pack(&sources, &destination, operation.clone(), notify)
                     } else {
                         let job = Job {
@@ -651,8 +684,9 @@ impl State {
                             adapter::run(job, notify)
                         }
                     };
-                    saved += usize::from(result.is_ok());
-                    failed += usize::from(result.is_err());
+                    let published = is_published(result);
+                    saved += usize::from(published);
+                    failed += usize::from(!published);
                     handle.update(move |s, _| s.record_result(indices, destination, result));
                 }
                 handle.update(move |s, tx| {
@@ -684,7 +718,7 @@ impl State {
         }
         for index in indices {
             let entry = &mut self.queue[index];
-            if result.is_ok() {
+            if is_published(result) {
                 entry.saved_to = Some(destination.clone());
             }
             entry.result = Some(result);
@@ -805,13 +839,13 @@ impl State {
         } else {
             self.queue
                 .iter()
-                .filter(|entry| entry.result == Some(Ok(())))
+                .filter(|entry| entry.saved_to.is_some())
                 .count()
         };
         let mut failed = self
             .queue
             .iter()
-            .filter(|entry| matches!(entry.result, Some(Err(_))))
+            .filter(|entry| entry.saved_to.is_none() && matches!(entry.result, Some(Err(_))))
             .count();
         if self.packing() {
             failed = usize::from(failed > 0);
@@ -822,6 +856,13 @@ impl State {
             Phase::Idle
         };
     }
+}
+
+fn is_published(result: Result<(), adapter::Failure>) -> bool {
+    matches!(
+        result,
+        Ok(()) | Err(adapter::Failure::ZipPublishedNotSynced)
+    )
 }
 
 fn dialog(title: &str) -> FileDialogOptions {

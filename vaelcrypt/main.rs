@@ -11,6 +11,8 @@ use vaelcrypt_core::{
     write_new_ciphertext_file, write_new_file,
 };
 
+mod zip_command;
+
 const USAGE: &str = "
 Vaelcrypt — local age encryption and pinned public keys.
 
@@ -21,6 +23,9 @@ Usage:
   vcrypt bundle [--armor] -o <output> --passphrase <file>...
   vcrypt archive [--db=<db>] [--no-self] -o <output> (--to=<recipient>... | --group=<group>...)... <file>...
   vcrypt archive -o <output> --passphrase <file>...
+  vcrypt zip create [--db=<db>] [--no-self] -o <output> (--to=<recipient>... | --group=<group>...)... <file>...
+  vcrypt zip create --show-password -o <output> <file>...
+  vcrypt zip (extract | decrypt) [-o <output>] [<input>]
   vcrypt extract -o <output> (--identity=<file>... | --passphrase) <input>
   vcrypt decrypt [-o <output>] (--identity=<file>... | --passphrase) <input>
   vcrypt key add [--db=<db>] (--name=<name> <public-key> | <account>)
@@ -44,6 +49,7 @@ Options:
   --to=<recipient>          Public key or pinned contact; repeatable. Quote SSH keys.
   --group=<group>           Include a saved group; repeatable.
   --passphrase              Prompt on the controlling terminal.
+  --show-password           Display a generated ZIP password on the foreground controlling terminal.
   --no-self                 Do not auto-include your configured public key.
   --armor                   Produce ASCII-armored age output.
   --db=<db>                 Use this SQLite file instead of the user-data keybook.
@@ -56,6 +62,12 @@ Options:
   use an output name ending in '.tar.zst.age'. Decrypt recovers the TAR.ZST.
   'archive' seals files and folders together as binary .tar.zst.age. Save
   outside selected trees, including paths that alias them through mounts.
+  'zip create' (Linux) publishes a new directory with archive.zip and an
+  age-encrypted password.age. ZIP metadata is visible and not authenticated
+  by the ZIP; the envelope digest is not sender authentication. ZIP extraction
+  is disabled. ZIP has a weak password KDF; Vaelcrypt uses a generated random
+  password. Prefer 'archive' unless a ZIP reader is required. Use --show-password
+  only on a private, unrecorded terminal: it omits password.age.
   'extract' authenticates and extracts into a new directory (Linux only).
   The destination's parent must be owner-only (mode 0700), with no symlinks
   or group/other-writable ancestors. Shared temporary directories are refused.
@@ -87,6 +99,7 @@ struct Args {
     cmd_encrypt: bool,
     cmd_bundle: bool,
     cmd_archive: bool,
+    cmd_zip: bool,
     cmd_extract: bool,
     cmd_decrypt: bool,
     cmd_key: bool,
@@ -102,6 +115,7 @@ struct Args {
     cmd_show: bool,
     flag_armor: bool,
     flag_passphrase: bool,
+    flag_show_password: bool,
     flag_no_self: bool,
     flag_output: Option<PathBuf>,
     flag_db: Option<PathBuf>,
@@ -146,7 +160,7 @@ fn main() {
             }
             error.exit()
         });
-    let extracting = arguments.cmd_extract;
+    let extracting = arguments.cmd_extract && !arguments.cmd_zip;
     let packing = arguments.cmd_archive;
     if let Err(error) = run(arguments) {
         eprintln!("vcrypt: {error}");
@@ -184,6 +198,9 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<()> {
+    if args.cmd_zip {
+        return zip_command::run(&args);
+    }
     if args.cmd_archive {
         let output = output_path(Path::new("-"), args.flag_output.as_deref(), true)?;
         return with_encryption(&args, |mode| create_archive(&args.arg_file, &output, mode));
@@ -356,15 +373,19 @@ fn with_encryption(args: &Args, seal: impl FnOnce(Encryption<'_>) -> Result<()>)
         }
         seal(Encryption::Passphrase(password))
     } else {
-        let mut recipients = resolve_recipients(args)?;
-        if !args.flag_no_self && !SenderSettings::for_user()?.include(&mut recipients)? {
-            writeln!(
-                io::stderr().lock(),
-                "vcrypt: no own public key configured; only explicitly selected recipients can decrypt. Use 'vcrypt key self set' to configure one."
-            )?;
-        }
-        seal(Encryption::Recipients(&recipients))
+        seal(Encryption::Recipients(&encryption_recipients(args)?))
     }
+}
+
+fn encryption_recipients(args: &Args) -> Result<Vec<Recipient>> {
+    let mut recipients = resolve_recipients(args)?;
+    if !args.flag_no_self && !SenderSettings::for_user()?.include(&mut recipients)? {
+        writeln!(
+            io::stderr().lock(),
+            "vcrypt: no own public key configured; only explicitly selected recipients can decrypt. Use 'vcrypt key self set' to configure one."
+        )?;
+    }
+    Ok(recipients)
 }
 
 fn output_path(input: &Path, output: Option<&Path>, encrypting: bool) -> Result<PathBuf> {

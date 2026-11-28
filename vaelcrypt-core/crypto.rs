@@ -333,10 +333,7 @@ pub(crate) fn encrypt_with(
     write: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     let encryptor = match mode {
-        Encryption::Recipients(keys) => {
-            check_key_count(keys.len())?;
-            age::Encryptor::with_recipients(keys.iter().map(Recipient::backend))?
-        }
+        Encryption::Recipients(keys) => recipient_encryptor(keys)?,
         Encryption::Passphrase(passphrase) => {
             check_passphrase(&passphrase)?;
             let mut key = age::scrypt::Recipient::new(passphrase);
@@ -353,6 +350,13 @@ pub(crate) fn encrypt_with(
     write(&mut output)?;
     output.finish()?.finish()?.flush()?;
     Ok(())
+}
+
+pub(crate) fn recipient_encryptor(keys: &[Recipient]) -> Result<age::Encryptor> {
+    check_key_count(keys.len())?;
+    Ok(age::Encryptor::with_recipients(
+        keys.iter().map(Recipient::backend),
+    )?)
 }
 
 /// Streams binary or armored age v1 data and validates the final chunk.

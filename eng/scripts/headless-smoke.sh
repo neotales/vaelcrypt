@@ -134,6 +134,15 @@ fixtures["archive-create"] = fixtures["archive-drop"] + [
     {"t": 1.0, "paste": sys.argv[2]},
     {"t": 1.4, "type": "tap", "key": "start"},
 ]
+fixtures["zip-drop"] = [
+    {"t": 0.1, "type": "tap", "key": "zip-mode"},
+    {"t": 0.4, "drop_files": {"paths": [str(archive / "extra.txt"), str(archive / "tree")], "key": "source-drop"}},
+]
+fixtures["zip-create"] = fixtures["zip-drop"] + [
+    {"t": 0.8, "type": "tap", "key": "recipient"},
+    {"t": 1.0, "paste": sys.argv[2]},
+    {"t": 1.4, "type": "tap", "key": "start"},
+]
 fixtures["archive-retry"] = fixtures["archive-create"] + [
     {"t": 1.9, "type": "tap", "key": "destination"},
     {"t": 2.2, "type": "file-dialog", "path": str(archive / "retried.tar.zst.age")},
@@ -262,4 +271,12 @@ render --script "$work/archive-extract.json" --frames 126 --realtime --tree "$wo
 cmp "$archive_work/extra.txt" "$archive_work/archive-extracted/extra.txt"
 cmp "$archive_work/tree/nested/payload" "$archive_work/archive-extracted/tree/nested/payload"
 test -d "$archive_work/archive-extracted/tree/empty"
-printf 'Headless smoke: queue, mixed recipients, narrow keybook, reviewed group edits, cached-key batch isolation, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, key configuration, and explicit archive creation and extraction passed.\n'
+render --script "$work/zip-drop.json" --frames 48 --tree "$work/zip-drop-tree.json"
+grep -q 'FILE QUEUE.*1' "$work/zip-drop-tree.json"
+grep -Fq 'ZIP extraction is not supported.' "$work/zip-drop-tree.json"
+test ! -e "$archive_work/zip-delivery"
+render --script "$work/zip-create.json" --frames 132 --realtime --tree "$work/zip-create-tree.json"
+grep -q '1 saved. Originals unchanged.' "$work/zip-create-tree.json"
+python3 "$(dirname "$0")/zip-tty-smoke.py" "$target/debug/vcrypt" "$work/identity" \
+    "$archive_work" "$work/zip-create-tree.json"
+printf 'Headless smoke: queue, mixed recipients, narrow keybook, reviewed group edits, cached-key batch isolation, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, key configuration, native archive creation and extraction, ZIP desktop export, and CLI foreground TTY isolation passed.\n'
