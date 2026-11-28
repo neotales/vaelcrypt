@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -34,8 +35,10 @@ pub enum Member {
 }
 
 /// A frozen, untrusted proposal for a first import or pin refresh.
-/// Inspect both key sets before choosing whether to apply it.
+/// Inspect both key sets before choosing whether to apply it to the originating
+/// [`Keybook`] instance.
 pub struct PinUpdate {
+    origin: Arc<()>,
     fetched: FetchedKeys,
     revision: Option<i64>,
     previous: Vec<Recipient>,
@@ -67,7 +70,10 @@ impl PinUpdate {
 
 /// A local SQLite keybook. Stores public keys only; opening or resolving it
 /// never contacts a forge. Use a user-controlled database directory.
-pub struct Keybook(Connection);
+pub struct Keybook {
+    database: Connection,
+    origin: Arc<()>,
+}
 
 impl Keybook {
     /// Opens or initializes a keybook at `path` (parent directory must exist).
@@ -114,7 +120,10 @@ impl Keybook {
             _ => return Err(Error::Schema),
         }
         transaction.commit()?;
-        Ok(Self(database))
+        Ok(Self {
+            database,
+            origin: Arc::new(()),
+        })
     }
 
     /// Pins one manually supplied recipient under a new local name.
@@ -122,7 +131,7 @@ impl Keybook {
     pub fn add_local(&mut self, name: &str, key: &Recipient) -> Result<()> {
         check_contact_name(name)?;
         let transaction = self
-            .0
+            .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         create_contact(&transaction, name)?;
         insert_pin(&transaction, name, key)?;
@@ -134,7 +143,7 @@ impl Keybook {
     /// key kind, or fingerprint (case-insensitive ASCII except for fingerprints).
     /// A matched contact is returned with all its current pins.
     pub fn contacts(&self, search: Option<&str>) -> Result<Vec<Contact>> {
-        let transaction = self.0.unchecked_transaction()?;
+        let transaction = self.database.unchecked_transaction()?;
         let result = {
             let mut statement = transaction.prepare(
                 "SELECT name, pinned_at FROM contacts WHERE ?1 IS NULL
@@ -180,7 +189,7 @@ impl Keybook {
 
     fn preview(&self, fetched: FetchedKeys, refresh: bool) -> Result<PinUpdate> {
         let name = fetched.source().to_string();
-        let transaction = self.0.unchecked_transaction()?;
+        let transaction = self.database.unchecked_transaction()?;
         let revision = contact_revision(&transaction, &name)?;
         match (refresh, revision.is_some()) {
             (false, true) => return Err(Error::AlreadyExists),
@@ -192,6 +201,7 @@ impl Keybook {
         let added = key_difference(fetched.keys(), &previous);
         let removed = key_difference(&previous, fetched.keys());
         Ok(PinUpdate {
+            origin: Arc::clone(&self.origin),
             fetched,
             revision,
             previous,
@@ -201,12 +211,18 @@ impl Keybook {
     }
 
     /// Trusts exactly the displayed proposal, without another fetch. The caller
-    /// must obtain explicit user approval first. Fails atomically if the old
-    /// revision or keys no longer match. An unchanged proposal is a no-op.
+    /// must obtain explicit user approval first. Only the same open instance
+    /// that produced the preview can apply it, even if another instance opens
+    /// the same path. A mismatch returns [`Error::WrongKeybook`]. Fails
+    /// atomically if the old revision or keys no longer match. An unchanged
+    /// proposal is a no-op.
     pub fn apply_pins(&mut self, approved: PinUpdate) -> Result<()> {
+        if !Arc::ptr_eq(&self.origin, &approved.origin) {
+            return Err(Error::WrongKeybook);
+        }
         let name = approved.fetched.source().to_string();
         let transaction = self
-            .0
+            .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision = contact_revision(&transaction, &name)?;
         let keys = pinned_keys(&transaction, &name)?;
@@ -241,7 +257,7 @@ impl Keybook {
     pub fn create_group(&mut self, name: &str) -> Result<()> {
         check_name(name)?;
         let inserted = self
-            .0
+            .database
             .execute("INSERT OR IGNORE INTO groups VALUES (?1)", [name])?;
         if inserted == 0 {
             Err(Error::AlreadyExists)
@@ -252,7 +268,9 @@ impl Keybook {
 
     /// Lists group names in lexical order.
     pub fn groups(&self) -> Result<Vec<String>> {
-        let mut statement = self.0.prepare("SELECT name FROM groups ORDER BY name")?;
+        let mut statement = self
+            .database
+            .prepare("SELECT name FROM groups ORDER BY name")?;
         let groups = statement.query_map([], |row| row.get::<_, String>(0))?;
         groups
             .map(|group| {
@@ -266,7 +284,7 @@ impl Keybook {
     /// Returns direct members only, ordered by member kind and value.
     pub fn group_members(&self, name: &str) -> Result<Vec<Member>> {
         check_name(name)?;
-        let transaction = self.0.unchecked_transaction()?;
+        let transaction = self.database.unchecked_transaction()?;
         let members = group_members(&transaction, name)?;
         transaction.commit()?;
         Ok(members)
@@ -281,7 +299,7 @@ impl Keybook {
             return Err(Error::Limit);
         }
         let transaction = self
-            .0
+            .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_group(&transaction, group)?;
         for member in members {
@@ -327,7 +345,7 @@ impl Keybook {
         if members.is_empty() {
             return Err(Error::NoKeys);
         }
-        let transaction = self.0.unchecked_transaction()?;
+        let transaction = self.database.unchecked_transaction()?;
         let mut resolver = Resolver {
             database: &transaction,
             keys: BTreeMap::new(),

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use vaelcrypt_core::{
     Callbacks, Credentials, Encryption, Error, Identity, KeyKind, Keybook, Member, PinUpdate,
     Recipient, Result, SecretString, decrypt, encrypt, encrypt_bundle, fetch_keys,
-    generate_identity, identity_recipients, write_new_file,
+    generate_identity, identity_recipients, write_new_ciphertext_file, write_new_file,
 };
 
 const USAGE: &str = "
@@ -47,13 +47,21 @@ Options:
   Default output adds '.age' on encryption or removes it on decryption.
   'bundle' seals regular files as a flat TAR+Zstandard archive; conventionally
   use an output name ending in '.tar.zst.age'. Decrypt recovers the TAR.ZST.
+  Use trusted source and destination directories, and keep bundle inputs
+  unchanged during sealing. Age detects ciphertext changes, not who sent it.
   Group members are pinned names, quoted keys, or @group for nested groups.
   Forge accounts: github:HANDLE, gitlab:HANDLE, codeberg:HANDLE, srht:HANDLE.
   Forge import and refresh require fingerprint review and interactive confirmation.
-  Encryption never fetches keys. Include your own recipient explicitly if needed.
+  Encryption never fetches keys. This release does not automatically include
+  your own key, even for groups. To reopen a recipient-encrypted file yourself,
+  explicitly add a recipient whose private key you control.
   Prefer dedicated age keys; SSH RSA is intended for offline interoperability.
+  CLI decryption to disk requires Unix private file staging. Encrypted OpenSSH
+  identities with more than 64 bcrypt rounds are not supported.
   'key generate' writes a new unencrypted private key (Unix only) and prints only
   the shareable public key. 'key public' reprints it from an identity file.
+  For an encrypted SSH identity, 'key public' prints the unverified public field
+  without unlocking the private key; it is not proof of a matching private key.
 ";
 
 #[derive(Deserialize)]
@@ -123,7 +131,7 @@ fn main() {
 fn run(args: Args) -> Result<()> {
     if args.cmd_bundle {
         let output = output_path(Path::new("-"), args.flag_output.as_deref(), true)?;
-        return write_new_file(&output, |output| {
+        return write_new_ciphertext_file(&output, |output| {
             with_encryption(&args, |mode| {
                 encrypt_bundle(&args.arg_file, output, mode, args.flag_armor)
             })
@@ -132,12 +140,12 @@ fn run(args: Args) -> Result<()> {
     if args.cmd_encrypt || args.cmd_decrypt {
         let input_path = args.arg_input.as_deref().ok_or_else(invalid_input)?;
         let output_path = output_path(input_path, args.flag_output.as_deref(), args.cmd_encrypt)?;
-        let input: Box<dyn Read> = if input_path == Path::new("-") {
-            Box::new(io::stdin().lock())
-        } else {
-            Box::new(File::open(input_path)?)
-        };
-        return write_new_file(&output_path, |output| {
+        let write = |output: &mut File| {
+            let input: Box<dyn Read> = if input_path == Path::new("-") {
+                Box::new(io::stdin().lock())
+            } else {
+                Box::new(File::open(input_path)?)
+            };
             if args.cmd_encrypt {
                 with_encryption(&args, |mode| encrypt(input, output, mode, args.flag_armor))
             } else if args.flag_passphrase {
@@ -156,7 +164,12 @@ fn run(args: Args) -> Result<()> {
                 }
                 decrypt(input, output, Credentials::Identities(&keys))
             }
-        });
+        };
+        return if args.cmd_encrypt {
+            write_new_ciphertext_file(&output_path, write)
+        } else {
+            write_new_file(&output_path, write)
+        };
     }
     if args.cmd_generate {
         let kind = if args.cmd_age {

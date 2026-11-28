@@ -9,9 +9,10 @@ use crate::{Encryption, Error, Result};
 /// Supports up to 1024 inputs and uses their basenames, requiring portable ASCII
 /// names and no case-insensitive collisions. Never walks directories or stores
 /// links, ownership, or source permissions. The source directories must be
-/// trusted and files should not be modified during the operation. Decrypt with
+/// trusted and files must not be modified during the operation. A size mismatch
+/// while reading is rejected, but same-length changes are not detected. Decrypt with
 /// [`crate::decrypt`] to recover the compressed TAR; this library does not extract.
-/// For safe filesystem publication, wrap the call in [`crate::write_new_file`].
+/// For safe filesystem publication, wrap the call in [`crate::write_new_ciphertext_file`].
 pub fn encrypt_bundle(
     inputs: &[PathBuf],
     output: impl Write,
@@ -109,22 +110,56 @@ fn regular_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-struct ExactFile {
-    file: File,
+struct ExactFile<R> {
+    file: R,
     remaining: u64,
 }
 
-impl Read for ExactFile {
+impl<R: Read> Read for ExactFile<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let len = self.remaining.min(buffer.len() as u64) as usize;
-        if len == 0 {
+        if buffer.is_empty() {
             return Ok(0);
         }
+        if self.remaining == 0 {
+            return match self.file.read(&mut [0])? {
+                0 => Ok(0),
+                _ => Err(io::ErrorKind::InvalidData.into()),
+            };
+        }
+        let len = self.remaining.min(buffer.len() as u64) as usize;
         let read = self.file.read(&mut buffer[..len])?;
         if read == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         self.remaining -= read as u64;
         Ok(read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // An exact-size guard is critical and source growth/shrink races are not a
+    // deterministic way to reach both branches through filesystem fixtures.
+    #[test]
+    fn exact_input_rejects_both_extra_bytes_and_early_eof() {
+        for (file, remaining, expected) in [
+            (&b"extra"[..], 0, io::ErrorKind::InvalidData),
+            (&b"long"[..], 3, io::ErrorKind::InvalidData),
+            (&b"short"[..], 6, io::ErrorKind::UnexpectedEof),
+        ] {
+            let mut input = ExactFile { file, remaining };
+            assert_eq!(input.read(&mut []).unwrap(), 0);
+            assert_eq!(
+                io::copy(&mut input, &mut io::sink()).unwrap_err().kind(),
+                expected
+            );
+        }
+        let mut input = ExactFile {
+            file: &b"ok"[..],
+            remaining: 2,
+        };
+        assert_eq!(io::copy(&mut input, &mut io::sink()).unwrap(), 2);
     }
 }

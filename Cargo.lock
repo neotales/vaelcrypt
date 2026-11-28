@@ -1854,9 +1854,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "futures-channel",
  "futures-core",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -2695,6 +2693,7 @@ name = "vaelcrypt-core"
 version = "0.1.0"
 dependencies = [
  "age",
+ "age-core",
  "base64 0.22.1",
  "bech32",
  "curve25519-dalek",
@@ -2711,6 +2710,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "zeroize",
  "zstd",
 ]

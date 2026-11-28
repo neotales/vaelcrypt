@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::Read;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -161,7 +160,7 @@ impl FetchedKeys {
 /// no redirects/proxies, and a bounded body. Does not read or change local pins.
 /// Call from a blocking worker rather than directly inside an async runtime.
 pub fn fetch_keys(source: RemoteSource) -> Result<FetchedKeys> {
-    let client = reqwest::blocking::Client::builder()
+    let client = reqwest::Client::builder()
         .user_agent(concat!("vaelcrypt/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -170,9 +169,17 @@ pub fn fetch_keys(source: RemoteSource) -> Result<FetchedKeys> {
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|error| Error::Remote(error.without_url()))?;
-    let response = client
-        .get(source.endpoint())
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let body = runtime.block_on(fetch_body(client.get(source.endpoint())))?;
+    FetchedKeys::parse(source, &body)
+}
+
+async fn fetch_body(request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
+    let mut response = request
         .send()
+        .await
         .map_err(|error| Error::Remote(error.without_url()))?;
     if response.status() != reqwest::StatusCode::OK
         || response
@@ -182,8 +189,67 @@ pub fn fetch_keys(source: RemoteSource) -> Result<FetchedKeys> {
         return Err(Error::RemoteResponse);
     }
     let mut body = Vec::new();
-    response
-        .take((MAX_BODY + 1) as u64)
-        .read_to_end(&mut body)?;
-    FetchedKeys::parse(source, &body)
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| Error::Remote(error.without_url()))?
+    {
+        if chunk.len() > MAX_BODY - body.len() {
+            return Err(Error::RemoteResponse);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    // This transport path cannot be exercised through the public fixed-HTTPS
+    // endpoints using a deterministic loopback HTTP fixture.
+    #[test]
+    fn body_drips_do_not_reset_the_request_deadline() {
+        let server = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = server.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n.")
+                .unwrap();
+            for _ in 0..7 {
+                thread::sleep(Duration::from_millis(80));
+                if stream.write_all(b".").is_err() {
+                    break;
+                }
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let request = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(350))
+            .build()
+            .unwrap()
+            .get(format!("http://{address}"));
+        let result = runtime.block_on(fetch_body(request));
+        drop(runtime);
+        worker.join().unwrap();
+        assert!(matches!(result, Err(Error::Remote(error)) if error.is_timeout()));
+    }
 }

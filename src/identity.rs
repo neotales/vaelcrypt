@@ -62,8 +62,9 @@ pub fn generate_identity(path: &Path, kind: KeyKind) -> Result<Recipient> {
 }
 
 /// Derives the shareable public recipients from an identity file. Does not
-/// unlock an encrypted OpenSSH key; its embedded public key is used. Treat
-/// identity files as private data, even when calling this method.
+/// unlock an encrypted OpenSSH key; its unverified embedded public field is
+/// used and is not proof that the matching private key is present. Treat identity
+/// files as private data, even when calling this method.
 pub fn identity_recipients(input: impl Read) -> Result<Vec<Recipient>> {
     let bytes = read_identity_bytes(input)?;
     if bytes.starts_with(b"-----BEGIN ") {

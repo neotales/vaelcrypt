@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use age::armor::{ArmoredReader, ArmoredWriter, Format};
 use age::secrecy::{ExposeSecret, SecretString};
+use age_core::format::{FileKey, Stanza};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use sha2::{Digest, Sha256};
@@ -15,6 +16,7 @@ use zeroize::Zeroizing;
 use crate::{Callbacks, Error, Result};
 
 pub(crate) const MAX_RECIPIENTS: usize = 128;
+const MAX_SSH_BCRYPT_ROUNDS: u32 = 64;
 
 /// Public key formats supported by this build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,11 +103,20 @@ impl FromStr for Recipient {
                 .decode(encoded)
                 .or_else(|_| STANDARD_NO_PAD.decode(encoded))
                 .map_err(|_| Error::Recipient)?;
+            // age's RSA parser can leave trailing bytes, but tags hash the
+            // entire SSH blob. Require a complete canonical SSH wire encoding.
+            let wire_key = ssh_key::PublicKey::from_bytes(&blob).map_err(|_| Error::Recipient)?;
+            if wire_key.to_bytes().map_err(|_| Error::Recipient)? != blob {
+                return Err(Error::Recipient);
+            }
             let canonical = format!("{kind} {}", STANDARD_NO_PAD.encode(&blob));
             let key: age::ssh::Recipient = canonical.parse().map_err(|_| Error::Recipient)?;
             match &key {
                 age::ssh::Recipient::SshEd25519(parsed, point)
-                    if parsed == &blob && !point.is_small_order() && point.is_torsion_free() => {}
+                    if parsed == &blob
+                        && blob.ends_with(point.compress().as_bytes())
+                        && !point.is_small_order()
+                        && point.is_torsion_free() => {}
                 age::ssh::Recipient::SshRsa(parsed, _) if parsed == &blob => {}
                 _ => return Err(Error::Recipient),
             }
@@ -120,8 +131,24 @@ impl FromStr for Recipient {
             let key: age::x25519::Recipient = kind.parse().map_err(|_| Error::Recipient)?;
             let text = key.to_string();
             let (_, bytes) = bech32::decode(&text).map_err(|_| Error::Recipient)?;
-            let point =
-                curve25519_dalek::MontgomeryPoint(bytes.try_into().map_err(|_| Error::Recipient)?);
+            let bytes: [u8; 32] = bytes.try_into().map_err(|_| Error::Recipient)?;
+            // RFC 7748 accepts noncanonical coordinates for DH, but age
+            // also binds the exact public key bytes into the wrapping salt.
+            const FIELD_MODULUS_LE: [u8; 32] = {
+                let mut p = [0xff; 32];
+                p[0] = 0xed;
+                p[31] = 0x7f;
+                p
+            };
+            if bytes
+                .iter()
+                .rev()
+                .cmp(FIELD_MODULUS_LE.iter().rev())
+                .is_ge()
+            {
+                return Err(Error::Recipient);
+            }
+            let point = curve25519_dalek::MontgomeryPoint(bytes);
             // Reject low-order public points before age's X25519 wrap can panic on all-zero DH.
             if point.mul_clamped([0; 32]).to_bytes() == [0; 32] {
                 return Err(Error::Recipient);
@@ -140,13 +167,45 @@ pub struct Identity(Box<dyn age::Identity + Send + Sync>);
 impl Identity {
     /// Parses an age X25519 identity file or a single OpenSSH Ed25519/RSA identity
     /// from a reader. Reads at most 1 MiB plus one byte and closes the reader on
-    /// return. Encrypted SSH keys synchronously request their passphrase through
-    /// `callbacks` during [`decrypt`], not during this call.
+    /// return. Encrypted keys must parse as a single OpenSSH key and use bcrypt
+    /// with at most 64 rounds. During [`decrypt`], a matching stanza type and
+    /// public key tag may trigger one synchronous passphrase request per identity.
+    /// The tag is not authenticated at that point. Skipped or failed unlocks
+    /// allow other identities to be tried, without re-prompting.
     pub fn read(input: impl Read, callbacks: impl Callbacks) -> Result<Vec<Self>> {
         let bytes = read_identity_bytes(input)?;
         if bytes.starts_with(b"-----BEGIN ") {
-            let key = read_ssh_identity(&bytes)?;
-            Ok(vec![Self(Box::new(key.with_callbacks(callbacks)))])
+            // age does not expose KDF parameters. Inspect with ssh-key, then
+            // give age the checked container reserialized from that one parse.
+            let checked = bounded_encrypted_ssh(&bytes)?;
+            let key =
+                read_ssh_identity(checked.as_ref().map_or(bytes.as_slice(), |s| s.as_bytes()))?;
+            let backend: Box<dyn age::Identity + Send + Sync> = match key {
+                age::ssh::Identity::Encrypted(encrypted) => {
+                    if checked.is_none() {
+                        return Err(Error::Identity);
+                    }
+                    let public = age::ssh::Recipient::try_from(age::ssh::Identity::Encrypted(
+                        encrypted.clone(),
+                    ))
+                    .map_err(|_| Error::Identity)?;
+                    let (stanza_type, blob) = match &public {
+                        age::ssh::Recipient::SshEd25519(blob, _) => ("ssh-ed25519", blob),
+                        age::ssh::Recipient::SshRsa(blob, _) => ("ssh-rsa", blob),
+                    };
+                    // age v1 SSH stanzas use the first four SHA-256 bytes of
+                    // the wire-format SSH public key, encoded without padding.
+                    let tag = STANDARD_NO_PAD.encode(&Sha256::digest(blob)[..4]);
+                    Box::new(LockedSshIdentity {
+                        encrypted,
+                        callbacks,
+                        stanza_type,
+                        tag,
+                    })
+                }
+                _ => Box::new(key),
+            };
+            Ok(vec![Self(backend)])
         } else {
             let keys = age::IdentityFile::from_buffer(bytes.as_slice())
                 .map_err(|_| Error::Identity)?
@@ -159,6 +218,61 @@ impl Identity {
             }
             Ok(keys.into_iter().map(Self).collect())
         }
+    }
+}
+
+fn bounded_encrypted_ssh(bytes: &[u8]) -> Result<Option<Zeroizing<String>>> {
+    if !bytes.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
+        return Ok(None);
+    }
+    let parsed = ssh_key::PrivateKey::from_openssh(bytes).map_err(|_| Error::Identity)?;
+    if !parsed.is_encrypted() {
+        return Ok(None);
+    }
+    let ssh_key::Kdf::Bcrypt { rounds, salt } = parsed.kdf() else {
+        return Err(Error::Identity);
+    };
+    if salt.is_empty() || *rounds == 0 {
+        return Err(Error::Identity);
+    }
+    if *rounds > MAX_SSH_BCRYPT_ROUNDS {
+        return Err(Error::SshWorkFactor);
+    }
+    parsed
+        .to_openssh(ssh_key::LineEnding::LF)
+        .map(Some)
+        .map_err(|_| Error::Identity)
+}
+
+struct LockedSshIdentity<C> {
+    encrypted: age::ssh::EncryptedKey,
+    callbacks: C,
+    stanza_type: &'static str,
+    tag: String,
+}
+
+impl<C: Callbacks> age::Identity for LockedSshIdentity<C> {
+    fn unwrap_stanza(
+        &self,
+        stanza: &Stanza,
+    ) -> Option<std::result::Result<FileKey, age::DecryptError>> {
+        self.unwrap_stanzas(std::slice::from_ref(stanza))
+    }
+
+    fn unwrap_stanzas(
+        &self,
+        stanzas: &[Stanza],
+    ) -> Option<std::result::Result<FileKey, age::DecryptError>> {
+        let matches = |stanza: &&Stanza| {
+            stanza.tag == self.stanza_type && stanza.args.first() == Some(&self.tag)
+        };
+        let mut candidates = stanzas.iter().filter(matches).peekable();
+        candidates.peek()?;
+        let passphrase = self
+            .callbacks
+            .request_passphrase("SSH identity passphrase: ")?;
+        let unlocked = age::ssh::Identity::Unencrypted(self.encrypted.decrypt(passphrase).ok()?);
+        candidates.find_map(|stanza| unlocked.unwrap_stanza(stanza))
     }
 }
 
@@ -182,7 +296,8 @@ pub(crate) fn read_ssh_identity(bytes: &[u8]) -> Result<age::ssh::Identity> {
 
 /// Mutually exclusive age v1 encryption modes.
 pub enum Encryption<'a> {
-    /// Encrypt to one or more public recipients (at most 128).
+    /// Encrypt to one or more public recipients (at most 128). To retain
+    /// sender access, include a recipient whose private key you control.
     Recipients(&'a [Recipient]),
     /// Encrypt to a nonempty passphrase using age scrypt.
     Passphrase(SecretString),
@@ -197,7 +312,8 @@ pub enum Credentials<'a> {
 }
 
 /// Streams a complete age v1 file, optionally ASCII-armored, then flushes the
-/// output. On error the writer may contain a prefix; for files use [`write_new_file`].
+/// output. On error the writer may contain a prefix; for files use
+/// [`write_new_ciphertext_file`].
 pub fn encrypt(
     mut input: impl Read,
     output: impl Write,
@@ -241,7 +357,8 @@ pub(crate) fn encrypt_with(
 
 /// Streams binary or armored age v1 data and validates the final chunk.
 /// The writer may receive authenticated earlier chunks before a later failure.
-/// For a destination file use [`write_new_file`] to publish only on success.
+/// For a destination file use [`write_new_file`] for private staging and publication
+/// only on success. Direct callers are responsible for securing any partial output.
 /// Headers are limited to 128 KiB and scrypt work factors to `N <= 2^19`.
 pub fn decrypt(mut input: impl Read, mut output: impl Write, mode: Credentials<'_>) -> Result<()> {
     const MARKER: &[u8; 34] = b"-----BEGIN AGE ENCRYPTED FILE-----";
@@ -336,12 +453,36 @@ fn check_passphrase(value: &SecretString) -> Result<()> {
     Ok(())
 }
 
-/// Runs `write` against a temporary file in the destination directory with mode
-/// 0600 on Unix and inherited directory ACLs on Windows.
-/// Syncs and publishes the completed file without replacing any existing entry.
-/// Use a trusted destination directory: a crash can leave a private temporary
-/// file behind, and directory metadata is not fsynced.
+/// Stages sensitive data in a mode-0600 temporary file on Unix, then syncs and
+/// publishes it without replacing any existing entry. On other platforms returns
+/// [`Error::PrivateOutputUnsupported`] without opening a file or invoking `write`.
+/// Use a trusted, stable destination directory: a crash can leave the temporary
+/// file behind, and directory metadata is not synced.
 pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        publish_file(path, write)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, write);
+        Err(Error::PrivateOutputUnsupported)
+    }
+}
+
+/// Stages only ciphertext, then syncs and publishes it without replacing any
+/// existing entry. Temporary files have mode 0600 on Unix but may inherit the
+/// destination directory's ACLs on Windows. Never use this for plaintext or
+/// private keys. Use a trusted, stable directory; a crash can leave a temporary
+/// file behind and directory metadata is not synced.
+pub fn write_new_ciphertext_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    publish_file(path, write)
+}
+
+fn publish_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let Some(parent) = path.parent().filter(|_| path.file_name().is_some()) else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
     };

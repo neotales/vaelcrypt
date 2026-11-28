@@ -10,18 +10,21 @@ path = "src/main.rs"
 
 [dependencies]
 age = { version = "0.12.1", features = ["armor", "ssh"] }
+age-core = "0.12"
 base64 = "0.22"
 bech32 = "0.11"
 curve25519-dalek = "4"
 directories = "6"
 docopt = "1"
-reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 rpassword = "7.5"
 rusqlite = { version = "0.39", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+ssh-key = { version = "0.6", default-features = false, features = ["std"] }
 tempfile = "3.27"
 thiserror = "2"
+tokio = { version = "1", features = ["rt"] }
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]

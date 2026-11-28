@@ -5,6 +5,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tempfile::tempdir;
 use vaelcrypt_core::{
@@ -258,26 +260,110 @@ fn openssh_keys_interoperate_in_both_directions() {
         fs::read(root.join("in")).unwrap(),
         b"this is an SSH age payload"
     );
+}
 
+#[test]
+fn encrypted_ssh_unlock_checks_matching_stanzas_and_bounds_work() {
+    use age_core::format::{FileKey, Stanza};
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use std::collections::HashSet;
+    use vaelcrypt_core::{Identity, NoCallbacks};
+
+    let root = tempdir().unwrap();
+    let root = root.path();
     // Synthetic OpenSSH test identity only, generated and discarded in this test.
     ok(&mut external(
         root,
         "ssh-keygen",
         &["-q", "-t", "ed25519", "-N", "test-only", "-f", "locked"],
     ));
-    let public = ok(&mut cli(root, &["key", "public", "locked"])).stdout;
-    let public = std::str::from_utf8(&public).unwrap().trim();
+    let key_file = fs::read(root.join("locked")).unwrap();
+    let public = identity_recipients(key_file.as_slice()).unwrap().remove(0);
+    let unrelated = generate_identity(&root.join("unrelated"), KeyKind::SshEd25519).unwrap();
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let password = TestPassword {
+        count: Arc::clone(&prompts),
+        value: "test-only",
+    };
+    let identities = Identity::read(key_file.as_slice(), password.clone()).unwrap();
+
     let mut envelope = Vec::new();
     encrypt(
-        &b"locked"[..],
+        &b"unrelated"[..],
         &mut envelope,
-        Encryption::Recipients(&[public.parse().unwrap()]),
+        Encryption::Recipients(std::slice::from_ref(&unrelated)),
         false,
     )
     .unwrap();
-    let identities =
-        vaelcrypt_core::Identity::read(File::open(root.join("locked")).unwrap(), TestPassword)
-            .unwrap();
+    assert!(matches!(
+        decrypt(
+            envelope.as_slice(),
+            io::sink(),
+            Credentials::Identities(&identities)
+        ),
+        Err(Error::Decrypt(age::DecryptError::NoMatchingKeys))
+    ));
+    assert_eq!(prompts.load(Ordering::Relaxed), 0);
+
+    // Put unrelated stanzas before a same-tag candidate whose ephemeral key
+    // age skips, then a genuine matching stanza. All are in a valid age header.
+    struct WithExtraStanzas {
+        recipient: age::ssh::Recipient,
+        include_match: bool,
+    }
+    impl age::Recipient for WithExtraStanzas {
+        fn wrap_file_key(
+            &self,
+            file_key: &FileKey,
+        ) -> std::result::Result<(Vec<Stanza>, HashSet<String>), age::EncryptError> {
+            let (mut stanzas, labels) = self.recipient.wrap_file_key(file_key)?;
+            let stanza = stanzas.first().unwrap();
+            let unrelated_type = Stanza {
+                tag: "example-unknown".into(),
+                args: stanza.args.clone(),
+                body: stanza.body.clone(),
+            };
+            if !self.include_match {
+                return Ok((vec![unrelated_type], labels));
+            }
+            let skipped_candidate = Stanza {
+                tag: stanza.tag.clone(),
+                args: vec![stanza.args[0].clone(), "x".into()],
+                body: stanza.body.clone(),
+            };
+            stanzas.splice(0..0, [unrelated_type, skipped_candidate]);
+            Ok((stanzas, labels))
+        }
+    }
+    let other: age::ssh::Recipient = unrelated.as_str().parse().unwrap();
+    let seal_fixture = |include_match| {
+        let recipient = WithExtraStanzas {
+            recipient: public.as_str().parse().unwrap(),
+            include_match,
+        };
+        let mut envelope = Vec::new();
+        let mut output = age::Encryptor::with_recipients(
+            [&other as &dyn age::Recipient, &recipient].into_iter(),
+        )
+        .unwrap()
+        .wrap_output(&mut envelope)
+        .unwrap();
+        output.write_all(b"locked").unwrap();
+        output.finish().unwrap();
+        envelope
+    };
+    assert!(matches!(
+        decrypt(
+            seal_fixture(false).as_slice(),
+            io::sink(),
+            Credentials::Identities(&identities)
+        ),
+        Err(Error::Decrypt(age::DecryptError::NoMatchingKeys))
+    ));
+    assert_eq!(prompts.load(Ordering::Relaxed), 0);
+
+    let envelope = seal_fixture(true);
     let mut plain = Vec::new();
     decrypt(
         envelope.as_slice(),
@@ -286,10 +372,65 @@ fn openssh_keys_interoperate_in_both_directions() {
     )
     .unwrap();
     assert_eq!(plain, b"locked");
+    assert_eq!(prompts.load(Ordering::Relaxed), 1);
+
+    // A wrong password on the first identity does not preempt another match.
+    let mut fallback = Identity::read(
+        key_file.as_slice(),
+        TestPassword {
+            value: "wrong",
+            ..password.clone()
+        },
+    )
+    .unwrap();
+    fallback
+        .extend(Identity::read(File::open(root.join("unrelated")).unwrap(), NoCallbacks).unwrap());
+    decrypt(
+        envelope.as_slice(),
+        io::sink(),
+        Credentials::Identities(&fallback),
+    )
+    .unwrap();
+    assert_eq!(prompts.load(Ordering::Relaxed), 2);
+
+    // Change only the round count on the generated container. This creates a
+    // structurally valid invalid fixture without performing the requested KDF.
+    let text = std::str::from_utf8(&key_file).unwrap();
+    let mut wire = STANDARD
+        .decode(
+            text.lines()
+                .filter(|line| !line.starts_with('-'))
+                .collect::<String>(),
+        )
+        .unwrap();
+    fn wire_len(bytes: &[u8]) -> usize {
+        u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize
+    }
+    let mut offset = b"openssh-key-v1\0".len();
+    for _ in 0..2 {
+        offset += 4 + wire_len(&wire[offset..]);
+    }
+    let rounds = offset + 8 + wire_len(&wire[offset + 4..]);
+    wire[rounds..rounds + 4].copy_from_slice(&65u32.to_be_bytes());
+    let encoded = STANDARD.encode(wire);
+    let mut modified = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    for line in encoded.as_bytes().chunks(70) {
+        modified.push_str(std::str::from_utf8(line).unwrap());
+        modified.push('\n');
+    }
+    modified.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+    assert!(matches!(
+        Identity::read(modified.as_bytes(), password),
+        Err(Error::SshWorkFactor)
+    ));
+    assert_eq!(prompts.load(Ordering::Relaxed), 2);
 }
 
 #[derive(Clone)]
-struct TestPassword;
+struct TestPassword {
+    count: Arc<AtomicUsize>,
+    value: &'static str,
+}
 
 impl vaelcrypt_core::Callbacks for TestPassword {
     fn display_message(&self, _: &str) {}
@@ -300,7 +441,8 @@ impl vaelcrypt_core::Callbacks for TestPassword {
         None
     }
     fn request_passphrase(&self, _: &str) -> Option<vaelcrypt_core::SecretString> {
-        Some("test-only".into())
+        self.count.fetch_add(1, Ordering::Relaxed);
+        Some(self.value.into())
     }
 }
 
@@ -310,6 +452,7 @@ fn file_publication_preserves_existing_entries_and_hides_failures() {
     let root = root.path();
     let path = root.join("out");
     let error = write_new_file(&path, |file| {
+        assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
         file.write_all(b"unpublished bytes")?;
         Err(io::Error::from(io::ErrorKind::InvalidData).into())
     })

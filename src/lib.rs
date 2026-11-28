@@ -1,7 +1,7 @@
 //! Local age encryption and pinned public-recipient management for Vaelcrypt clients.
 //!
-//! Use [`write_new_file`] for jobs that publish to disk, so an interrupted or
-//! unauthenticated stream does not appear as a completed output file.
+//! Use [`write_new_file`] for plaintext on Unix, or [`write_new_ciphertext_file`]
+//! for ciphertext, so a failed stream does not appear as a completed output file.
 //! Prefer dedicated age keys. SSH RSA support is intended for offline
 //! interoperability: the upstream RSA dependency has [a timing advisory]
 //! and should not be used for a remotely observable decryption service.
@@ -12,13 +12,13 @@
 //! # #[cfg(unix)]
 //! # fn main() -> vaelcrypt_core::Result<()> {
 //! use std::fs::File;
-//! use vaelcrypt_core::{Encryption, KeyKind, encrypt, generate_identity, write_new_file};
+//! use vaelcrypt_core::{Encryption, KeyKind, encrypt, generate_identity, write_new_ciphertext_file};
 //!
 //! let directory = tempfile::tempdir()?;
 //! let recipient = generate_identity(&directory.path().join("private"), KeyKind::Age)?;
 //! let plaintext = directory.path().join("message");
 //! std::fs::write(&plaintext, b"example message")?;
-//! write_new_file(&plaintext.with_extension("age"), |output| {
+//! write_new_ciphertext_file(&plaintext.with_extension("age"), |output| {
 //!     encrypt(File::open(&plaintext)?, output, Encryption::Recipients(&[recipient]), false)
 //! })?;
 //! # Ok(())
@@ -36,7 +36,8 @@ mod remote;
 pub use age::{Callbacks, NoCallbacks, secrecy::SecretString};
 pub use archive::encrypt_bundle;
 pub use crypto::{
-    Credentials, Encryption, Identity, Recipient, RecipientKind, decrypt, encrypt, write_new_file,
+    Credentials, Encryption, Identity, Recipient, RecipientKind, decrypt, encrypt,
+    write_new_ciphertext_file, write_new_file,
 };
 pub use identity::{KeyKind, generate_identity, identity_recipients};
 pub use keybook::{Contact, Keybook, Member, PinUpdate};
@@ -52,6 +53,9 @@ pub enum Error {
     /// The requested output already exists, including a symlink.
     #[error("output already exists; nothing was replaced")]
     OutputExists,
+    /// Private filesystem staging is unavailable on this platform.
+    #[error("private file output is not available on this platform")]
+    PrivateOutputUnsupported,
     /// The input was not a supported public key.
     #[error(
         "invalid or unsupported recipient (expected age X25519, ssh-ed25519, or ssh-rsa ≥ 2048 bits)"
@@ -60,6 +64,9 @@ pub enum Error {
     /// The identity data is not a supported private key file.
     #[error("invalid or unsupported identity file")]
     Identity,
+    /// The encrypted OpenSSH key requests more bcrypt work than this build allows.
+    #[error("encrypted OpenSSH identity exceeds the limit of 64 bcrypt rounds")]
+    SshWorkFactor,
     /// Failed to generate or serialize a private key.
     #[error("key generation failed")]
     KeyGeneration,
@@ -114,6 +121,9 @@ pub enum Error {
     /// The pins have changed since the diff was prepared.
     #[error("pins changed since preview; fetch and review again")]
     StaleUpdate,
+    /// The proposal was prepared by another open keybook instance.
+    #[error("pin proposal belongs to a different keybook instance; preview and review again")]
+    WrongKeybook,
     /// Groups cannot reference themselves, directly or indirectly.
     #[error("group membership would form a cycle")]
     GroupCycle,
