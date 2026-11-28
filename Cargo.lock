@@ -5285,6 +5285,7 @@ dependencies = [
  "base64 0.22.1",
  "bech32",
  "curve25519-dalek",
+ "directories",
  "rand_core 0.6.4",
  "reqwest",
  "rusqlite",

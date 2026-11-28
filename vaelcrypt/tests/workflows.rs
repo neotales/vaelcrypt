@@ -16,8 +16,203 @@ use vaelcrypt_core::{
 
 fn cli(directory: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vcrypt"));
-    command.current_dir(directory).args(args);
     command
+        .current_dir(directory)
+        .env("XDG_CONFIG_HOME", directory.join("config"))
+        .env("XDG_DATA_HOME", directory.join("data"))
+        .args(args);
+    command
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configured_sender_uses_ordinary_age_recipients_for_files_and_bundles() {
+    let root = tempdir().unwrap();
+    let root = root.path();
+    fs::write(root.join("plain"), b"file payload").unwrap();
+    let sender = generate_identity(&root.join("sender"), KeyKind::Age).unwrap();
+    let other = generate_identity(&root.join("other"), KeyKind::Age).unwrap();
+    ok(&mut cli(root, &["key", "self", "set", sender.as_str()]));
+    assert_eq!(
+        ok(&mut cli(root, &["key", "self", "show"])).stdout,
+        format!("{}\n", sender.as_str()).as_bytes()
+    );
+    assert!(!root.join("data").exists()); // The default keybook is not created or changed.
+    ok(&mut cli(
+        root,
+        &["group", "create", "--db", "pins.db", "team"],
+    ));
+    ok(&mut cli(
+        root,
+        &["group", "add", "--db", "pins.db", "team", other.as_str()],
+    ));
+    for command in ["encrypt", "bundle"] {
+        for opt_out in [false, true] {
+            let file = format!("{command}-{opt_out}.age");
+            let mut args = vec![command, "-o", &file, "plain"];
+            if command == "encrypt" {
+                args.extend(["--to", other.as_str()]);
+            } else {
+                args.extend(["--db", "pins.db", "--group", "team"]);
+            }
+            if opt_out {
+                args.push("--no-self");
+            }
+            let output = ok(&mut cli(root, &args));
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+            let payload = ok(&mut external(root, "age", &["-d", "-i", "other", &file])).stdout;
+            if command == "encrypt" {
+                assert_eq!(payload, b"file payload");
+            } else {
+                let archive = zstd_fixture(&payload);
+                assert_eq!(archive, b"file payload");
+            }
+            let result = external(root, "age", &["-d", "-i", "sender", &file])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), !opt_out);
+            if !opt_out {
+                assert_eq!(result.stdout, payload);
+            }
+        }
+    }
+
+    // The switch controls auto-inclusion, not explicitly requested entries.
+    ok(&mut cli(
+        root,
+        &["encrypt", "--no-self", "--to", sender.as_str(), "plain"],
+    ));
+    assert_eq!(
+        ok(&mut external(
+            root,
+            "age",
+            &["-d", "-i", "sender", "plain.age"]
+        ))
+        .stdout,
+        b"file payload"
+    );
+    ok(&mut cli(root, &["key", "self", "clear"]));
+    assert!(!root.join("config/vaelcrypt/sender-recipient").exists());
+    assert!(root.join("sender").is_file());
+    let result = ok(&mut cli(
+        root,
+        &[
+            "encrypt",
+            "--to",
+            other.as_str(),
+            "-o",
+            "missing.age",
+            "plain",
+        ],
+    ));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no own public key configured"));
+    assert_eq!(
+        ok(&mut external(
+            root,
+            "age",
+            &["-d", "-i", "other", "missing.age"]
+        ))
+        .stdout,
+        b"file payload"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn zstd_fixture(payload: &[u8]) -> Vec<u8> {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("bundle.tar.zst"), payload).unwrap();
+    ok(&mut external(
+        root.path(),
+        "tar",
+        &["--zstd", "-xOf", "bundle.tar.zst", "plain"],
+    ))
+    .stdout
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn invalid_sender_settings_fail_closed_without_echoing_input() {
+    let root = tempdir().unwrap();
+    let root = root.path();
+    let sender = generate_identity(&root.join("sender"), KeyKind::SshEd25519).unwrap();
+    let settings = root.join("config/vaelcrypt/sender-recipient");
+    let unexpected = "synthetic-private-material";
+    let initial = format!("{} {unexpected}", sender.as_str());
+    ok(&mut cli(root, &["key", "self", "set", &initial]));
+    assert_eq!(
+        fs::read_to_string(&settings).unwrap(),
+        format!("{}\n", sender.as_str())
+    );
+    let malformed = cli(root, &["key", "self", "set", unexpected])
+        .output()
+        .unwrap();
+    assert!(!malformed.status.success());
+    assert!(malformed.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&malformed.stderr).contains(unexpected));
+    assert_eq!(
+        fs::read_to_string(&settings).unwrap().trim(),
+        sender.as_str()
+    );
+
+    fs::write(root.join("plain"), b"payload").unwrap();
+    for input in [
+        vec![0xff],
+        Vec::new(),
+        vec![b'x'; 20_000],
+        format!("{}\n{unexpected}\n", sender.as_str()).into_bytes(),
+        initial.into_bytes(),
+    ] {
+        fs::write(&settings, input).unwrap();
+        let result = cli(root, &["encrypt", "--to", sender.as_str(), "plain"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("own public key settings are invalid"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(unexpected));
+        assert!(result.stdout.is_empty());
+        assert!(!root.join("plain.age").exists());
+    }
+    fs::remove_file(&settings).unwrap();
+    fs::create_dir(&settings).unwrap();
+    fails(
+        &mut cli(root, &["encrypt", "--to", sender.as_str(), "plain"]),
+        "could not read own public key settings",
+    );
+    fs::remove_dir(&settings).unwrap();
+    symlink("missing-target", &settings).unwrap();
+    fails(
+        &mut cli(root, &["key", "self", "show"]),
+        "could not read own public key settings",
+    );
+    ok(&mut cli(
+        root,
+        &["encrypt", "--to", sender.as_str(), "--no-self", "plain"],
+    ));
+    ok(&mut cli(root, &["key", "self", "clear"]));
+    assert!(!settings.is_symlink());
+    fails(
+        &mut cli(root, &["encrypt", "--passphrase", "--no-self", "plain"]),
+        "invalid arguments",
+    );
+    fails(
+        &mut cli(
+            root,
+            &[
+                "bundle",
+                "--passphrase",
+                "--no-self",
+                "-o",
+                "bundle.age",
+                "plain",
+            ],
+        ),
+        "invalid arguments",
+    );
 }
 
 fn external(directory: &Path, program: &str, args: &[&str]) -> Command {
@@ -121,8 +316,20 @@ fn cli_interoperates_with_age_and_seals_pinned_groups_offline() {
     ok(&mut cli(
         root,
         &[
-            "encrypt", "--db", "pins.db", "--group", "ops", "--group", "eng", "--to", "alice",
-            "--to", recipient, "--armor", "plain",
+            "encrypt",
+            "--db",
+            "pins.db",
+            "--group",
+            "ops",
+            "--group",
+            "eng",
+            "--to",
+            "alice",
+            "--to",
+            recipient,
+            "--armor",
+            "--no-self",
+            "plain",
         ],
     ));
     assert!(
@@ -155,7 +362,15 @@ fn cli_interoperates_with_age_and_seals_pinned_groups_offline() {
 
     let mut command = cli(
         root,
-        &["encrypt", "--to", recipient, "-o", "stdin.age", "-"],
+        &[
+            "encrypt",
+            "--no-self",
+            "--to",
+            recipient,
+            "-o",
+            "stdin.age",
+            "-",
+        ],
     );
     let mut child = command
         .stdin(Stdio::piped())
@@ -223,6 +438,7 @@ fn openssh_keys_interoperate_in_both_directions() {
         root,
         &[
             "encrypt",
+            "--no-self",
             "--to",
             ed,
             "--to",
@@ -732,6 +948,7 @@ fn flat_bundles_are_interoperable_and_reject_unsafe_inputs() {
         root,
         &[
             "bundle",
+            "--no-self",
             "--to",
             recipient.as_str(),
             "-o",
@@ -776,6 +993,7 @@ fn flat_bundles_are_interoperable_and_reject_unsafe_inputs() {
                 root,
                 &[
                     "bundle",
+                    "--no-self",
                     "--to",
                     recipient.as_str(),
                     "-o",

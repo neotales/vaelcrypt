@@ -11,6 +11,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use vaelcrypt_core::{Error, SenderSettings};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Mode {
@@ -24,6 +25,31 @@ pub(crate) enum Credential {
     #[default]
     Passphrase,
     Identity,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum SenderStatus {
+    Configured,
+    Missing,
+    Invalid,
+    Unreadable,
+}
+
+impl SenderStatus {
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Self::Configured => "Your configured public key will be included.",
+            Self::Missing => {
+                "No own public key configured. Only explicitly entered recipients can decrypt. Set your key on the Keys page."
+            }
+            Self::Invalid => {
+                "Own public key settings are invalid. Set or clear your key on the Keys page, or turn off Include my key for this batch."
+            }
+            Self::Unreadable => {
+                "Couldn’t read own public key settings. Check permissions or turn off Include my key for this batch."
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -62,6 +88,9 @@ pub(crate) struct State {
     pub(crate) primary: TextEdit,
     pub(crate) confirmation: TextEdit,
     pub(crate) recipients: TextEdit,
+    pub(crate) include_sender: bool,
+    pub(crate) sender_status: SenderStatus,
+    pub(crate) sender_settings: vaelcrypt_core::Result<SenderSettings>,
     pub(crate) queue_notice: Option<String>,
     pub(crate) phase: Phase,
     pub(crate) over: bool,
@@ -85,6 +114,9 @@ impl Default for State {
             primary: TextEdit::new("").secure(),
             confirmation: TextEdit::new("").secure(),
             recipients: TextEdit::new(""),
+            include_sender: true,
+            sender_status: SenderStatus::Missing,
+            sender_settings: SenderSettings::for_user(),
             queue_notice: None,
             phase: Phase::Idle,
             over: false,
@@ -174,7 +206,43 @@ impl State {
         self.confirmation.clear();
         self.recipients.clear();
         self.identity = None;
+        self.include_sender = true;
+        if self.mode == Mode::Encrypt && self.credential == Credential::Identity {
+            self.refresh_sender();
+        }
         self.phase = Phase::Idle;
+    }
+
+    /// Toggle automatic sender access for recipient batches in the current form.
+    pub(crate) fn toggle_sender(&mut self, _: &mut Tx) {
+        if self.editable() && self.mode == Mode::Encrypt && self.credential == Credential::Identity
+        {
+            self.include_sender = !self.include_sender;
+            if self.include_sender {
+                self.refresh_sender();
+            }
+            if matches!(self.phase, Phase::Error(_)) {
+                self.phase = Phase::Idle;
+            }
+        }
+    }
+
+    pub(crate) fn refresh_sender(&mut self) {
+        let result = self
+            .sender_settings
+            .as_ref()
+            .map_err(|_| Error::SenderSettingsRead)
+            .and_then(SenderSettings::load);
+        self.update_sender_status(result.map(|key| key.is_some()));
+    }
+
+    fn update_sender_status(&mut self, result: vaelcrypt_core::Result<bool>) {
+        self.sender_status = match result {
+            Ok(true) => SenderStatus::Configured,
+            Ok(false) => SenderStatus::Missing,
+            Err(Error::SenderSettingsInvalid) => SenderStatus::Invalid,
+            Err(_) => SenderStatus::Unreadable,
+        };
     }
 
     pub(crate) fn drop_sources(&mut self, paths: &[PathBuf], _: &mut Tx) {
@@ -448,9 +516,9 @@ impl State {
                     .map(str::trim)
                     .filter(|line| !line.is_empty())
                     .take(129)
-                    .map(str::parse)
+                    .map(str::parse::<vaelcrypt_core::Recipient>)
                     .collect::<Result<Vec<_>, _>>();
-                let Ok(recipients) = recipients else {
+                let Ok(mut recipients) = recipients else {
                     self.phase = Phase::Error(
                         "Enter an age X25519, SSH Ed25519 or SSH RSA ≥ 2048-bit public key on each line.",
                     );
@@ -459,6 +527,27 @@ impl State {
                 if !(1..=128).contains(&recipients.len()) {
                     self.phase = Phase::Error("Enter 1–128 public recipients.");
                     return None;
+                }
+                recipients.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+                recipients.dedup_by(|left, right| left.as_str() == right.as_str());
+                if self.include_sender {
+                    let result = self
+                        .sender_settings
+                        .as_ref()
+                        .map_err(|_| Error::SenderSettingsRead)
+                        .and_then(|settings| settings.include(&mut recipients));
+                    let failed = result.is_err();
+                    if matches!(result, Err(Error::Limit)) {
+                        self.phase = Phase::Error(
+                            "Including your key would exceed 128 recipients. Remove a recipient or turn off Include my key.",
+                        );
+                        return None;
+                    }
+                    self.update_sender_status(result);
+                    if failed {
+                        self.phase = Phase::Error(self.sender_status.message());
+                        return None;
+                    }
                 }
                 Operation::EncryptRecipients(recipients)
             }

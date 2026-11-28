@@ -8,11 +8,15 @@ trap 'rm -rf "$work"' EXIT
 mkdir -m 700 "$work/runtime"
 mkdir "$work/decrypted"
 export XDG_RUNTIME_DIR="$work/runtime"
+export XDG_CONFIG_HOME="$work/config"
+mkdir -p "$XDG_CONFIG_HOME/vaelcrypt"
 binary="$target/debug/vaelcrypt-ui"
 printf 'headless fixture\n' > "$work/one.txt"
 printf 'existing output\n' > "$work/two.txt.age"
 printf 'second headless fixture\n' > "$work/two.txt"
 age-keygen -o "$work/identity" 2>/dev/null
+age-keygen -o "$work/sender" 2>/dev/null
+age-keygen -y "$work/sender" > "$XDG_CONFIG_HOME/vaelcrypt/sender-recipient"
 ssh-keygen -q -t ed25519 -a 4 -N synthetic-ssh-fixture -C smoke-fixture -f "$work/ssh-identity"
 python3 - "$work" "$(age-keygen -y "$work/identity")" <<'PY'
 import json, pathlib, sys
@@ -31,6 +35,7 @@ fixtures = {
         {"t": 0.1, "type": "tap", "key": "keys"},
         {"t": 0.3, "type": "tap", "key": "generate-age"},
         {"t": 0.5, "type": "file-dialog", "path": str(work / "generated.identity")},
+        {"t": 1.2, "type": "tap", "key": "set-sender"},
     ],
     "decrypt": [
         {"t": 0.1, "drop_files": {"paths": [str(work / "one.txt.age")], "key": "source-drop"}},
@@ -43,6 +48,10 @@ fixtures = {
         {"t": 1.5, "type": "tap", "key": "start"},
     ],
 }
+fixtures["opt-out"] = fixtures["run"][:-1] + [
+    {"t": 1.1, "type": "tap", "key": "include-sender"},
+    fixtures["run"][-1],
+]
 fixtures["retry"] = fixtures["run"] + [
     {"t": 1.8, "type": "scroll", "key": "queue-scroll", "dy": -100, "dur": 0.25},
     {"t": 2.2, "type": "tap", "key": "output-1"},
@@ -68,6 +77,7 @@ grep -q 'FILE QUEUE.*2' "$work/drop-tree.json"
 render --script "$work/run.json" --frames 120 --realtime --tree "$work/run-tree.json"
 test -f "$work/one.txt.age" || { echo "Explicit start did not save the first fixture." >&2; exit 1; }
 age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
+age --decrypt -i "$work/sender" "$work/one.txt.age" | cmp "$work/one.txt" -
 printf 'existing output\n' | cmp "$work/two.txt.age" -
 grep -q '1 saved, 1 failed' "$work/run-tree.json"
 grep -q 'FILE QUEUE.*2' "$work/run-tree.json"
@@ -84,15 +94,23 @@ if grep -q 'synthetic-ssh-fixture' "$work/ssh-entry-tree.json"; then
     exit 1
 fi
 rm "$work/one.txt.age"
+render --script "$work/opt-out.json" --frames 120 --realtime --tree "$work/opt-out-tree.json"
+age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
+if age --decrypt -i "$work/sender" "$work/one.txt.age" >/dev/null 2>&1; then
+    echo "Sender must not have access after opting out." >&2
+    exit 1
+fi
+rm "$work/one.txt.age"
 render --script "$work/retry.json" --frames 258 --realtime --tree "$work/retry-tree.json"
 age --decrypt -i "$work/identity" "$work/renamed-two.age" | cmp "$work/two.txt" -
 printf 'existing output\n' | cmp "$work/two.txt.age" -
 grep -q '1 saved. Originals unchanged.' "$work/retry-tree.json"
-render --script "$work/key.json" --frames 72 --realtime --tree "$work/key-tree.json"
+render --script "$work/key.json" --frames 108 --realtime --tree "$work/key-tree.json"
 test "$(stat -c '%a' "$work/generated.identity")" = 600
 grep -Fq "$(age-keygen -y "$work/generated.identity")" "$work/key-tree.json"
+age-keygen -y "$work/generated.identity" | cmp "$XDG_CONFIG_HOME/vaelcrypt/sender-recipient" -
 if grep -q 'AGE-SECRET-KEY-' "$work/key-tree.json"; then
     echo "The headless tree must not contain a private key." >&2
     exit 1
 fi
-printf 'Headless smoke: drop-only, explicit start, mixed age/SSH recipients, age CLI interoperability, locked SSH unlock, conflict recovery, and key generation passed.\n'
+printf 'Headless smoke: queue, mixed recipients, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, and key configuration passed.\n'

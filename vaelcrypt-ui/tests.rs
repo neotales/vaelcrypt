@@ -23,6 +23,61 @@ fn click(rt: &mut Runtime<State>, key: &str) {
     rt.frame(0.02);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sender_control_reports_missing_or_broken_settings_without_affecting_other_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings");
+    let key = core::generate_identity(&dir.path().join("explicit"), KeyKind::Age).unwrap();
+    let source = dir.path().join("plain");
+    fs::write(&source, b"example").unwrap();
+    let state = State {
+        sender_settings: Ok(core::SenderSettings::at(path.clone())),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| s.add_sources(&[source]));
+    rt.frame(0.02);
+    click(&mut rt, "key-mode");
+    let checked = |rt: &Runtime<State>| {
+        let tree = rt.accessibility_tree();
+        let node = &tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("include-sender"))
+            .unwrap()
+            .1;
+        assert_eq!(node.role(), Role::CheckBox);
+        node.toggled()
+    };
+    assert_eq!(checked(&rt), Some(Toggled::True));
+    assert!(format!("{:?}", rt.accessibility_tree()).contains("No own public key configured"));
+
+    // The settings change after rendering, but the batch resolves them afresh.
+    let unexpected = "synthetic-private-material";
+    fs::write(&path, unexpected).unwrap();
+    rt.update(|s, _| s.recipients = rune::TextEdit::new(key.as_str()));
+    rt.frame(0.02);
+    click(&mut rt, "start");
+    assert!(matches!(rt.state.phase, Phase::Error(msg) if msg.contains("settings are invalid")));
+    assert!(!format!("{:?}", rt.accessibility_tree()).contains(unexpected));
+    click(&mut rt, "include-sender");
+    assert_eq!(checked(&rt), Some(Toggled::False));
+    click(&mut rt, "start");
+    assert!(matches!(rt.state.phase, Phase::Idle)); // No production AppHandle in this runtime.
+
+    click(&mut rt, "passphrase-mode");
+    assert!(rt.find("include-sender").is_none());
+    rt.update(|s, _| {
+        s.primary = rune::TextEdit::new("test-only").secure();
+        s.confirmation = rune::TextEdit::new("test-only").secure();
+    });
+    rt.frame(0.02);
+    click(&mut rt, "start");
+    assert!(matches!(rt.state.phase, Phase::Idle));
+}
+
 #[test]
 fn drops_and_browse_only_edit_a_visible_queue() {
     let dir = tempfile::tempdir().unwrap();

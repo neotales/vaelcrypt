@@ -32,6 +32,7 @@ mod crypto;
 mod identity;
 mod keybook;
 mod remote;
+mod sender;
 
 pub use age::{Callbacks, NoCallbacks, secrecy::SecretString};
 pub use archive::encrypt_bundle;
@@ -42,6 +43,7 @@ pub use crypto::{
 pub use identity::{KeyKind, generate_identity, generate_identity_unnamed, identity_recipients};
 pub use keybook::{Contact, Keybook, Member, PinUpdate};
 pub use remote::{FetchedKeys, RemoteSource, fetch_keys};
+pub use sender::SenderSettings;
 
 /// Failures returned by the shared core. Messages do not echo user input or secrets.
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +69,15 @@ pub enum Error {
         "invalid or unsupported recipient (expected age X25519, ssh-ed25519, or ssh-rsa ≥ 2048 bits)"
     )]
     Recipient,
+    /// The per-user sender setting could not be read safely.
+    #[error("could not read own public key settings")]
+    SenderSettingsRead,
+    /// The setting does not contain exactly one canonical public recipient.
+    #[error("own public key settings are invalid; set or clear the configured key")]
+    SenderSettingsInvalid,
+    /// The per-user sender setting could not be changed.
+    #[error("could not update own public key settings")]
+    SenderSettingsWrite,
     /// The identity data is not a supported private key file.
     #[error("invalid or unsupported identity file")]
     Identity,

@@ -2,7 +2,7 @@
 
 use crate::{
     adapter::Progress,
-    model::{Credential, Mode, Phase, State, display_name},
+    model::{Credential, Mode, Phase, SenderStatus, State, display_name},
 };
 use rune::{
     Color, Cursor, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input, tok::TextStyle,
@@ -409,14 +409,26 @@ fn key_tools(s: &State, p: &Palette) -> El {
                             .selectable(true),
                     ),
             )
-            .child(row().child(button(
-                p,
-                "copy-public",
-                "Copy public key",
-                true,
-                enabled,
-                State::copy_public,
-            )))
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(button(
+                        p,
+                        "copy-public",
+                        "Copy public key",
+                        true,
+                        enabled,
+                        State::copy_public,
+                    ))
+                    .child(button(
+                        p,
+                        "set-sender",
+                        "Use as my key",
+                        false,
+                        enabled && !public.contains('\n'),
+                        State::set_sender,
+                    )),
+            )
     } else {
         output
     };
@@ -437,7 +449,14 @@ fn key_tools(s: &State, p: &Palette) -> El {
         .child(output.radius(13.0).fill(p.surface).border(1.0, p.border))
         .child(col().w_full().padding(14.0).gap(8.0).radius(13.0).fill(p.surface).border(1.0, p.border)
             .child(ink("03  /  CREDENTIAL STORAGE", MICRO, p.accent))
-            .child(ink("Passphrases are not saved. Identity files stay where you save them. There is no vault, OS keyring or ssh-agent integration.", BODY, p.quiet).wrap()))
+            .child(ink("Passphrases are not saved. Identity files stay where you save them. There is no vault, OS keyring or ssh-agent integration.", BODY, p.quiet).wrap())
+            .child(ink(match s.sender_status {
+                SenderStatus::Configured => "Own public key configured. The desktop and CLI use it for recipient encryption.",
+                SenderStatus::Missing => "No own public key configured. Use a public key above only if you control its private identity.",
+                SenderStatus::Invalid => "Own public key settings are invalid. Set a new key or clear the setting.",
+                SenderStatus::Unreadable => "Couldn’t read own public key settings.",
+            }, BODY, p.quiet).wrap().role("status"))
+            .child(row().child(button(p, "clear-sender", "Clear my key", false, enabled && s.sender_status != SenderStatus::Missing, State::clear_sender))))
 }
 
 fn queue(s: &State, p: &Palette) -> El {
@@ -649,14 +668,30 @@ fn credentials(s: &State, p: &Palette) -> El {
                 &mut s.primary
             })
         }
-        (Mode::Encrypt, Credential::Identity) => field(
-            p,
-            "recipient",
-            "Public recipients (one key per line)",
-            &s.recipients,
-            enabled,
-            |s| &mut s.recipients,
-        ),
+        (Mode::Encrypt, Credential::Identity) => col()
+            .gap(8.0)
+            .child(field(
+                p,
+                "recipient",
+                "Public recipients (one key per line)",
+                &s.recipients,
+                enabled,
+                |s| &mut s.recipients,
+            ))
+            .child(
+                row().child(
+                    button(
+                        p,
+                        "include-sender",
+                        "Include my key",
+                        s.include_sender,
+                        enabled,
+                        State::toggle_sender,
+                    )
+                    .role("checkbox")
+                    .checked(s.include_sender),
+                ),
+            ),
         (Mode::Decrypt, Credential::Identity) => col()
             .gap(12.0)
             .child(
@@ -701,8 +736,9 @@ fn credentials(s: &State, p: &Palette) -> El {
         (Mode::Decrypt, Credential::Passphrase) => {
             "Enter the passphrase used to encrypt this file."
         }
+        (Mode::Encrypt, Credential::Identity) if s.include_sender => s.sender_status.message(),
         (Mode::Encrypt, Credential::Identity) => {
-            "Paste only public age or SSH keys. Your own public key is not added automatically. Include it or you may not be able to decrypt."
+            "Automatic inclusion is off. Only explicitly entered recipients can decrypt."
         }
         (Mode::Decrypt, Credential::Identity) => {
             "Use an age or OpenSSH identity. Leave the passphrase blank for an unencrypted identity."

@@ -16,7 +16,10 @@ fn main() -> std::process::ExitCode {
     let app = App::new(AppSpec {
         scenes: &[
             ("light", |s: &mut State| s.light = true),
-            ("keys", |s: &mut State| s.keys.open = true),
+            ("keys", |s: &mut State| {
+                s.keys.open = true;
+                s.refresh_sender();
+            }),
         ],
         ..AppSpec::new("Vaelcrypt", SIZE, State::default, view::render)
     })

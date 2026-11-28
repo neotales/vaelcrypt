@@ -6,7 +6,7 @@ use age::secrecy::ExposeSecret;
 use serde::Deserialize;
 use vaelcrypt_core::{
     Callbacks, Credentials, Encryption, Error, Identity, KeyKind, Keybook, Member, PinUpdate,
-    Recipient, Result, SecretString, decrypt, encrypt, encrypt_bundle, fetch_keys,
+    Recipient, Result, SecretString, SenderSettings, decrypt, encrypt, encrypt_bundle, fetch_keys,
     generate_identity, identity_recipients, write_new_ciphertext_file, write_new_file,
 };
 
@@ -14,9 +14,9 @@ const USAGE: &str = "
 Vaelcrypt — local age encryption and pinned public keys.
 
 Usage:
-  vcrypt encrypt [--db=<db>] [--armor] [-o <output>] (--to=<recipient>... | --group=<group>...)... <input>
+  vcrypt encrypt [--db=<db>] [--armor] [--no-self] [-o <output>] (--to=<recipient>... | --group=<group>...)... <input>
   vcrypt encrypt [--armor] [-o <output>] --passphrase <input>
-  vcrypt bundle [--db=<db>] [--armor] -o <output> (--to=<recipient>... | --group=<group>...)... <file>...
+  vcrypt bundle [--db=<db>] [--armor] [--no-self] -o <output> (--to=<recipient>... | --group=<group>...)... <file>...
   vcrypt bundle [--armor] -o <output> --passphrase <file>...
   vcrypt decrypt [-o <output>] (--identity=<file>... | --passphrase) <input>
   vcrypt key add [--db=<db>] (--name=<name> <public-key> | <account>)
@@ -24,6 +24,8 @@ Usage:
   vcrypt key list [--db=<db>] [--search=<term>]
   vcrypt key generate (age | ssh-ed25519) -o <output>
   vcrypt key public <identity-file>
+  vcrypt key self set <public-key>
+  vcrypt key self (show | clear)
   vcrypt group create [--db=<db>] <name>
   vcrypt group add [--db=<db>] <name> <member>...
   vcrypt group show [--db=<db>] <name>
@@ -38,6 +40,7 @@ Options:
   --to=<recipient>          Public key or pinned contact; repeatable. Quote SSH keys.
   --group=<group>           Include a saved group; repeatable.
   --passphrase              Prompt on the controlling terminal.
+  --no-self                 Do not auto-include your configured public key.
   --armor                   Produce ASCII-armored age output.
   --db=<db>                 Use this SQLite file instead of the user-data keybook.
   --name=<name>             Assign a local name to a manually supplied public key.
@@ -52,9 +55,10 @@ Options:
   Group members are pinned names, quoted keys, or @group for nested groups.
   Forge accounts: github:HANDLE, gitlab:HANDLE, codeberg:HANDLE, srht:HANDLE.
   Forge import and refresh require fingerprint review and interactive confirmation.
-  Encryption never fetches keys. This release does not automatically include
-  your own key, even for groups. To reopen a recipient-encrypted file yourself,
-  explicitly add a recipient whose private key you control.
+  Encryption never fetches keys. Recipient encryption adds your configured
+  public key, if any, to explicitly selected recipients (128 keys total).
+  Configure a public key you control with 'key self set'; passphrase mode
+  never uses it. '--no-self' skips auto-inclusion and does not remove explicit keys.
   Prefer dedicated age keys; SSH RSA is intended for offline interoperability.
   CLI decryption to disk requires Unix private file staging. Encrypted OpenSSH
   identities with more than 64 bcrypt rounds are not supported.
@@ -73,12 +77,16 @@ struct Args {
     cmd_generate: bool,
     cmd_age: bool,
     cmd_public: bool,
+    cmd_self: bool,
+    cmd_set: bool,
+    cmd_clear: bool,
     cmd_add: bool,
     cmd_refresh: bool,
     cmd_create: bool,
     cmd_show: bool,
     flag_armor: bool,
     flag_passphrase: bool,
+    flag_no_self: bool,
     flag_output: Option<PathBuf>,
     flag_db: Option<PathBuf>,
     flag_name: Option<String>,
@@ -193,6 +201,21 @@ fn run(args: Args) -> Result<()> {
         }
         return Ok(());
     }
+    if args.cmd_self {
+        let settings = SenderSettings::for_user()?;
+        if args.cmd_set {
+            let key = args.arg_public_key.as_deref().ok_or_else(invalid_input)?;
+            return settings.set(&key.parse()?);
+        }
+        if args.cmd_clear {
+            return settings.clear();
+        }
+        let mut stdout = io::stdout().lock();
+        return match settings.load()? {
+            Some(key) => Ok(writeln!(stdout, "{}", key.as_str())?),
+            None => Ok(writeln!(stdout, "No own public key configured.")?),
+        };
+    }
     if args.cmd_key && (args.cmd_refresh || (args.cmd_add && args.flag_name.is_none())) {
         require_confirmation_terminal()?;
     }
@@ -264,7 +287,13 @@ fn with_encryption(args: &Args, seal: impl FnOnce(Encryption<'_>) -> Result<()>)
         }
         seal(Encryption::Passphrase(password))
     } else {
-        let recipients = resolve_recipients(args)?;
+        let mut recipients = resolve_recipients(args)?;
+        if !args.flag_no_self && !SenderSettings::for_user()?.include(&mut recipients)? {
+            writeln!(
+                io::stderr().lock(),
+                "vcrypt: no own public key configured; only explicitly selected recipients can decrypt. Use 'vcrypt key self set' to configure one."
+            )?;
+        }
         seal(Encryption::Recipients(&recipients))
     }
 }

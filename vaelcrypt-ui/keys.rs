@@ -20,6 +20,9 @@ impl State {
     pub(crate) fn toggle_keys(&mut self, _: &mut Tx) {
         if self.editable() {
             self.keys.open = !self.keys.open;
+            if self.keys.open {
+                self.refresh_sender();
+            }
             self.primary.clear();
             self.confirmation.clear();
         }
@@ -87,6 +90,52 @@ impl State {
             tx.copy(public.trim_end());
             self.keys.message = Some("Public recipient copied.");
         }
+    }
+
+    /// Explicitly trust the displayed public key for future recipient encryption.
+    pub(crate) fn set_sender(&mut self, _: &mut Tx) {
+        if !self.editable() {
+            return;
+        }
+        let Some(key) = self
+            .keys
+            .public
+            .as_deref()
+            .and_then(|text| text.parse().ok())
+        else {
+            return;
+        };
+        self.keys.message = Some(
+            if self
+                .sender_settings
+                .as_ref()
+                .is_ok_and(|settings| settings.set(&key).is_ok())
+            {
+                "Own public key saved for recipient encryption."
+            } else {
+                "Couldn’t save own public key settings."
+            },
+        );
+        self.refresh_sender();
+    }
+
+    /// Remove the shared sender setting, not the private identity file.
+    pub(crate) fn clear_sender(&mut self, _: &mut Tx) {
+        if !self.editable() {
+            return;
+        }
+        self.keys.message = Some(
+            if self
+                .sender_settings
+                .as_ref()
+                .is_ok_and(|settings| settings.clear().is_ok())
+            {
+                "Own public key cleared. Identity files were not changed."
+            } else {
+                "Couldn’t clear own public key settings."
+            },
+        );
+        self.refresh_sender();
     }
 
     fn key_task(
