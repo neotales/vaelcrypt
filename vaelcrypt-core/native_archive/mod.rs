@@ -112,9 +112,7 @@ pub fn extract_archive_with_progress(
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let mut progress = Progress::new(observer);
-        progress.phase(ProgressEvent::Preparing);
-        extract_linux(input, destination, mode, &mut progress)
+        extract_linux(input, destination, mode, &mut Progress::new(observer))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -132,14 +130,25 @@ fn extract_linux(
     mode: Credentials<'_>,
     progress: &mut Progress<'_>,
 ) -> Result<()> {
-    use std::sync::Mutex;
+    use std::sync::{Mutex, TryLockError};
     use std::time::{Duration, Instant};
 
     static EXTRACTION: Mutex<()> = Mutex::new(());
-    let _slot = EXTRACTION
-        .try_lock()
-        .map_err(|_| Error::ArchiveLimit("another extraction is active in this process"))?;
+    let _slot = match EXTRACTION.try_lock() {
+        Ok(slot) => slot,
+        Err(TryLockError::WouldBlock) => {
+            return Err(Error::ArchiveLimit(
+                "another extraction is active in this process",
+            ));
+        }
+        // No shared data can be left inconsistent; this mutex is only a slot.
+        Err(TryLockError::Poisoned(error)) => {
+            EXTRACTION.clear_poison();
+            error.into_inner()
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(30 * 60);
+    progress.phase(ProgressEvent::Preparing);
     let destination =
         extract::Destination::open(destination).map_err(|error| archive_error(error, true))?;
     let mut prefix = *b"age-encryption.org/v1\n";

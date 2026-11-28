@@ -231,7 +231,7 @@ fn write_zip(
             .large_file(size >= (1 << 31))
             .with_aes_encryption(AesMode::Aes256, password);
         zip.start_file(name, options).map_err(zip_error)?;
-        let n = io::copy(&mut progress.reader((&mut reader).take(size)), &mut zip)?;
+        let n = progress.copy((&mut reader).take(size), &mut zip)?;
         if n != size || reader.read(&mut [0u8; 1])? != 0 {
             return Err(Error::ZipInput);
         }

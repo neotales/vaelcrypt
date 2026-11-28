@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -80,14 +81,13 @@ class Terminal:
             remaining_data = remaining_data[os.write(fd, remaining_data):]
 
 
+def controlling_terminal():
+    os.setsid()
+    fcntl.ioctl(2, termios.TIOCSCTTY, 0)
+
 @contextmanager
 def terminal(command, env, *, pipe=False):
     master, slave = os.openpty()
-
-    def controlling_terminal():
-        os.setsid()
-        fcntl.ioctl(2, termios.TIOCSCTTY, 0)
-
     try:
         with subprocess.Popen(
             command,
@@ -219,6 +219,78 @@ def test_stream(vcrypt, directory, env, recipient):
     assert contested.read_bytes() == b"untouched"
 
 
+def run_background_job(command):
+    modes = termios.tcgetattr(2)
+    modes[3] |= termios.TOSTOP
+    termios.tcsetattr(2, termios.TCSANOW, modes)
+    child = os.fork()
+    if child == 0:
+        os.setpgid(0, 0)
+        os.execv(command[0], command)
+    _, status = os.waitpid(child, os.WUNTRACED)
+    if os.WIFSTOPPED(status):
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+        sys.exit("background CLI was stopped by the terminal")
+    sys.exit(os.waitstatus_to_exitcode(status))
+
+
+def test_background_job(vcrypt, directory, env, recipient):
+    encrypt = [vcrypt, "encrypt", "--no-self", "--to", recipient, "-o"]
+    source = directory / "other"
+    background = directory / "background.age"
+    command = [sys.executable, Path(__file__).resolve(), "--background-job", *encrypt,
+               background, source]
+    with terminal(command, env) as tty:
+        assert not tty.finish(), "progress escaped to a background terminal"
+    assert background.is_file()
+
+
+def test_terminal_backpressure(vcrypt, directory, env, recipient):
+    encrypt = [vcrypt, "encrypt", "--no-self", "--to", recipient, "-o"]
+    source = directory / "other"
+    # Use a foreground controlling terminal here; quiet detached stderr alone
+    # would not exercise the progress writer's nonblocking output path.
+    crowded = directory / "crowded.age"
+    master, slave = os.openpty()
+    try:
+        original_flags = fcntl.fcntl(slave, fcntl.F_GETFL)
+        filler = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            # Let the line discipline settle into the undrained master queue,
+            # then fill any freed space with single bytes.
+            for _ in range(20):
+                for chunk in (b"x" * 4096, b"x"):
+                    while True:
+                        try:
+                            os.write(filler, chunk)
+                        except BlockingIOError:
+                            break
+                time.sleep(0.005)
+            with subprocess.Popen(
+                [*encrypt, crowded, source],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=slave,
+                preexec_fn=controlling_terminal,
+            ) as child:
+                try:
+                    assert child.wait(timeout=5) == 0, "full terminal prevented encryption"
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            assert crowded.is_file(), "full terminal prevented publication"
+            assert fcntl.fcntl(slave, fcntl.F_GETFL) == original_flags, (
+                "progress modified the inherited stderr flags"
+            )
+        finally:
+            os.close(filler)
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 def test_prompt(vcrypt, directory, env):
     password = b"test-only progress passphrase"
     source, ciphertext, restored = (directory / name for name in ("other", "armored.age", "restored"))
@@ -276,10 +348,15 @@ def main(vcrypt):
         (directory / "other").write_bytes(b"x" * OTHER)
         recipient = redirected([vcrypt, "key", "generate", "age", "-o", directory / "identity"], env)
         test_stream(vcrypt, directory, env, recipient.stdout.decode().strip())
+        test_background_job(vcrypt, directory, env, recipient.stdout.decode().strip())
+        test_terminal_backpressure(vcrypt, directory, env, recipient.stdout.decode().strip())
         test_packing(vcrypt, directory, env, recipient.stdout.decode().strip())
         test_prompt(vcrypt, directory, env)
-    print("CLI progress smoke: live bytes, phases, publication/auth failures, NO_COLOR, and prompt isolation passed.")
+    print("CLI progress smoke: live bytes, phases, job control, backpressure, publication/auth failures, NO_COLOR, and prompt isolation passed.")
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    if sys.argv[1] == "--background-job":
+        run_background_job(sys.argv[2:])
+    else:
+        main(Path(sys.argv[1]).resolve())

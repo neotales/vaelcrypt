@@ -335,7 +335,7 @@ pub fn encrypt_with_progress(
     let mut progress = Progress::new(observer);
     progress.phase(ProgressEvent::Preparing);
     encrypt_with(output, mode, armor, &mut progress, |output, progress| {
-        io::copy(&mut progress.reader(input), output)?;
+        progress.copy(input, output)?;
         progress.phase(ProgressEvent::Finalizing);
         Ok(())
     })
@@ -398,7 +398,7 @@ pub fn decrypt_with_progress(
     let mut progress = Progress::new(observer);
     progress.phase(ProgressEvent::Preparing);
     with_decrypted(input, mode, &mut progress, |plaintext, progress| {
-        io::copy(&mut progress.reader(plaintext), &mut output)?;
+        progress.copy(plaintext, &mut output)?;
         progress.phase(ProgressEvent::Finalizing);
         output.flush()?;
         Ok(())

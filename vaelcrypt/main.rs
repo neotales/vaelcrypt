@@ -80,10 +80,12 @@ Options:
 
   Use '-' for stdin with an explicit output file. Output to stdout is not supported.
   Default output adds '.age' on encryption or removes it on decryption.
-  'encrypt', 'decrypt', 'bundle', 'archive', 'extract', and 'zip create' show plain
-  progress lines on terminal stderr only. Counts track payload, not percentages:
-  source bytes read when sealing, plaintext bytes read when decrypting, or file
-  bytes staged when extracting. 'Complete.' appears only after publication succeeds.
+  On Linux, 'encrypt', 'decrypt', 'bundle', 'archive', 'extract', and 'zip create'
+  can show best-effort plain progress on foreground controlling-terminal stderr
+  when procfs is available. Redirecting stderr disables progress.
+  Counts track payload, not percentages: source bytes read when sealing,
+  plaintext bytes read when decrypting, or file bytes staged when extracting.
+  'Complete.' appears only after publication succeeds.
   'bundle' seals regular files as a flat TAR+Zstandard archive; conventionally
   use an output name ending in '.tar.zst.age'. Decrypt recovers the TAR.ZST.
   'archive' seals files and folders together as binary .tar.zst.age. Save

@@ -12,15 +12,28 @@
 //! # #[cfg(unix)]
 //! # fn main() -> vaelcrypt_core::Result<()> {
 //! use std::fs::File;
-//! use vaelcrypt_core::{Encryption, KeyKind, encrypt, generate_identity, write_new_ciphertext_file};
+//! use vaelcrypt_core::{
+//!     Encryption, KeyKind, ProgressEvent, encrypt_with_progress, generate_identity,
+//!     write_new_ciphertext_file,
+//! };
 //!
 //! let directory = tempfile::tempdir()?;
 //! let recipient = generate_identity(&directory.path().join("private"), KeyKind::Age)?;
 //! let plaintext = directory.path().join("message");
 //! std::fs::write(&plaintext, b"example message")?;
-//! write_new_ciphertext_file(&plaintext.with_extension("age"), |output| {
-//!     encrypt(File::open(&plaintext)?, output, Encryption::Recipients(&[recipient]), false)
-//! })?;
+//! let mut bytes_read = 0;
+//! let published = write_new_ciphertext_file(&plaintext.with_extension("age"), |output| {
+//!     encrypt_with_progress(
+//!         File::open(&plaintext)?, output, Encryption::Recipients(&[recipient]), false,
+//!         Some(&mut |event| {
+//!             if let ProgressEvent::Bytes(bytes) = event {
+//!                 bytes_read = bytes;
+//!             }
+//!         }),
+//!     )
+//! });
+//! published?; // Finalizing is not success; check the publication result.
+//! assert_eq!(bytes_read, 15);
 //! # Ok(())
 //! # }
 //! # #[cfg(not(unix))]
