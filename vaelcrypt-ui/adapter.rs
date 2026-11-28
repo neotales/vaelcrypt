@@ -49,6 +49,8 @@ pub(crate) enum Failure {
     Unlock,
     Stream,
     PrivateOutputUnsupported,
+    UnnamedOutputFilesystem,
+    UnnamedOutputProcfs,
     KeyGeneration,
 }
 
@@ -64,7 +66,13 @@ impl Failure {
             Self::Unlock => "Couldn’t unlock the age file. Check the credentials and ciphertext.",
             Self::Stream => "Couldn’t finish processing the file. No output was saved.",
             Self::PrivateOutputUnsupported => {
-                "Private output requires Linux and a destination filesystem that supports unnamed temporary files."
+                "Desktop decryption and private key generation require Linux."
+            }
+            Self::UnnamedOutputFilesystem => {
+                "This destination cannot stage private data safely. Choose a folder on a filesystem that supports unnamed temporary files."
+            }
+            Self::UnnamedOutputProcfs => {
+                "The desktop cannot safely publish private files. Run it in a Linux session with accessible procfs."
             }
             Self::KeyGeneration => "Couldn’t generate a private identity. No output was saved.",
         }
@@ -154,6 +162,8 @@ fn output_error(error: Error) -> Failure {
         Error::PrivateOutputUnsupported | Error::KeyGenerationUnsupported => {
             Failure::PrivateOutputUnsupported
         }
+        Error::UnnamedOutputFilesystem => Failure::UnnamedOutputFilesystem,
+        Error::UnnamedOutputProcfs => Failure::UnnamedOutputProcfs,
         Error::KeyGeneration => Failure::KeyGeneration,
         _ => Failure::Destination,
     }

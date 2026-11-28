@@ -474,7 +474,8 @@ pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
 /// Stages sensitive data in an unnamed mode-0600 inode, then syncs and publishes
 /// without replacement. Requires Linux, `O_TMPFILE` support in the destination
 /// filesystem and procfs for publication. Never falls back to a named temporary
-/// file. Use a trusted, stable destination directory; directory metadata is not synced.
+/// file. The path must end in a filename, not a separator or dot component.
+/// Use a trusted, stable destination directory; directory metadata is not synced.
 pub fn write_new_unnamed_file(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<()>,
@@ -539,10 +540,24 @@ fn publication_error(error: io::Error) -> Error {
 
 #[cfg(target_os = "linux")]
 fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, open, openat};
+    use rustix::fs::{
+        AtFlags, Mode, OFlags, PROC_SUPER_MAGIC, fchmod, fstat, fstatfs, linkat, open, openat,
+        statat,
+    };
     use rustix::io::Errno;
     use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
 
+    // Path::file_name normalizes `new/` and `new/.` to `new`, but linkat
+    // must not publish a different path from the one the caller requested.
+    let leaf = path
+        .as_os_str()
+        .as_bytes()
+        .rsplit(|byte| *byte == b'/')
+        .next();
+    if matches!(leaf, None | Some(b"" | b"." | b"..")) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+    }
     let parent = vacant_parent(path)?;
     let name = path
         .file_name()
@@ -553,24 +568,45 @@ fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> 
         Mode::empty(),
     )
     .map_err(io::Error::from)?;
+    let permissions = Mode::RUSR | Mode::WUSR;
     let mut pending = File::from(
         openat(
             &directory,
             ".",
             OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
+            permissions,
         )
         .map_err(|err| match err {
-            Errno::OPNOTSUPP | Errno::ISDIR | Errno::INVAL => Error::PrivateOutputUnsupported,
+            Errno::OPNOTSUPP | Errno::ISDIR | Errno::INVAL => Error::UnnamedOutputFilesystem,
             other => io::Error::from(other).into(),
         })?,
     );
+    // `openat` applies the process umask; set the final mode explicitly.
+    fchmod(&pending, permissions).map_err(io::Error::from)?;
+    let proc_fds = open(
+        "/proc/self/fd",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| Error::UnnamedOutputProcfs)?;
+    let fs = fstatfs(&proc_fds).map_err(|_| Error::UnnamedOutputProcfs)?;
+    if fs.f_type != PROC_SUPER_MAGIC {
+        return Err(Error::UnnamedOutputProcfs);
+    }
+    let fd_name = pending.as_raw_fd().to_string();
+    // Verify this really is our descriptor directory before writing.
+    let via_proc = statat(&proc_fds, fd_name.as_str(), AtFlags::empty())
+        .map_err(|_| Error::UnnamedOutputProcfs)?;
+    let staged = fstat(&pending).map_err(io::Error::from)?;
+    if (via_proc.st_dev, via_proc.st_ino) != (staged.st_dev, staged.st_ino) {
+        return Err(Error::UnnamedOutputProcfs);
+    }
     write(&mut pending)?;
     pending.sync_all()?;
     // Unlike AT_EMPTY_PATH, linking through procfs does not need a capability.
     linkat(
-        CWD,
-        format!("/proc/self/fd/{}", pending.as_raw_fd()).as_str(),
+        &proc_fds,
+        fd_name.as_str(),
         &directory,
         name,
         AtFlags::SYMLINK_FOLLOW,

@@ -53,9 +53,15 @@ pub enum Error {
     /// The requested output already exists, including a symlink.
     #[error("output already exists; nothing was replaced")]
     OutputExists,
-    /// The requested private filesystem staging is unavailable.
+    /// The requested private filesystem staging is unavailable on this platform.
     #[error("private file output is not available on this platform")]
     PrivateOutputUnsupported,
+    /// The Linux destination filesystem does not support `O_TMPFILE`.
+    #[error("destination filesystem does not support unnamed private file output")]
+    UnnamedOutputFilesystem,
+    /// Linux publication is unavailable without accessible procfs descriptors.
+    #[error("unnamed private file output requires accessible procfs")]
+    UnnamedOutputProcfs,
     /// The input was not a supported public key.
     #[error(
         "invalid or unsupported recipient (expected age X25519, ssh-ed25519, or ssh-rsa ≥ 2048 bits)"

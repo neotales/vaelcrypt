@@ -12,9 +12,12 @@ implementation between the command line and the Rune desktop app:
 Use Rust and Cargo (verified with Rust 1.100.0), Git, and a C toolchain with
 `pkg-config`. Keep `--locked` to use the checked-in dependency versions, including
 the pinned Rune revision. The first build needs access to crates.io and Rune’s
-Git repository. The desktop app was tested on Linux; it needs a supported GPU
-backend and a Wayland or X11 session to open a native window. Native file choosers
-use the XDG Desktop Portal and require a running FileChooser backend.
+Git repository. Cargo resolves the entire workspace, so a CLI-only build or
+install still fetches Rune on a cold cache, but does not compile it. Install
+the CLI with `cargo install --locked --path vaelcrypt` from the root (not `--path .`).
+Automated desktop checks run on Linux. A native window needs a supported GPU
+backend and a Wayland or X11 session. Native file choosers use the XDG Desktop
+Portal and require a running FileChooser backend.
 
 ```sh
 cargo build --locked --workspace
