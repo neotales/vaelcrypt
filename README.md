@@ -5,7 +5,7 @@ implementation between the command line and the Rune desktop app:
 
 - [`vaelcrypt`](vaelcrypt/) — the `vcrypt` CLI, including pinned recipients and bundles.
 - [`vaelcrypt-core`](vaelcrypt-core/) — key handling, streaming encryption, and safe file publication.
-- [`vaelcrypt-ui`](vaelcrypt-ui/) — the desktop file queue and identity tools.
+- [`vaelcrypt-ui`](vaelcrypt-ui/) — the desktop file queue, public keybook, and identity tools.
 
 ## Build and run
 
@@ -42,16 +42,16 @@ cargo run --locked -p vaelcrypt-ui --release
    Unpublished plaintext and private keys have no temporary filename, but
    already published files stay in place. Check the destination after restarting.
 
-Encrypt with a passphrase or paste public recipients, one per line: native age
-X25519, SSH Ed25519, or SSH RSA (at least 2048 bits). **Include my key** is on
-by default for recipient encryption. To configure it, generate an identity or
-find its public key on the **Keys** page, then select **Use as my key** below a
-single public key you control. Uncheck **Include my key** to skip automatic
-inclusion for the current recipient form. Encryption writes binary age; decryption also reads
-ASCII-armored age. To decrypt with an identity, select a native age or supported
-OpenSSH identity file. For a locked OpenSSH key, supply its passphrase in the
-separate masked field. The core rejects keys above 64 bcrypt rounds. Prefer
-dedicated age identities; SSH RSA is intended for offline interoperability.
+Encrypt with a passphrase, or select **Age or SSH key** to paste public
+recipients (one per line) and/or choose recipients from the keybook. Supported
+public keys are native age X25519, SSH Ed25519, and SSH RSA (at least 2048 bits).
+Encryption writes binary age; decryption also reads ASCII-armored age.
+To decrypt with an identity, select a native age or supported OpenSSH identity
+file. For a locked OpenSSH key, supply its passphrase in the separate masked
+field. The core rejects keys above 64 bcrypt rounds. SSH recipients add a tag to
+the age header that can be matched to their public key. Prefer a dedicated
+native age identity if that correlation matters; SSH RSA is intended for offline
+interoperability.
 
 The **Keys** page generates age or SSH Ed25519 identities and derives shareable
 public keys from existing files. For an encrypted OpenSSH identity, the derived
@@ -63,20 +63,72 @@ in an unnamed owner-only inode and publishes it without overwrite only on
 success; the desktop will not fall back to a named plaintext temporary file.
 This is not a disk-encryption guarantee.
 
-The desktop does not persist its queue or passphrases. It does not use the CLI
-keybook, offer an encrypted vault, use the OS keyring or ssh-agent, or claim FIPS
-compliance. Do not use Rune’s debug capture tools with real credentials.
+The desktop does not persist its queue or passphrases. It does not offer an
+encrypted vault, use the OS keyring or ssh-agent, or claim FIPS compliance.
+Do not use Rune’s debug capture tools with real credentials.
+
+### Desktop public keybook
+
+The desktop and CLI share the default local SQLite keybook. On Linux it is
+`${XDG_DATA_HOME:-$HOME/.local/share}/vaelcrypt/keybook.sqlite3`. The desktop
+does not open alternate databases selected with the CLI’s `--db` option. Keep
+the data directory under your control: the database holds public keys, account
+names, and groups, not private identities or passphrases.
+
+1. In **Keybook → Import / refresh**, enter `github:NAME`, `gitlab:NAME`,
+   `codeberg:NAME`, or `srht:NAME`. Only **Fetch preview** contacts a forge.
+   The preview shows new, kept, and removed fingerprints without changing
+   trusted keys. An import and a refresh both require approval to change
+   pins. Verify every proposed fingerprint with the account owner
+   through a separate trusted channel, check **I verified the proposed
+   fingerprints**, then choose **Trust and save these pins**. Close the
+   preview if any fingerprint is unexpected. Every saved key for that
+   account can decrypt future files sent to the contact.
+2. In **Browse cache**, search by contact or group name, key type, or
+   fingerprint. If there are more than 40 matches, narrow the search.
+   **Reload cache** reads local changes made by the CLI without contacting a
+   forge. To build a group, check contacts or other groups in
+   **Browse cache**, then use **Manage groups** to create a group and choose
+   **Add checked members**. Use **Inspect members** to see the direct members.
+   Groups cannot contain cycles, and an empty group cannot be used to encrypt.
+3. In **Encrypt → Age or SSH key**, choose **Choose cached…**. Check one or
+   more contacts or groups, choose **Review selection**, then **Use these keys
+   for queue**. Review shows the exact keys resolved offline, including nested
+   members. The confirmed keys stay fixed even if the keybook later changes.
+   **Clear cached** removes that selection; it does not delete keys from the
+   keybook. Pasted recipients and **Include my key** still apply, and you must
+   start the queue explicitly.
+
+To pin a manually supplied public key under a local name, use
+`vcrypt key add --name NAME "$PUBLIC_KEY"`. The desktop can create groups and
+add or inspect their members, but cannot rename or delete groups or remove
+members.
 
 ## Keep access to files you encrypt
 
-The CLI and desktop share one configured **public** sender key. The CLI accepts
-a public key, not a private identity or a key filename:
+The CLI and desktop share one configured **public** sender key, separate from
+the keybook. To set it in Rune, generate an identity or find its public key on
+the **Keys** page, then select **Use as my key** below a single public key you
+control. **Include my key** is on by default for recipient encryption. The
+recipient form shows the sender fingerprint. If the setting changes before
+you start, review the updated form and choose **Encrypt queue** again; the
+first click processes no files. Uncheck **Include my key** to skip automatic
+inclusion for the current recipient form.
+
+The CLI accepts a public key, not a private identity or a key filename. In an
+empty, private directory, this example generates two identities and checks
+that the sender can decrypt a message addressed to the other key. It replaces
+any previously configured sender key:
 
 ```sh
+vcrypt key generate age -o my-identity
+vcrypt key generate age -o other-identity
 vcrypt key self set "$(vcrypt key public my-identity)"
 vcrypt key self show
-vcrypt encrypt --to alice --group team message.txt
-vcrypt bundle --no-self --to alice -o files.tar.zst.age message.txt notes.txt
+printf 'test message\n' > message.txt
+vcrypt encrypt --to "$(vcrypt key public other-identity)" message.txt
+vcrypt decrypt --identity my-identity -o restored.txt message.txt.age
+cmp message.txt restored.txt
 ```
 
 Set only a key whose matching private identity you control, and keep that
@@ -87,10 +139,11 @@ and the desktop opt-out skip the automatic addition, not any explicitly
 selected key. Sender inclusion does not authenticate who encrypted a file
 and does not change the standard age format.
 
-If no sender key is configured, the app warns and encrypts to the explicit
-recipients only. Unreadable or invalid settings stop automatic inclusion
-instead of silently dropping the key; repair them or explicitly opt out.
-Passphrase encryption and all decryption ignore this setting.
+If no sender key is configured, Vaelcrypt warns and encrypts to the explicit
+recipients only. Unreadable or invalid settings, including a broken config
+directory link, block recipient encryption with automatic inclusion enabled.
+Repair the setting or explicitly opt out. Passphrase encryption and all
+decryption ignore this setting.
 
 `vcrypt key self clear` (or **Clear my key** on the desktop **Keys** page)
 removes the setting, not any identity or previously granted file access.
