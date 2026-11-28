@@ -70,6 +70,7 @@ pub(crate) struct State {
     pub(crate) next_id: u64,
     pub(crate) keys: crate::keys::Keys,
     pub(crate) close_requested: Arc<AtomicBool>,
+    pub(crate) close_prompt: bool,
 }
 
 impl Default for State {
@@ -92,6 +93,7 @@ impl Default for State {
             next_id: 0,
             keys: crate::keys::Keys::default(),
             close_requested: Arc::default(),
+            close_prompt: false,
         }
     }
 }
@@ -105,13 +107,29 @@ impl State {
         !self.working() && !self.dialog
     }
 
-    /// Finish the current file before closing; the worker will not start another entry.
-    pub(crate) fn request_close(&mut self, _: &mut Tx) -> CloseResponse {
+    /// Defer close during work and present the choice to wait or force quit.
+    pub(crate) fn request_close(&mut self, tx: &mut Tx) -> CloseResponse {
         if self.working() {
-            self.close_requested.store(true, Ordering::Relaxed);
+            self.show_exit_options(tx);
             CloseResponse::Defer
         } else {
             CloseResponse::Close
+        }
+    }
+
+    /// Stop scheduling files, and present exit options without waiting on the worker.
+    pub(crate) fn show_exit_options(&mut self, _: &mut Tx) {
+        if self.working() {
+            self.close_requested.store(true, Ordering::Relaxed);
+            self.close_prompt = true;
+        }
+    }
+
+    /// Abandon the worker only after explicit confirmation. This does not join
+    /// workers or run their destructors; the OS reclaims their open handles.
+    pub(crate) fn force_quit(&mut self, _: &mut Tx) {
+        if self.close_prompt && self.closing() && self.working() {
+            std::process::exit(1);
         }
     }
 

@@ -115,23 +115,22 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
     let page = col()
         .key("vaelcrypt")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
         .items_center()
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .fill(p.bg)
         .linear_gradient(130.0, [(0.0, p.glow), (0.68, p.bg)]);
-    let content = col().w_full().max_w(700.0).padding(28.0).gap(13.0).child(header)
-        .children(s.closing().then(|| {
-            ink(
-                if s.keys.busy { "Closing after the key operation finishes." }
-                else { "Closing after the current file. Remaining files won’t run; saved outputs will remain." },
-                BODY, p.warning
-            ).role("status").wrap()
-        }));
+    let content = col()
+        .w_full()
+        .max_w(700.0)
+        .padding(28.0)
+        .gap(13.0)
+        .child(header);
     if s.keys.open {
-        return page.child(content.child(key_tools(s, p)));
+        return window(s, p, page.child(content.child(key_tools(s, p))));
     }
 
     let mode = row()
@@ -247,7 +246,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             State::start,
         ));
 
-    page.child(
+    window(s, p, page.child(
         content
             .child(mode)
             .children(s.queue.iter().any(|entry| entry.result.is_some() || entry.destination_override.is_some()).then(|| {
@@ -266,7 +265,104 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             ).wrap()))
             .child(controls)
             .child(status(s, p)),
-    )
+    ))
+}
+
+fn window(s: &State, p: &Palette, page: El) -> El {
+    // Keep exit controls outside the scroll area, including on the Keys page.
+    col()
+        .w_full()
+        .h_full()
+        .child(page)
+        .children(s.working().then(|| {
+            row()
+                .w_full()
+                .padding(14.0)
+                .gap(12.0)
+                .items_center()
+                .fill(p.surface)
+                .child(
+                    ink(
+                        if s.closing() {
+                            "Closing when the current operation finishes."
+                        } else {
+                            "An operation is running."
+                        },
+                        BODY,
+                        p.quiet,
+                    )
+                    .grow(1.0)
+                    .wrap()
+                    .role("status"),
+                )
+                .child(button(
+                    p,
+                    "exit-options",
+                    "Stop and exit…",
+                    false,
+                    true,
+                    State::show_exit_options,
+                ))
+        }))
+        .children((s.close_prompt && s.working()).then(|| exit_dialog(s, p)))
+}
+
+fn exit_dialog(s: &State, p: &Palette) -> El {
+    let wait = if s.keys.busy {
+        "The app will close when the key operation finishes."
+    } else {
+        "The app will close when the current file finishes. Remaining files won’t run."
+    };
+    let staging = if s.keys.busy {
+        "Unpublished private keys have no temporary filename. If a private key was already saved, it remains unencrypted."
+    } else if s.mode == Mode::Encrypt {
+        "Force quitting may leave a ciphertext temporary file, which may be incomplete. It does not undo saved outputs."
+    } else {
+        "Unpublished plaintext has no temporary filename. If a decrypted file was already saved, it remains unencrypted."
+    };
+    let after = "Check the destination after restarting. Originals are not modified.";
+    el().key("exit-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(0.55))
+        .center()
+        .child(
+            col()
+                .key("exit-dialog")
+                .role("dialog")
+                .label("Wait or force quit?")
+                .description(format!("{wait} {staging} {after}"))
+                .modal(false, |s: &mut State| s.close_prompt = false)
+                .w(440.0)
+                .padding(20.0)
+                .gap(12.0)
+                .radius(13.0)
+                .fill(p.surface)
+                .border(1.0, p.border)
+                .child(ink("Wait or force quit?", TextStyle::new(22.0, 650.0), p.ink).a11y_hidden())
+                .child(ink(wait, BODY, p.ink).wrap().a11y_hidden())
+                .child(ink(staging, BODY, p.warning).wrap().a11y_hidden())
+                .child(ink(after, BODY, p.quiet).wrap().a11y_hidden())
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(button(
+                            p,
+                            "exit-wait",
+                            "Keep waiting",
+                            true,
+                            true,
+                            |s, _| s.close_prompt = false,
+                        ))
+                        .child(button(
+                            p,
+                            "exit-confirm",
+                            "Force quit now",
+                            false,
+                            true,
+                            State::force_quit,
+                        )),
+                ),
+        )
 }
 
 fn key_tools(s: &State, p: &Palette) -> El {

@@ -117,9 +117,116 @@ fn keyboard_mode_selection_is_exposed_and_close_request_explains_the_wait() {
     rt.frame(0.02);
     assert!(rt.state.closing());
     assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
-        node.label()
+        node.description()
             .is_some_and(|label| label.contains("Remaining files won’t run"))
     }));
+    assert!(rt.find("exit-confirm").is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.02);
+    assert!(rt.find("exit-confirm").is_none());
+    assert!(rt.state.closing());
+    click(&mut rt, "exit-options");
+    click(&mut rt, "exit-wait");
+    assert!(rt.find("exit-confirm").is_none());
+    assert!(rt.state.closing());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn confirmed_force_quit_does_not_wait_for_stalled_private_output() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const DIRECTORY: &str = "VAELCRYPT_TEST_FORCE_QUIT_DIRECTORY";
+    const OPERATION: &str = "VAELCRYPT_TEST_FORCE_QUIT_OPERATION";
+    if let Some(directory) = std::env::var_os(DIRECTORY) {
+        let directory = std::path::PathBuf::from(directory);
+        let destination = directory.join("not-yet-published");
+        let (ready, staged) = mpsc::sync_channel(0);
+        thread::spawn(move || {
+            core::write_new_unnamed_file(&destination, |output| {
+                output.write_all(b"stalled synthetic private output")?;
+                ready.send(()).unwrap();
+                loop {
+                    thread::park();
+                }
+            })
+            .unwrap();
+        });
+        staged.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+
+        let key = std::env::var(OPERATION).unwrap() == "keys";
+        let mut state = State {
+            mode: Mode::Decrypt,
+            ..State::default()
+        };
+        if key {
+            state.keys.open = true;
+            state.keys.busy = true;
+        } else {
+            state.phase = Phase::Working {
+                index: 0,
+                position: 1,
+                total: 2,
+                progress: Progress::Saving,
+            };
+        }
+        let mut rt = Runtime::new(state, render, (600.0, 480.0), Env::new(true, 1.25));
+        rt.frame(0.0);
+        click(&mut rt, "exit-options");
+        let warning = if key {
+            "Unpublished private keys"
+        } else {
+            "Unpublished plaintext"
+        };
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.description()
+                .is_some_and(|text| text.contains(warning))
+        }));
+        click(&mut rt, "exit-confirm");
+        panic!("confirmed force quit returned");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let committed = dir.path().join("published");
+    fs::write(&committed, b"previously saved output").unwrap();
+    for operation in ["decrypt", "keys"] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::confirmed_force_quit_does_not_wait_for_stalled_private_output",
+                "--nocapture",
+            ])
+            .env(DIRECTORY, dir.path())
+            .env(OPERATION, operation)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("confirmed force quit did not exit with a stalled {operation} worker");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(1), "{operation}: expected force quit");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(&committed).unwrap(), b"previously saved output");
+    }
 }
 
 #[test]

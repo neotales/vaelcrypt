@@ -35,8 +35,12 @@ cargo run --locked -p vaelcrypt-ui --release
 3. Start the queue explicitly. Existing files are never replaced. Rename a
    conflicting output and retry; saved entries are skipped. Switching between
    Encrypt and Decrypt clears results and per-file overrides, not files on disk.
-   Closing during a batch finishes the current file and skips the rest. Already
-   saved files stay in place.
+   Closing during a batch or selecting **Stop and exit…** skips remaining files.
+   Choose **Keep waiting** to let the current operation finish before the app
+   closes, or confirm **Force quit now** to exit without waiting for a stalled
+   worker. The latter can leave a ciphertext temporary file from encryption.
+   Unpublished plaintext and private keys have no temporary filename, but
+   already published files stay in place. Check the destination after restarting.
 
 Encrypt with a passphrase or paste 1–128 public recipients, one per line:
 native age X25519, SSH Ed25519, or SSH RSA (at least 2048 bits). **Your own key
