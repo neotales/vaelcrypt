@@ -37,7 +37,10 @@ cargo run --locked -p vaelcrypt-ui --release
    Encrypt and Decrypt clears results and per-file overrides, not files on disk.
    Closing during a batch or selecting **Stop and exit…** skips remaining files.
    Choose **Keep waiting** to let the current operation finish before the app
-   closes, or confirm **Force quit now** to exit without waiting for a stalled
+   closes. If a cleanup warning still needs review, the app stays open.
+   Acknowledging the warning after checking the reported parent does not resume
+   the previous close request; close the app again when ready. Confirm
+   **Force quit now** to exit without waiting for a stalled
    worker. The latter can leave a ciphertext temporary file from encryption.
    For individual file decryption and key generation, unpublished plaintext has
    no temporary filename. Archive extraction instead uses a private staging
@@ -116,8 +119,8 @@ disk-encryption or secure-deletion guarantee.
 
 If Rune reports a cleanup failure, check the **original extraction parent**
 listed in the warning, even if you changed the output and a retry succeeded.
-For the rest of the app session, the warning stays in the queue view until you
-acknowledge that location.
+For the rest of the app session, the warning stays visible across desktop
+pages until you acknowledge that location.
 
 Extraction limits include 10 GiB of ciphertext, 8 GiB of file payload, 8,192
 explicit entries plus at most 8,192 directories including implicit ones,
