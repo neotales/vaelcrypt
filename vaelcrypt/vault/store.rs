@@ -93,13 +93,27 @@ impl Row {
 
 struct Image {
     header: crypto::Header,
+    inventory: [u8; crypto::OVERHEAD],
     rows: Vec<Row>,
+}
+
+fn inventory_aad(header: &crypto::Header, rows: &[Row]) -> Vec<u8> {
+    // The header and each tuple are fixed-width. Sorting by record ID gives one
+    // encoding per inventory, and the AAD length binds the count, including zero.
+    let mut aad = b"snapshot-inventory\0".to_vec();
+    aad.extend_from_slice(header.bytes());
+    for row in rows {
+        aad.extend_from_slice(&row.record);
+        aad.push(row.kind as u8);
+        aad.extend_from_slice(&row.revision);
+    }
+    aad
 }
 
 impl Image {
     fn read(db: &mut Connection, expected: Id) -> Result<Self> {
         let tx = db.transaction()?;
-        let header = storage::header(&tx)?;
+        let (header, inventory) = storage::header(&tx)?;
         if header.uuid() != expected {
             return Err(Error::VaultMismatch);
         }
@@ -125,12 +139,19 @@ impl Image {
         }
         Ok(Self {
             header,
+            inventory,
             rows: fields,
         })
     }
 
     fn unlock(self, password: &[u8]) -> Result<Unlocked> {
         let key = self.header.unlock(password, || Ok(()))?;
+        crypto::unseal(
+            &key,
+            &inventory_aad(&self.header, &self.rows),
+            &self.inventory,
+        )
+        .map_err(|_| Error::Inventory)?;
         Ok(Unlocked {
             header: self.header,
             key,
@@ -216,6 +237,10 @@ impl Unlocked {
         Ok(())
     }
 
+    fn seal_inventory(&self) -> Result<Vec<u8>> {
+        crypto::seal(&self.key, &inventory_aad(&self.header, &self.rows), &[])
+    }
+
     fn reseal(&self, password: &[u8]) -> Result<Self> {
         let mut fresh = Self::empty(password)?;
         for row in &self.rows {
@@ -237,8 +262,8 @@ impl Unlocked {
         let stage = tempfile::NamedTempFile::new_in(parent)?;
         {
             let mut db = storage::connect(stage.path(), true, true)?;
-            storage::initialise(&mut db, &self.header)?;
             let tx = db.transaction()?;
+            storage::initialise(&tx, &self.header, &self.seal_inventory()?)?;
             for row in &self.rows {
                 row.insert(&tx)?;
             }
@@ -363,10 +388,14 @@ impl Profile {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if storage::header(&tx)? != self.live.header {
+        if storage::header(&tx)?.0 != self.live.header {
             return Err(Error::VaultMismatch);
         }
         self.live.rows[index].insert(&tx)?;
+        tx.execute(
+            "UPDATE vault_header SET inventory = ?1 WHERE singleton = 1",
+            [self.live.seal_inventory()?],
+        )?;
         tx.commit()?;
         Ok(id)
     }

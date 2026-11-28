@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import resource
 import select
 import signal
 import sqlite3
@@ -24,8 +25,12 @@ SSH_PROMPT = b"SSH identity passphrase: "
 ID = rb"[0-9a-f]{32}"
 
 
-def foreground(binary, args, answers, *, code=0, during_prompt=None, fail_stdout=False):
+def foreground(binary, args, answers, *, code=0, during_prompt=None, fail_stdout=False,
+               stdout_budget=None):
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        limit = 16 * 1024 * 1024
+        start = 0 if stdout_budget is None else limit - stdout_budget
+        out.seek(start)
         child, tty = pty.fork()
         if child == 0:
             # Keep the slave alive through exec even with all stdio redirected.
@@ -34,6 +39,12 @@ def foreground(binary, args, answers, *, code=0, during_prompt=None, fail_stdout
             os.dup2(err.fileno(), 2)
             # A prompt that accidentally reads stdin must never see the sent answer.
             os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+            if stdout_budget is not None:
+                # The sparse output file reaches this limit exactly after receipt 1.
+                # SQLite's tiny fixture files stay below it; receipt 2 gets EFBIG.
+                _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+                resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
+                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
             os.execv(binary, [binary, *map(str, args)])
         deadline = time.monotonic() + 30
         text = bytearray()
@@ -55,7 +66,7 @@ def foreground(binary, args, answers, *, code=0, during_prompt=None, fail_stdout
                 pass
             _, status = os.waitpid(child, 0)
             reaped = True
-            output, errors = transcript(out), transcript(err)
+            output, errors = transcript(out, start), transcript(err)
             assert os.waitstatus_to_exitcode(status) == code, (args[1], output, errors)
             assert sum(text.count(prompt) for prompt in (MASTER_PROMPT, CONFIRM_PROMPT, SSH_PROMPT)) == len(answers), text
             assert termios.tcgetattr(tty)[3] & termios.ECHO
@@ -86,8 +97,8 @@ def read_tty(tty, text, deadline):
     return bool(chunk)
 
 
-def transcript(stream):
-    stream.seek(0)
+def transcript(stream, start=0):
+    stream.seek(start)
     return stream.read()
 
 
@@ -155,7 +166,11 @@ def vault(root, binary):
     refuse(binary, init, b"already exists")
     refuse(binary, args("list", first, "00" * 16), b"independently pinned ID")
     refuse(binary, args("restore", first, "00" * 16, recovery), b"independently pinned ID")
+    refuse(binary, args("verify", first, "invalid"), b"--backup-id must be exactly 32 hex digits")
     assert not list(recovery.iterdir())
+    initial_copy = root / "empty-copy"
+    initial_copy.mkdir(mode=0o700)
+    foreground(binary, args("restore", first, first_id, initial_copy), master)
     verify = args("verify", first, first_id)
     refuse(binary, verify, b"foreground controlling terminal")
     foreground(binary, verify, master, during_prompt=lambda _: refuse(binary, verify, b"another command"))
@@ -168,6 +183,7 @@ def vault(root, binary):
     native = next(line for line in identity_bytes.splitlines() if line.startswith(b"AGE-SECRET-KEY-1"))
     add = [*args("add", first, first_id), "--new-backup", second]
     refuse(binary, [*add, identity], b"invalid arguments", code=2)
+    refuse(binary, [*add, "--keep-original", originals / "missing"], b"identity file needs")
     _, error = foreground(
         binary, [*add, "--keep-original", identity], master, code=1,
         during_prompt=lambda _: identity.chmod(0o644),
@@ -182,8 +198,17 @@ def vault(root, binary):
     assert b"vault filesystem operation failed" in error and interrupted.is_file()
     empty, _ = foreground(binary, args("list", first, first_id), master)
     assert not empty
-    output, _ = foreground(binary, [*add, "--keep-original", identity], master)
-    second_id, age_id = receipt(output, b"backup-id"), receipt(output, b"record-id")
+    output, error = foreground(
+        binary, [*add, "--keep-original", identity], master, code=1,
+        stdout_budget=len(b"backup-id ") + 32 + 1,
+    )
+    assert b"record committed but its receipt could not be written" in error
+    assert b"record-id" not in output
+    second_id = receipt(output, b"backup-id")
+    foreground(binary, args("verify", second, second_id), master)
+    records, _ = foreground(binary, args("list", second, second_id), master)
+    assert re.fullmatch(ID + rb"\n", records)
+    age_id = records.strip().decode()
     assert identity.read_bytes() == identity_bytes
     _, error = foreground(binary, verify, master, code=1)
     assert b"does not match this profile" in error
@@ -211,6 +236,7 @@ def vault(root, binary):
 
     actual, _ = foreground(binary, current("list"), master)
     assert actual.splitlines() == sorted([age_id.encode(), ssh_id.encode()])
+    refuse(binary, [*current("public"), "bad"], b"record ID must be exactly 32 hex digits")
     _, error = foreground(binary, [*current("public"), "00" * 16], master, code=1)
     assert b"no identity" in error
     sample = b"vault age/SSH interoperability fixture\n"
@@ -224,6 +250,23 @@ def vault(root, binary):
         ciphertext.write_bytes(result)
         output = outputs / record
         decrypt = [*current("decrypt"), record, "-o", output, ciphertext]
+        if record == age_id:
+            nested = profile / "nested"
+            nested.mkdir(mode=0o700)
+            for target in [nested / "ordinary", *(
+                parent / (name + suffix)
+                for parent, name in [(profile, "vault.sqlite"), (backups, third.name)]
+                for suffix in ["-journal", "-wal", "-shm", "-JOURNAL"]
+            )]:
+                refuse(binary, [*current("decrypt"), record, "-o", target, ciphertext],
+                       b"choose a plaintext output outside")
+                assert not target.exists()
+            refuse(binary, [*current("decrypt"), record, "-o",
+                            str(backups) + "/./" + third.name + "-journal", ciphertext],
+                   b"choose a plaintext output outside")
+            refuse(binary, [*current("decrypt"), record, "-o", ciphertext, ciphertext],
+                   b"path already exists")
+            nested.rmdir()
         if record == ssh_id:
             _, error = foreground(binary, decrypt, master + [(SSH_PROMPT, b"wrong ssh\n")], code=1)
             assert b"decryption failed" in error and not output.exists()
@@ -246,6 +289,41 @@ def vault(root, binary):
     assert b"authentication failed" in error
     _, error = foreground(binary, args("restore", export, export_id, recovery), master, code=1)
     assert b"authentication failed" in error and not list(recovery.iterdir())
+
+    def mutate_snapshot(source, target, sql, parameters=()):
+        target.write_bytes(source.read_bytes())
+        target.chmod(0o600)
+        with sqlite3.connect(target) as db:
+            assert db.execute(sql, parameters).rowcount > 0
+
+    with sqlite3.connect(export) as db:
+        other_inventory = db.execute("SELECT inventory FROM vault_header").fetchone()[0]
+    for name, sql, parameters in [
+        ("partial", "DELETE FROM secret_fields WHERE record=?", [bytes.fromhex(age_id)]),
+        ("empty", "DELETE FROM secret_fields", []),
+        ("revision", "UPDATE secret_fields SET revision=zeroblob(16) WHERE record=?",
+         [bytes.fromhex(age_id)]),
+        ("swapped-inventory", "UPDATE vault_header SET inventory=?", [other_inventory]),
+    ]:
+        damaged = backups / name
+        mutate_snapshot(third, damaged, sql, parameters)
+        _, error = foreground(
+            binary, args("restore", damaged, third_id, recovery), master, code=1,
+        )
+        assert b"snapshot inventory authentication failed" in error
+        assert not list(recovery.iterdir())
+
+    deleted_live = root / "deleted-live"
+    deleted_live.mkdir(mode=0o700)
+    deleted_pin = deleted_live / "vault.id"
+    deleted_pin.write_bytes((profile / "vault.id").read_bytes())
+    deleted_pin.chmod(0o600)
+    mutate_snapshot(profile / "vault.sqlite", deleted_live / "vault.sqlite",
+                    "DELETE FROM secret_fields WHERE record=?", [bytes.fromhex(age_id)])
+    _, error = foreground(
+        binary, args("verify", backups / "partial", third_id, deleted_live), master, code=1,
+    )
+    assert b"snapshot inventory authentication failed" in error
 
     residue = profile / "vault.sqlite-journal"
     residue.touch(mode=0o600)

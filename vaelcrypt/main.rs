@@ -116,6 +116,8 @@ Options:
   Passwords are prompted on a private controlling terminal only. Never use it
   as the sole copy of an identity. Lost master passwords cannot be recovered.
   No OS lock/suspend revocation or persistent unlock. Export is encrypted only.
+  'vault decrypt' never reads stdin and needs an explicit absolute output
+  outside the profile tree and the selected backup's containing directory.
   'theme' changes only interactive help headings and diagnostic labels; the
   default is plain. Choose light/dark to match your terminal background.
   Color requires a truecolor terminal and is disabled when NO_COLOR is set.

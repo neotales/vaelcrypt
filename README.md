@@ -396,12 +396,27 @@ live profile without writing. `export` requires a matching backup and writes
 another encrypted snapshot with a fresh ID and encryption key, never
 plaintext. Keep the previous verified backup and ID until the new one has
 been recorded and backed up. `add` publishes and reopens the prospective
-encrypted snapshot and prints its ID **before** committing the live record;
-a failure can leave a verified snapshot ahead of the live profile. Check
-the exit status and keep the original and previous backup. Decryption
-publishes a new `0600` plaintext file only after the age stream authenticates.
+encrypted snapshot and prints its ID **before** committing the live record.
+Flushing a receipt does not prove you retained it: do not discard stdout,
+and record the ID separately before relying on an `init` or `add` backup.
+
+**If `add` fails or the final record receipt is missing, do not blindly retry.**
+Keep both backups, their independently recorded IDs, and the original.
+First run `verify` with the new backup and its ID. If it matches, the
+record committed; use `list` with that backup to recover the record ID.
+Only retry if the new backup does not match and `verify` with the previous
+backup still succeeds. Use a different, unused `--new-backup` path; the
+failed attempt may have published a prospective snapshot. If neither
+matches, preserve the live files and use the recovery procedure below.
+Never use an ID read from the suspect backup as the independent receipt.
+
+Decryption publishes a new `0600` plaintext file only after the age stream authenticates.
 It requires `O_TMPFILE` and procfs; it never prints plaintext or uses named
-plaintext staging. It does not extract archives or read ciphertext from stdin.
+plaintext staging. Use a dedicated private output directory: an explicit
+absolute output is required, and outputs anywhere inside the live profile
+tree or directly in the selected backup's directory are refused. It does
+not extract archives or read ciphertext from stdin. The ciphertext input
+may be relative.
 
 If the profile is missing or damaged, or a rollback journal remains after an
 interruption, do not delete the journal, replace the pin, or rerun `init`
@@ -409,8 +424,13 @@ there. Use `vcrypt vault restore --profile NEW_DIR --backup BACKUP
 --backup-id BACKUP_ID` with an existing **empty private directory**, the
 independently retained backup ID and its master password, then `verify`
 against that same snapshot. Restore writes a freshly keyed profile and
-preserves the opaque record IDs. Rehearse this with expendable data. Real
-power-loss recovery is unverified.
+preserves the opaque record IDs. It authenticates the snapshot's entire
+record inventory and each record before publishing anything; a missing row
+is a failure, not a partial restore. Post-restore `verify` confirms that
+the new profile matches that snapshot, not that you selected the latest
+snapshot or that every original intended for import is in it. Keep an
+independent record ID list if you need to check that, and rehearse recovery
+and decryption with expendable data. Real power-loss recovery is unverified.
 
 Argon2id (64 MiB, three passes, four lanes) protects the master-password
 envelope. XChaCha20-Poly1305 independently seals each secret field before
@@ -418,8 +438,16 @@ SQLite sees it. SQLite still exposes the schema, opaque IDs, field kinds,
 counts and sizes. The vault accepts at most 256 records, with at most
 256 KiB per field and an 80 MiB SQLite main file. A stolen snapshot
 permits offline password guessing.
-Authenticity checks do not prove freshness: jointly replayed old snapshots
-and deletion can go undetected. This pilot is not FIPS approved.
+The v2 inventory tag authenticates the complete, ordered list of record IDs,
+field kinds and revision IDs, including the zero-record case, under the
+snapshot key and bound to its authenticated header. Each field is also
+authenticated separately. The live inventory and new record commit in a
+single SQLite transaction. Earlier pilot databases and backups without an
+authenticated inventory are refused, not upgraded from untrusted rows.
+Keep the old files and rebuild a new profile from independently usable
+originals. Authenticity is not freshness: a previously valid profile and
+matching old backup can still pass with that backup's retained ID. This
+pilot is not FIPS approved.
 
 ## Checks
 

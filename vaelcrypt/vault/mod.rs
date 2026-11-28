@@ -30,6 +30,10 @@ type Result<T> = std::result::Result<T, Error>;
 pub(super) enum Error {
     #[error("invalid vault arguments")]
     Arguments,
+    #[error("--backup-id must be exactly 32 hex digits")]
+    BackupId,
+    #[error("record ID must be exactly 32 hex digits")]
+    RecordId,
     #[error("cannot prevent secret-bearing process dumps; no vault operation attempted")]
     DumpProtection,
     #[error("vault passwords require a private foreground controlling terminal")]
@@ -48,6 +52,10 @@ pub(super) enum Error {
     Filesystem,
     #[error("choose a separate private backup directory outside the profile")]
     BackupLocation,
+    #[error("choose a plaintext output outside the profile tree and the backup's directory")]
+    OutputLocation,
+    #[error("identity file needs an absolute safe path and an owned single-link 0600 regular file")]
+    IdentityPath,
     #[error("path already exists; vault commands never overwrite")]
     AlreadyExists,
     #[error("setup needs an empty private profile directory")]
@@ -64,6 +72,8 @@ pub(super) enum Error {
     Format,
     #[error("vault authentication failed (incorrect master password or damaged data)")]
     Authentication,
+    #[error("snapshot inventory authentication failed; records may be missing or altered")]
+    Inventory,
     #[error("OS entropy unavailable; no key created")]
     Entropy,
     #[error("vault password derivation failed")]
@@ -86,6 +96,10 @@ pub(super) enum Error {
     Limit,
     #[error("no identity for that record ID")]
     MissingRecord,
+    #[error(
+        "record committed but its receipt could not be written; verify with the new backup, then list"
+    )]
+    RecordReceiptLost,
     #[error(
         "expected one supported age X25519 or already-encrypted OpenSSH identity (at most 64 bcrypt rounds)"
     )]
@@ -128,69 +142,84 @@ pub(super) fn run(args: &Args) -> Result<()> {
     std::panic::set_hook(Box::new(|_| eprintln!("internal vault error")));
 
     let profile = args.flag_profile.as_deref().ok_or(Error::Arguments)?;
-    let backup = args.flag_backup.as_deref().ok_or(Error::Arguments)?;
+    let backup_path = args.flag_backup.as_deref().ok_or(Error::Arguments)?;
     let fresh = args.flag_new_backup.as_deref();
-    let paths = [Some(backup), fresh];
+    let paths = [Some(backup_path), fresh];
     let backups: Vec<_> = paths.into_iter().flatten().collect();
     let _guards = storage::lock_directories(profile, &backups)?;
 
     if args.cmd_init {
         let setup = ProfileSetup::new(profile)?;
-        check_new(backup)?;
+        check_new(backup_path)?;
         let tty = terminal::foreground()?;
-        return setup.init(backup, || confirmed_master(&tty), backup_receipt);
+        return setup.init(backup_path, || confirmed_master(&tty), backup_receipt);
     }
 
-    let backup_id = parse_id(args.flag_backup_id.as_deref())?;
+    let backup_id = parse_id(args.flag_backup_id.as_deref()).ok_or(Error::BackupId)?;
     if args.cmd_restore {
         let setup = ProfileSetup::new(profile)?;
-        let backup = Existing::backup(backup, backup_id)?;
+        let backup = Existing::backup(backup_path, backup_id)?;
         let tty = terminal::foreground()?;
         return setup.restore(backup, || master(&tty));
     }
 
-    let live = Existing::profile(profile, args.cmd_add)?;
-    let backup = Existing::backup(backup, backup_id)?;
     if let Some(path) = fresh {
         check_new(path)?;
     }
+    let record = if args.cmd_public || args.cmd_decrypt {
+        Some(parse_id(args.arg_record_id.as_deref()).ok_or(Error::RecordId)?)
+    } else {
+        None
+    };
+    let output = if args.cmd_decrypt {
+        let path = args.flag_output.as_deref().ok_or(Error::Arguments)?;
+        storage::decrypted_output(path, profile, backup_path)?;
+        Some(path)
+    } else {
+        None
+    };
+    let identity_path = if args.cmd_add {
+        if !args.flag_keep_original {
+            return Err(Error::Arguments);
+        }
+        let path = args.arg_identity_file.as_deref().ok_or(Error::Arguments)?;
+        identity_input(path)?;
+        Some(path)
+    } else {
+        None
+    };
+    let live = Existing::profile(profile, args.cmd_add)?;
+    let backup = Existing::backup(backup_path, backup_id)?;
     let tty = terminal::foreground()?;
     live.with_matching_backup(
         backup,
         || master(&tty),
-        |profile, password| {
+        |vault, password| {
             if args.cmd_verify {
                 return Ok(());
             }
             if args.cmd_list {
                 let mut stdout = io::stdout().lock();
-                for id in profile.records() {
+                for id in vault.records() {
                     writeln!(stdout, "{}", display_id(id))?;
                 }
                 return Ok(());
             }
             if args.cmd_export {
-                return backup_receipt(profile.export(fresh.ok_or(Error::Arguments)?, &password)?);
+                return backup_receipt(vault.export(fresh.ok_or(Error::Arguments)?, &password)?);
             }
             if args.cmd_add {
-                if !args.flag_keep_original {
-                    return Err(Error::Arguments);
-                }
-                let path = args.arg_identity_file.as_deref().ok_or(Error::Arguments)?;
-                let input = storage::private_input(path)?;
-                return print_receipt(
-                    "record-id",
-                    profile.import(
-                        input,
-                        fresh.ok_or(Error::Arguments)?,
-                        &password,
-                        backup_receipt,
-                    )?,
-                );
+                let input = identity_input(identity_path.ok_or(Error::Arguments)?)?;
+                let id = vault.import(
+                    input,
+                    fresh.ok_or(Error::Arguments)?,
+                    &password,
+                    backup_receipt,
+                )?;
+                return print_receipt("record-id", id).map_err(|_| Error::RecordReceiptLost);
             }
             drop(password);
-            let record = parse_id(args.arg_record_id.as_deref())?;
-            profile.with_identity(record, |kind, bytes| {
+            vault.with_identity(record.ok_or(Error::Arguments)?, |kind, bytes| {
                 if args.cmd_public {
                     let mut stdout = io::stdout().lock();
                     for key in identity::public(kind, bytes)? {
@@ -199,12 +228,11 @@ pub(super) fn run(args: &Args) -> Result<()> {
                     return Ok(());
                 }
                 let input = args.arg_input.as_deref().ok_or(Error::Arguments)?;
-                let output = args.flag_output.as_deref().ok_or(Error::Arguments)?;
-                storage::parent(output)?;
-                storage::absent(output)?;
+                let output = output.ok_or(Error::Arguments)?;
                 let ciphertext = ciphertext(input)?;
                 let identities =
                     identity::parse(kind, bytes, SshPrompt(Arc::new(tty.try_clone()?)))?;
+                storage::decrypted_output(output, profile, backup_path)?;
                 write_new_unnamed_file(output, |file| {
                     decrypt(ciphertext, file, Credentials::Identities(&identities))
                 })
@@ -217,6 +245,10 @@ pub(super) fn run(args: &Args) -> Result<()> {
 fn check_new(path: &Path) -> Result<()> {
     storage::absent(path)?;
     storage::no_sidecars(path)
+}
+
+fn identity_input(path: &Path) -> Result<File> {
+    storage::private_input(path).map_err(|_| Error::IdentityPath)
 }
 
 fn ciphertext(path: &Path) -> Result<File> {
@@ -246,10 +278,10 @@ fn confirmed_master(tty: &File) -> Result<Secret> {
     Ok(first)
 }
 
-fn parse_id(value: Option<&str>) -> Result<Id> {
-    let value = value.ok_or(Error::Arguments)?.as_bytes();
+fn parse_id(value: Option<&str>) -> Option<Id> {
+    let value = value?.as_bytes();
     if value.len() != 32 || !value.iter().all(u8::is_ascii_hexdigit) {
-        return Err(Error::Arguments);
+        return None;
     }
     let mut id = [0; 16];
     for (output, pair) in id.iter_mut().zip(value.as_chunks::<2>().0) {
@@ -259,7 +291,7 @@ fn parse_id(value: Option<&str>) -> Result<Id> {
         };
         *output = (digit(pair[0]) << 4) | digit(pair[1]);
     }
-    Ok(id)
+    Some(id)
 }
 
 fn display_id(id: Id) -> String {
