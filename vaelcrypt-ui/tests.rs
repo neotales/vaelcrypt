@@ -23,6 +23,63 @@ fn click(rt: &mut Runtime<State>, key: &str) {
     rt.frame(0.02);
 }
 
+#[test]
+fn appearance_applies_and_restores_only_readable_saved_colors() {
+    use crate::appearance::Appearance;
+    use vaelcrypt_core::appearance::AppearanceFile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop-theme");
+    let sender = dir.path().join("sender-recipient");
+    fs::write(&sender, b"persistent sender fixture").unwrap();
+    fs::write(&path, b"custom #000000 #000000 #000000\n").unwrap();
+    let state = || State {
+        appearance: Appearance::load(Some(AppearanceFile::at(path.clone()))),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state(), render, (600.0, 480.0), Env::new(true, 1.25));
+    rt.frame(0.0);
+    click(&mut rt, "theme");
+    let tree = |rt: &Runtime<State>| format!("{:?}", rt.accessibility_tree());
+    assert!(tree(&rt).contains("Could not load the saved theme. Using Dark"));
+    assert_eq!(rt.state.appearance.palette.bg.hex(), "#0b1413ff");
+    click(&mut rt, "theme-light");
+    assert!(tree(&rt).contains("Active theme: Light"));
+    assert_eq!(fs::read(&path).unwrap(), b"light\n");
+    assert_eq!(rt.state.appearance.palette.bg.hex(), "#e8eee6ff");
+    let replace = |rt: &mut Runtime<State>, key: &str, value: &str| {
+        click(rt, key);
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.paste(value);
+        rt.frame(0.02);
+    };
+    replace(&mut rt, "theme-bg", "#101030");
+    replace(&mut rt, "theme-text", "#111111");
+    replace(&mut rt, "theme-accent", "#B4EC9C");
+    click(&mut rt, "theme-custom");
+    assert!(tree(&rt).contains("4.5:1 contrast"));
+    assert_eq!(rt.state.appearance.palette.bg.hex(), "#e8eee6ff");
+    assert_eq!(fs::read(&path).unwrap(), b"light\n");
+    replace(&mut rt, "theme-text", "#F8F8F8");
+    click(&mut rt, "theme-custom");
+    assert!(tree(&rt).contains("Active theme: Custom"));
+    assert_eq!(rt.state.appearance.palette.bg.hex(), "#101030ff");
+    assert_eq!(state().appearance.palette.bg.hex(), "#101030ff");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        b"custom #101030 #f8f8f8 #b4ec9c\n"
+    );
+    assert_eq!(fs::read(&sender).unwrap(), b"persistent sender fixture");
+    click(&mut rt, "theme-dark");
+    assert_eq!(state().appearance.palette.bg.hex(), "#0b1413ff");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn forge_preview_displays_exact_pin_changes_and_requires_verification() {

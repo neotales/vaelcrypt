@@ -27,7 +27,9 @@
 //! # fn main() {}
 //! ```
 
+pub mod appearance;
 mod archive;
+mod config_file;
 mod crypto;
 mod identity;
 mod keybook;

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod adapter;
+mod appearance;
 mod keybook;
 mod keys;
 mod model;
@@ -10,13 +11,14 @@ mod view;
 
 use model::State;
 use rune::{App, AppSpec, WindowOptions};
+use vaelcrypt_core::appearance::{AppearanceFile, Client};
 
 const SIZE: (f32, f32) = (700.0, 744.0);
 
 fn main() -> std::process::ExitCode {
     let app = App::new(AppSpec {
         scenes: &[
-            ("light", |s: &mut State| s.light = true),
+            ("light", |s: &mut State| s.appearance.preview_light()),
             ("keys", |s: &mut State| {
                 s.keys.open = true;
                 s.refresh_sender();
@@ -33,6 +35,9 @@ fn main() -> std::process::ExitCode {
     match app
         .init(move || State {
             handle: Some(handle),
+            appearance: appearance::Appearance::load(
+                AppearanceFile::for_user(Client::Desktop).ok(),
+            ),
             ..State::default()
         })
         .try_run()

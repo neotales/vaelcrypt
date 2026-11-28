@@ -243,6 +243,43 @@ To pin a manually supplied public key under a local name, use
 `vcrypt key add --name NAME "$PUBLIC_KEY"`. The desktop cannot rename or
 delete groups.
 
+## Appearance
+
+In the desktop app, open **Appearance** and choose **Use Dark** (the default)
+or **Use Light**. To customize the app, enter a background, text color, and
+accent as `#RRGGBB`, then choose **Save custom theme**. Text and accent must
+each have at least 4.5:1 contrast against the background. The app derives
+readable control surfaces and button text. A rejected draft leaves the last
+saved theme active. These settings do not change system window decorations.
+
+The CLI is plain by default. On a compatible terminal, choose a foreground
+color for a light or dark terminal background, or set your own:
+
+```sh
+vcrypt theme set dark
+vcrypt theme set custom --text='#F8F8F8' --background='#101030'
+vcrypt theme show
+vcrypt theme set plain
+```
+
+Omit `--background` to keep the terminal’s own background; choose a text
+color that is readable on it. If you supply both colors, they must have at
+least 4.5:1 contrast. The optional background applies only behind the help
+headings and error labels, never to the whole terminal. No command data
+(including public keys), prompts, or ZIP password output is styled. On Unix,
+styling requires a TTY for each styled stream, `TERM` other than `dumb`, and
+`COLORTERM=truecolor` or `24bit`. Setting `NO_COLOR`, even to an empty value,
+disables all CLI styling. Redirected output and non-Unix terminals are always
+plain.
+
+Preferences are saved independently as `desktop-theme` and `terminal-theme`
+in Vaelcrypt’s per-user config directory (on Linux,
+`${XDG_CONFIG_HOME:-$HOME/.config}/vaelcrypt/`). They do not change
+`sender-recipient` or the keybook. The desktop falls back to Dark and the CLI
+falls back to plain if a saved theme cannot be loaded. **Appearance** and
+`vcrypt theme show` report invalid preferences; saving a valid theme replaces
+the invalid setting.
+
 ## Keep access to files you encrypt
 
 The CLI and desktop share one configured **public** sender key, separate from

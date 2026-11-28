@@ -1,12 +1,12 @@
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 use zeroize::Zeroizing;
 
-use crate::{Error, Recipient, Result, crypto::MAX_RECIPIENTS};
+use crate::{Error, Recipient, Result, config_file::open_setting, crypto::MAX_RECIPIENTS};
 
 const MAX_SETTING_BYTES: usize = 16 * 1024 + 2;
 
@@ -137,25 +137,4 @@ fn check_existing_parent(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn open_setting(path: &Path) -> io::Result<File> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags, open};
-        File::from(open(
-            path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )?)
-    };
-    #[cfg(not(unix))]
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(file)
 }

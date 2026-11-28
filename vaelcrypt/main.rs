@@ -11,6 +11,7 @@ use vaelcrypt_core::{
     write_new_ciphertext_file, write_new_file,
 };
 
+mod terminal_theme;
 mod zip_command;
 
 const USAGE: &str = "
@@ -39,6 +40,9 @@ Usage:
   vcrypt group add [--db=<db>] <name> <member>...
   vcrypt group show [--db=<db>] <name>
   vcrypt group list [--db=<db>]
+  vcrypt theme show
+  vcrypt theme set (plain | light | dark)
+  vcrypt theme set custom --text=<rgb> [--background=<rgb>]
   vcrypt (-h | --help | --version)
 
 Options:
@@ -55,6 +59,8 @@ Options:
   --db=<db>                 Use this SQLite file instead of the user-data keybook.
   --name=<name>             Assign a local name to a manually supplied public key.
   --search=<term>           Filter by contact name, fingerprint, or key type.
+  --text=<rgb>              Terminal label color as quoted '#RRGGBB'.
+  --background=<rgb>        Optional background for terminal labels only.
 
   Use '-' for stdin with an explicit output file. Output to stdout is not supported.
   Default output adds '.age' on encryption or removes it on decryption.
@@ -92,6 +98,9 @@ Options:
   the shareable public key. 'key public' reprints it from an identity file.
   For an encrypted SSH identity, 'key public' prints the unverified public field
   without unlocking the private key; it is not proof of a matching private key.
+  'theme' changes only interactive help headings and diagnostic labels; the
+  default is plain. Choose light/dark to match your terminal background.
+  Color requires a truecolor terminal and is disabled when NO_COLOR is set.
 ";
 
 #[derive(Deserialize)]
@@ -113,6 +122,10 @@ struct Args {
     cmd_refresh: bool,
     cmd_create: bool,
     cmd_show: bool,
+    cmd_theme: bool,
+    cmd_light: bool,
+    cmd_dark: bool,
+    cmd_custom: bool,
     flag_armor: bool,
     flag_passphrase: bool,
     flag_show_password: bool,
@@ -124,6 +137,8 @@ struct Args {
     flag_group: Vec<String>,
     flag_identity: Vec<PathBuf>,
     flag_search: Option<String>,
+    flag_text: Option<String>,
+    flag_background: Option<String>,
     arg_name: Option<String>,
     arg_public_key: Option<String>,
     arg_account: Option<String>,
@@ -134,11 +149,12 @@ struct Args {
 }
 
 fn main() {
+    let style = terminal_theme::TerminalStyle::detect();
     let mut arguments = Vec::new();
     // docopt works with UTF-8. Non-UTF-8 paths are still supported by the Rust core.
     for arg in std::env::args_os() {
         let Ok(arg) = arg.into_string() else {
-            eprintln!("vcrypt: command-line arguments must be UTF-8");
+            style.report(format_args!("command-line arguments must be UTF-8"));
             std::process::exit(2);
         };
         arguments.push(arg);
@@ -155,15 +171,28 @@ fn main() {
         .unwrap_or_else(|error| {
             // Docopt parse errors can echo arguments. Do not log them.
             if error.fatal() {
-                eprintln!("vcrypt: invalid arguments; see 'vcrypt --help'");
+                style.report(format_args!("invalid arguments; see 'vcrypt --help'"));
                 std::process::exit(2);
+            }
+            if let docopt::Error::WithProgramUsage(ref cause, _) = error
+                && matches!(**cause, docopt::Error::Help)
+            {
+                style.help(error);
+                std::process::exit(0);
             }
             error.exit()
         });
+    if arguments.cmd_theme {
+        if let Err(error) = terminal_theme::configure(&arguments) {
+            style.report(format_args!("{error}"));
+            std::process::exit(1);
+        }
+        return;
+    }
     let extracting = arguments.cmd_extract && !arguments.cmd_zip;
     let packing = arguments.cmd_archive;
     if let Err(error) = run(arguments) {
-        eprintln!("vcrypt: {error}");
+        style.report(format_args!("{error}"));
         let primary = match &error {
             Error::ArchiveCleanup { primary, .. } => primary.as_ref(),
             other => other,
@@ -171,27 +200,29 @@ fn main() {
         if extracting && cfg!(target_os = "linux") {
             match primary {
                 Error::ArchiveDestinationIo(err) => match err.kind() {
-                    io::ErrorKind::NotFound => eprintln!(
-                        "vcrypt: choose a new output directory name under an existing private parent (mode 0700) with -o."
-                    ),
-                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => eprintln!(
-                        "vcrypt: free space or quota, or choose another private parent with -o."
-                    ),
-                    _ => eprintln!(
-                        "vcrypt: check parent permissions and free space, or choose another private parent with -o."
-                    ),
+                    io::ErrorKind::NotFound => style.report(format_args!(
+                        "choose a new output directory name under an existing private parent (mode 0700) with -o."
+                    )),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => style.report(format_args!(
+                        "free space or quota, or choose another private parent with -o."
+                    )),
+                    _ => style.report(format_args!(
+                        "check parent permissions and free space, or choose another private parent with -o."
+                    )),
                 },
                 Error::ArchiveDestination(_) => {
-                    eprintln!("vcrypt: choose a stable private parent with -o; see --help.")
+                    style.report(format_args!("choose a stable private parent with -o; see --help."))
                 }
-                Error::OutputExists => eprintln!("vcrypt: choose an unused output path with -o."),
+                Error::OutputExists => style.report(format_args!("choose an unused output path with -o.")),
                 _ => {}
             }
-            eprintln!(
-                "vcrypt: once no extraction is running, check the requested output's parent for owner-only .vaelcrypt-stage-* leftovers."
-            );
+            style.report(format_args!(
+                "once no extraction is running, check the requested output's parent for owner-only .vaelcrypt-stage-* leftovers."
+            ));
         } else if packing && matches!(primary, Error::OutputExists) {
-            eprintln!("vcrypt: choose an unused archive output path with -o.");
+            style.report(format_args!(
+                "choose an unused archive output path with -o."
+            ));
         }
         std::process::exit(1);
     }

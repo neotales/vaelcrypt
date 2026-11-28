@@ -34,6 +34,11 @@ work = pathlib.Path(sys.argv[1])
 archive = pathlib.Path(sys.argv[3])
 drop = {"t": 0.1, "drop_files": {"paths": [str(work / "one.txt"), str(work / "two.txt")], "key": "source-drop"}}
 fixtures = {
+    "appearance-light": [
+        {"t": 0.1, "type": "tap", "key": "theme"},
+        {"t": 0.4, "type": "tap", "key": "theme-light"},
+    ],
+    "appearance-open": [{"t": 0.1, "type": "tap", "key": "theme"}],
     "drop": [drop],
     "run": [
         drop,
@@ -167,6 +172,14 @@ for name, events in fixtures.items():
     (work / f"{name}.json").write_text(json.dumps(events))
 PY
 render() { "$binary" --size 700x1000 --scale 1 "$@"; }
+render --script "$work/appearance-light.json" --frames 48 --tree "$work/theme-save-tree.json"
+grep -Fq 'Active theme: Light' "$work/theme-save-tree.json"
+printf 'light\n' | cmp - "$XDG_CONFIG_HOME/vaelcrypt/desktop-theme"
+render --script "$work/appearance-open.json" --frames 30 --tree "$work/theme-restored-tree.json"
+grep -Fq 'Active theme: Light' "$work/theme-restored-tree.json"
+age-keygen -y "$work/sender" | cmp - "$XDG_CONFIG_HOME/vaelcrypt/sender-recipient"
+rm "$XDG_CONFIG_HOME/vaelcrypt/desktop-theme"
+python3 "$(dirname "$0")/theme-tty-smoke.py" "$target/debug/vcrypt" "$work"
 render --script "$work/drop.json" --frames 36 --tree "$work/drop-tree.json"
 test ! -e "$work/one.txt.age"
 grep -q 'FILE QUEUE.*2' "$work/drop-tree.json"
@@ -279,4 +292,4 @@ render --script "$work/zip-create.json" --frames 132 --realtime --tree "$work/zi
 grep -q '1 saved. Originals unchanged.' "$work/zip-create-tree.json"
 python3 "$(dirname "$0")/zip-tty-smoke.py" "$target/debug/vcrypt" "$work/identity" \
     "$archive_work" "$work/zip-create-tree.json"
-printf 'Headless smoke: queue, mixed recipients, narrow keybook, reviewed group edits, cached-key batch isolation, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, key configuration, native archive creation and extraction, ZIP desktop export, and CLI foreground TTY isolation passed.\n'
+printf 'Headless smoke: desktop theme persistence, queue, mixed recipients, narrow keybook, reviewed group edits, cached-key batch isolation, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, key configuration, native archive creation and extraction, ZIP desktop export, and CLI foreground TTY isolation passed.\n'

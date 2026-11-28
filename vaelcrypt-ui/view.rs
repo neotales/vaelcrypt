@@ -1,7 +1,8 @@
-//! The Rune view and its two local palettes.
+//! The Rune view, using the active desktop palette.
 
 use crate::{
     adapter::Progress,
+    appearance::Palette,
     model::{Credential, Mode, Phase, SenderStatus, State, display_name},
 };
 use rune::{
@@ -16,62 +17,9 @@ const MICRO: TextStyle = TextStyle::new(11.0, 600.0).mono().tracking(0.9);
 const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
 const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 
-struct Palette {
-    bg: Color,
-    glow: Color,
-    surface: Color,
-    field: Color,
-    border: Color,
-    ink: Color,
-    quiet: Color,
-    accent: Color,
-    on_accent: Color,
-    warning: Color,
-}
-
-impl Palette {
-    fn new(light: bool) -> Self {
-        let [
-            bg,
-            glow,
-            surface,
-            field,
-            border,
-            ink,
-            quiet,
-            accent,
-            on_accent,
-            warning,
-        ] = if light {
-            [
-                "#e8eee6", "#f8f7ea", "#fbfdf9", "#edf3ed", "#b5c7bc", "#142c25", "#455e54",
-                "#1a634d", "#ffffff", "#903448",
-            ]
-        } else {
-            [
-                "#0b1413", "#213629", "#172623", "#101e1d", "#3b5449", "#edf8ef", "#adc3b7",
-                "#b4ec9c", "#122c21", "#ffb4b5",
-            ]
-        }
-        .map(|hex| rune::color::hex(hex).expect("valid fixture color"));
-        Self {
-            bg,
-            glow,
-            surface,
-            field,
-            border,
-            ink,
-            quiet,
-            accent,
-            on_accent,
-            warning,
-        }
-    }
-}
-
 /// Lay out the queue or key tools without turning credentials into ordinary text nodes.
 pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
-    let p = &Palette::new(s.light);
+    let p = &s.appearance.palette;
     let enabled = s.editable();
     let is_encrypt = s.mode == Mode::Encrypt;
     let action = if s.zip_export {
@@ -135,14 +83,18 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             enabled,
             State::toggle_keybook,
         ))
-        .child(button(
-            p,
-            "theme",
-            if s.light { "Dark theme" } else { "Light theme" },
-            false,
-            true,
-            |s, _| s.light = !s.light,
-        ));
+        .child(
+            button(
+                p,
+                "theme",
+                "Appearance",
+                s.appearance.open,
+                enabled,
+                State::toggle_appearance,
+            )
+            .role("checkbox")
+            .checked(s.appearance.open),
+        );
 
     let page = col()
         .key("vaelcrypt")
@@ -153,15 +105,15 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .fill(p.bg)
-        .linear_gradient(130.0, [(0.0, p.glow), (0.68, p.bg)]);
+        .fill(p.bg);
     let content = col()
         .w_full()
         .max_w(700.0)
         .padding(28.0)
         .gap(13.0)
         .child(header)
-        .children((!s.cleanup_parents.is_empty()).then(|| cleanup_notices(s, p)));
+        .children((!s.cleanup_parents.is_empty()).then(|| cleanup_notices(s, p)))
+        .children(s.appearance.open.then(|| appearance_panel(s, p)));
     if s.keybook.open {
         return window(s, p, page.child(content.child(keybook_view::render(s, p))));
     }
@@ -401,6 +353,89 @@ fn cleanup_notices(s: &State, p: &Palette) -> El {
         );
     }
     notices
+}
+
+fn appearance_panel(s: &State, p: &Palette) -> El {
+    let a = &s.appearance;
+    let enabled = s.editable();
+    col()
+        .w_full()
+        .padding(14.0)
+        .gap(8.0)
+        .radius(13.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(ink(format!("Active theme: {}", a.name()), LABEL, p.ink))
+        .child(
+            row()
+                .flex_wrap()
+                .gap(8.0)
+                .child(button(
+                    p,
+                    "theme-dark",
+                    "Use Dark",
+                    a.name() == "Dark",
+                    enabled,
+                    State::save_dark,
+                ))
+                .child(button(
+                    p,
+                    "theme-light",
+                    "Use Light",
+                    a.name() == "Light",
+                    enabled,
+                    State::save_light,
+                )),
+        )
+        .child(
+            ink(
+                "For a custom theme, enter three #RRGGBB colors (example: #B4EC9C).",
+                BODY,
+                p.quiet,
+            )
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(field(
+                    p,
+                    "theme-bg",
+                    "Background",
+                    &a.background,
+                    enabled,
+                    |s| &mut s.appearance.background,
+                ))
+                .child(field(
+                    p,
+                    "theme-text",
+                    "Text color",
+                    &a.text,
+                    enabled,
+                    |s| &mut s.appearance.text,
+                ))
+                .child(field(
+                    p,
+                    "theme-accent",
+                    "Accent",
+                    &a.accent,
+                    enabled,
+                    |s| &mut s.appearance.accent,
+                )),
+        )
+        .child(button(
+            p,
+            "theme-custom",
+            "Save custom theme",
+            false,
+            enabled,
+            State::save_custom,
+        ))
+        .children(
+            a.message
+                .map(|message| ink(message, BODY, p.ink).wrap().role("status")),
+        )
 }
 
 fn window(s: &State, p: &Palette, page: El) -> El {
@@ -766,11 +801,7 @@ fn queue(s: &State, p: &Palette) -> El {
         .gap(11.0)
         .radius(13.0)
         .padding(15.0)
-        .fill(if s.over {
-            p.accent.alpha(0.13)
-        } else {
-            p.surface
-        })
+        .fill(if s.over { p.hover } else { p.surface })
         .border(1.0, if s.over { p.accent } else { p.border })
         .on_drop_hover(|s: &mut State, over, _| s.over = over && s.editable())
         .on_drop_files(State::drop_sources)
@@ -1076,7 +1107,7 @@ fn field(
     let input = input
         .reveal_caret_on_focus(true)
         .focus_ring(2.0, 2.0, p.accent)
-        .caret(p.accent, p.accent.alpha(0.35))
+        .caret(p.accent, p.hover)
         .px(11.0)
         .py(10.0)
         .color(p.ink);
@@ -1153,7 +1184,12 @@ fn status(s: &State, p: &Palette) -> El {
         ),
         Phase::Error(message) => ("NEEDS ATTENTION".into(), message.into(), p.warning, None),
     };
-    let track = el().w_full().h(5.0).radius(2.5).fill(p.border);
+    let track = el()
+        .w_full()
+        .h(5.0)
+        .radius(2.5)
+        .fill(p.field)
+        .border(1.0, p.border);
     let track = if let Some(fraction) = fraction {
         track.child(el().w_frac(fraction).h_full().radius(2.5).fill(p.accent))
     } else {
@@ -1241,11 +1277,7 @@ fn button_node(
         node.focusable(true)
             .cursor(Cursor::Pointer)
             .focus_ring(2.0, 2.0, p.accent)
-            .hover(if selected {
-                p.accent.alpha(0.85)
-            } else {
-                p.border
-            })
+            .hover(if selected { p.accent } else { p.hover })
     } else {
         node
     }
