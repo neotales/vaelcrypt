@@ -107,6 +107,17 @@ fixtures["keybook-new-file"] = fixtures["keybook-run"] + [
     {"t": 3.2, "drop_files": {"paths": [str(work / "new.txt")], "key": "source-drop"}},
     {"t": 3.6, "type": "tap", "key": "start"},
 ]
+fixtures["keybook-remove-preview"] = [
+    {"t": 0.1, "type": "tap", "key": "keybook"},
+    {"t": 0.6, "type": "tap", "key": "book-groups"},
+    {"t": 0.8, "type": "tap", "key": "book-group-name"},
+    {"t": 1.0, "paste": "team"},
+    {"t": 1.2, "type": "tap", "key": "book-group-inspect"},
+    {"t": 1.8, "type": "tap", "key": "book-group-remove-1"},
+]
+fixtures["keybook-remove-run"] = fixtures["keybook-remove-preview"] + [
+    {"t": 2.1, "type": "tap", "key": "book-group-confirm-remove"},
+]
 for name, events in fixtures.items():
     (work / f"{name}.json").write_text(json.dumps(events))
 PY
@@ -143,7 +154,8 @@ fi
 rm "$work/one.txt.age"
 "$binary" --size 390x844 --scale 1 --script "$work/keybook-preview.json" \
     --frames 230 --realtime --tree "$work/keybook-preview-tree.json"
-test -z "$("$target/debug/vcrypt" group show team)"
+empty_group="$("$target/debug/vcrypt" group show team)"
+test -z "$empty_group"
 grep -q 'Review additions to team' "$work/keybook-preview-tree.json"
 grep -q 'Contact · alice' "$work/keybook-preview-tree.json"
 grep -q 'Contact · bob' "$work/keybook-preview-tree.json"
@@ -165,6 +177,13 @@ test -f "$work/one.txt.age"
 test ! -e "$work/new.txt.age"
 grep -q 'Review the cached keys before using them for newly queued files' "$work/keybook-new-file-tree.json"
 rm "$work/one.txt.age"
+render --script "$work/keybook-remove-preview.json" --frames 120 --realtime --tree "$work/keybook-remove-preview-tree.json"
+grep -q 'Remove from team' "$work/keybook-remove-preview-tree.json"
+grep -q 'Contact · bob' "$work/keybook-remove-preview-tree.json"
+printf 'alice\nbob\n' | cmp - <("$target/debug/vcrypt" group show team)
+render --script "$work/keybook-remove-run.json" --frames 165 --realtime --tree "$work/keybook-remove-run-tree.json"
+grep -q 'Reviewed member removed' "$work/keybook-remove-run-tree.json"
+printf 'alice\n' | cmp - <("$target/debug/vcrypt" group show team)
 render --script "$work/retry.json" --frames 258 --realtime --tree "$work/retry-tree.json"
 age --decrypt -i "$work/identity" "$work/renamed-two.age" | cmp "$work/two.txt" -
 printf 'existing output\n' | cmp "$work/two.txt.age" -
@@ -177,4 +196,4 @@ if grep -q 'AGE-SECRET-KEY-' "$work/key-tree.json"; then
     echo "The headless tree must not contain a private key." >&2
     exit 1
 fi
-printf 'Headless smoke: queue, mixed recipients, offline keybook and groups, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, and key configuration passed.\n'
+printf 'Headless smoke: queue, mixed recipients, narrow keybook, reviewed group edits, cached-key batch isolation, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, and key configuration passed.\n'

@@ -92,7 +92,10 @@ names, and groups, not private identities or passphrases.
    **Browse cache**, then use **Manage groups** to create a group. Choose
    **Review checked members** to see the target and every checked member,
    including checks hidden by the search, then choose **Add these members**.
-   Use **Inspect members** to see the direct members.
+   Use **Inspect members** to see the direct members. To remove one, choose
+   **Remove…** next to it and confirm **Remove this member**. The same
+   recipient may still be reachable through a nested group. Removing a
+   member does not change previously confirmed queue keys.
    Groups cannot contain cycles, and an empty group cannot be used to encrypt.
 3. In **Encrypt → Age or SSH key**, choose **Choose cached…**. Check one or
    more contacts or groups, choose **Review selection**, then **Use these keys
@@ -105,9 +108,8 @@ names, and groups, not private identities or passphrases.
    **Include my key** still apply, and you must start the queue explicitly.
 
 To pin a manually supplied public key under a local name, use
-`vcrypt key add --name NAME "$PUBLIC_KEY"`. The desktop can create groups and
-add or inspect their members, but cannot rename or delete groups or remove
-members.
+`vcrypt key add --name NAME "$PUBLIC_KEY"`. The desktop cannot rename or
+delete groups.
 
 ## Keep access to files you encrypt
 

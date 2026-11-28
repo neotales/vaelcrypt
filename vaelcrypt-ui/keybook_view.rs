@@ -2,7 +2,7 @@
 
 use super::{BODY, LABEL, MICRO, Palette, button, button_node, field, ink};
 use crate::{
-    keybook::{Choice, Fingerprint, ForgeReview, GroupAction, GroupReview, Tab},
+    keybook::{Choice, Fingerprint, ForgeReview, GroupAction, GroupRemoval, GroupReview, Tab},
     model::State,
 };
 use rune::{El, ScrollSpec, col, row, tok::TextStyle};
@@ -49,9 +49,10 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                         Some(review) => forge_review(s, p, review),
                         None => import(s, p),
                     },
-                    Tab::Groups => match &book.group_review {
-                        Some(review) => group_review(s, p, review),
-                        None => groups(s, p),
+                    Tab::Groups => match (&book.group_review, &book.group_removal) {
+                        (Some(review), _) => group_review(s, p, review),
+                        (_, Some(removal)) => group_removal(s, p, removal),
+                        _ => groups(s, p),
                     },
                 })
                 .children((!book.message.is_empty()).then(|| ink(book.message, BODY, p.quiet).wrap().role("status"))),
@@ -406,10 +407,16 @@ fn groups(s: &State, p: &Palette) -> El {
                         BODY,
                         p.quiet,
                     ).wrap()))
-                    .children(members.iter().map(|member| match member {
-                        Member::Contact(name) => ink(format!("Contact · {name}"), BODY, p.ink).wrap_anywhere(),
-                        Member::Group(name) => ink(format!("Group · {name}"), BODY, p.ink).wrap_anywhere(),
-                        Member::Key(key) => fingerprint(p, "Key · ", &key.into()),
+                    .children(members.iter().enumerate().map(|(index, member)| {
+                        let summary = member_summary(member);
+                        let node = button_node(p, format!("book-group-remove-{index}"), "Remove…", false, enabled)
+                            .label(format!("Review removal of {summary}"));
+                        let node = if enabled {
+                            node.on_press(move |s: &mut State| s.review_group_removal(index))
+                        } else { node };
+                        row().w_full().items_center().gap(8.0)
+                            .child(ink(summary, BODY, p.ink).wrap_anywhere().grow(1.0).min_w(0.0))
+                            .child(node)
                     })),
             )
         }))
@@ -437,6 +444,33 @@ fn group_review(s: &State, p: &Palette, review: &GroupReview) -> El {
         .child(row().w_full().flex_wrap().gap(8.0)
             .child(button(p, "book-group-cancel", "Cancel", false, s.editable(), State::discard_review))
             .child(button(p, "book-group-apply", "Add these members", true, s.editable(), State::apply_group_review)))
+}
+
+fn group_removal(s: &State, p: &Palette, removal: &GroupRemoval) -> El {
+    col()
+        .gap(10.0)
+        .child(ink(
+            format!("Remove from {}", removal.name),
+            LABEL,
+            p.ink,
+        ).wrap_anywhere())
+        .child(ink(member_summary(&removal.member), BODY, p.ink).wrap_anywhere())
+        .child(ink(
+            "This removes only the direct membership. The recipient could still belong to the group through other members. Already confirmed queue keys do not change.",
+            BODY,
+            p.quiet,
+        ).wrap())
+        .child(row().w_full().flex_wrap().gap(8.0)
+            .child(button(p, "book-group-cancel-remove", "Cancel", false, s.editable(), State::discard_review))
+            .child(button(p, "book-group-confirm-remove", "Remove this member", true, s.editable(), State::apply_group_removal)))
+}
+
+fn member_summary(member: &Member) -> String {
+    match member {
+        Member::Contact(name) => format!("Contact · {name}"),
+        Member::Group(name) => format!("Nested group · {name}"),
+        Member::Key(key) => format!("Key · {} {}", key.kind(), key.fingerprint()),
+    }
 }
 
 fn scroll(id: &'static str, content: El) -> El {

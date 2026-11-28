@@ -348,6 +348,30 @@ impl Keybook {
         Ok(())
     }
 
+    /// Removes exactly one direct membership from `group`, without deleting the
+    /// contact, key pins, or nested group it refers to. A member reached only
+    /// through a nested group is not a direct member. Returns [`Error::NotFound`]
+    /// if no matching direct membership exists, including on repeat calls.
+    pub fn remove_member(&mut self, group: &str, member: &Member) -> Result<()> {
+        check_name(group)?;
+        let (kind, value) = match member {
+            Member::Contact(name) => ("contact", normalize_contact(name)?),
+            Member::Group(name) => {
+                check_name(name)?;
+                ("group", name.clone())
+            }
+            Member::Key(key) => ("key", key.as_str().to_owned()),
+        };
+        let removed = self.database.execute(
+            "DELETE FROM members WHERE parent = ?1 AND kind = ?2 AND value = ?3",
+            params![group, kind, value],
+        )?;
+        if removed == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
     /// Resolves groups and contacts offline against one database snapshot.
     /// Returns distinct recipients sorted by canonical key. Missing contacts,
     /// empty groups (even nested ones), or overlarge graphs fail closed.

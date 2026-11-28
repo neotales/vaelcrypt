@@ -120,6 +120,11 @@ pub(crate) struct GroupReview {
     pub(crate) choices: Vec<Choice>,
 }
 
+pub(crate) struct GroupRemoval {
+    pub(crate) name: String,
+    pub(crate) member: Member,
+}
+
 pub(crate) struct CachedSelection {
     pub(crate) keys: Vec<Recipient>,
     entries: BTreeSet<u64>,
@@ -135,6 +140,7 @@ pub(crate) struct KeybookPage {
     pub(crate) group_name: TextEdit,
     pub(crate) group_detail: Option<(String, Vec<Member>)>,
     pub(crate) group_review: Option<GroupReview>,
+    pub(crate) group_removal: Option<GroupRemoval>,
     pub(crate) selected: BTreeSet<Choice>,
     pub(crate) forge_review: Option<ForgeReview>,
     pub(crate) selection_review: Option<Vec<Recipient>>,
@@ -154,6 +160,7 @@ impl Default for KeybookPage {
             group_name: TextEdit::new(""),
             group_detail: None,
             group_review: None,
+            group_removal: None,
             selected: BTreeSet::new(),
             forge_review: None,
             selection_review: None,
@@ -187,6 +194,7 @@ impl State {
         self.keybook.group_name.clear();
         self.keybook.group_detail = None;
         self.keybook.group_review = None;
+        self.keybook.group_removal = None;
         self.keybook.selected.clear();
         self.keybook.search.clear();
     }
@@ -196,6 +204,7 @@ impl State {
             self.keybook.forge_review = None;
             self.keybook.selection_review = None;
             self.keybook.group_review = None;
+            self.keybook.group_removal = None;
             self.keybook.message = "";
             self.keybook.tab = tab;
         }
@@ -346,6 +355,7 @@ impl State {
             self.keybook.forge_review = None;
             self.keybook.selection_review = None;
             self.keybook.group_review = None;
+            self.keybook.group_removal = None;
             self.keybook.message = "";
         }
     }
@@ -459,6 +469,46 @@ impl State {
                     Ok(()) => {
                         "Reviewed members added. Previously confirmed queue keys have not changed."
                     }
+                    Err(error) => book_error(&error),
+                };
+            },
+        );
+    }
+
+    /// Stage the exact direct group member shown in the current inspection.
+    pub(crate) fn review_group_removal(&mut self, index: usize) {
+        if self.editable()
+            && self.keybook.open
+            && self.keybook.tab == Tab::Groups
+            && let Some((name, members)) = &self.keybook.group_detail
+            && let Some(member) = members.get(index)
+        {
+            self.keybook.group_removal = Some(GroupRemoval {
+                name: name.clone(),
+                member: member.clone(),
+            });
+            self.keybook.message = "";
+        }
+    }
+
+    /// Remove only the staged member. Already confirmed queue keys are unaffected.
+    pub(crate) fn apply_group_removal(&mut self, _: &mut Tx) {
+        if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Groups {
+            return;
+        }
+        let Some(removal) = &self.keybook.group_removal else {
+            return;
+        };
+        let (name, member) = (removal.name.clone(), removal.member.clone());
+        self.book_task(
+            "Removing reviewed group member…",
+            move || Keybook::for_user()?.remove_member(&name, &member),
+            |s, result| {
+                s.keybook.group_removal = None;
+                s.keybook.group_detail = None;
+                s.keybook.message = match result {
+                    Ok(()) => "Reviewed member removed. Previously confirmed queue keys have not changed. Inspect members to see the updated group.",
+                    Err(Error::NotFound) => "This direct membership no longer exists. Inspect members again.",
                     Err(error) => book_error(&error),
                 };
             },
