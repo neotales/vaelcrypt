@@ -313,6 +313,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
 
     window(s, p, page.child(
         content
+            .children((!s.cleanup_parents.is_empty()).then(|| cleanup_notices(s, p)))
             .child(mode)
             .children(s.queue.iter().any(|entry| entry.result.is_some() || entry.destination_override.is_some()).then(|| {
                 ink("Switching operation or archive mode clears results and custom output paths, but leaves saved files in place.", BODY, p.quiet).wrap()
@@ -337,6 +338,49 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             .child(controls)
             .child(status(s, p)),
     ))
+}
+
+fn cleanup_notices(s: &State, p: &Palette) -> El {
+    let mut notices = col()
+        .w_full()
+        .padding(14.0)
+        .gap(8.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .radius(13.0)
+        .child(ink(
+            "Staging cleanup also failed. Once no extraction is running, check each original extraction parent below for owner-only .vaelcrypt-stage-* leftovers that may contain plaintext.",
+            BODY,
+            p.warning,
+        ).wrap().role("status"));
+    for (index, parent) in s.cleanup_parents.iter().enumerate() {
+        let path = parent.clone();
+        // Debug formatting preserves otherwise invisible path bytes as escapes.
+        let label = format!("{parent:?}");
+        let acknowledge = button_node(
+            p,
+            format!("cleanup-ack-{index}"),
+            "I checked this parent",
+            false,
+            s.editable(),
+        )
+        .label(format!("I checked {label}"));
+        let acknowledge = if s.editable() {
+            acknowledge.on_press_tx(move |s: &mut State, _| s.acknowledge_cleanup(&path))
+        } else {
+            acknowledge
+        };
+        notices = notices.child(
+            col()
+                .gap(4.0)
+                .child(
+                    ink(format!("Original extraction parent: {label}"), BODY, p.ink)
+                        .wrap_anywhere(),
+                )
+                .child(acknowledge),
+        );
+    }
+    notices
 }
 
 fn window(s: &State, p: &Palette, page: El) -> El {
@@ -672,16 +716,7 @@ fn queue(s: &State, p: &Palette) -> El {
                                 )
                                 .wrap_anywhere(),
                             )
-                            .child(ink(detail, TextStyle::new(12.0, 400.0), color).wrap())
-                            .children((s.archive && !s.packing() && !working
-                                && entry.result.is_some_and(|result| result.is_err())).then(|| {
-                                let text = if matches!(entry.result, Some(Err(crate::adapter::Failure::ArchiveCleanup(_)))) {
-                                    "Staging cleanup also failed. Once no extraction is running, check the shown output’s parent for owner-only .vaelcrypt-stage-* leftovers."
-                                } else {
-                                    "Once no extraction is running, check the shown output’s parent for owner-only .vaelcrypt-stage-* leftovers."
-                                };
-                                ink(text, TextStyle::new(12.0, 400.0), p.warning).wrap()
-                            })),
+                            .child(ink(detail, TextStyle::new(12.0, 400.0), color).wrap()),
                     )
                     .children((!s.packing()).then_some(rename))
                     .child(remove),

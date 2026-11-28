@@ -95,6 +95,7 @@ pub(crate) struct State {
     pub(crate) mode: Mode,
     pub(crate) archive: bool,
     pub(crate) archive_output: Option<PathBuf>,
+    pub(crate) cleanup_parents: Vec<PathBuf>,
     pub(crate) credential: Credential,
     pub(crate) queue: Vec<Entry>,
     pub(crate) output_dir: Option<PathBuf>,
@@ -125,6 +126,7 @@ impl Default for State {
             mode: Mode::default(),
             archive: false,
             archive_output: None,
+            cleanup_parents: Vec::new(),
             credential: Credential::default(),
             queue: Vec::new(),
             output_dir: None,
@@ -651,14 +653,7 @@ impl State {
                     };
                     saved += usize::from(result.is_ok());
                     failed += usize::from(result.is_err());
-                    handle.update(move |s, _| {
-                        for index in indices {
-                            if result.is_ok() {
-                                s.queue[index].saved_to = Some(destination.clone());
-                            }
-                            s.queue[index].result = Some(result);
-                        }
-                    });
+                    handle.update(move |s, _| s.record_result(indices, destination, result));
                 }
                 handle.update(move |s, tx| {
                     s.phase = Phase::Done { saved, failed };
@@ -668,6 +663,38 @@ impl State {
             .is_err()
         {
             self.phase = Phase::Error("Couldn’t start the file worker.");
+        }
+    }
+
+    /// Keep extraction cleanup locations independent of queue edits and retries.
+    pub(crate) fn record_result(
+        &mut self,
+        indices: Vec<usize>,
+        destination: PathBuf,
+        result: Result<(), adapter::Failure>,
+    ) {
+        if matches!(result, Err(adapter::Failure::ArchiveCleanup(_))) {
+            let parent = destination
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if !self.cleanup_parents.iter().any(|path| path == parent) {
+                self.cleanup_parents.push(parent.to_owned());
+            }
+        }
+        for index in indices {
+            let entry = &mut self.queue[index];
+            if result.is_ok() {
+                entry.saved_to = Some(destination.clone());
+            }
+            entry.result = Some(result);
+        }
+    }
+
+    /// Dismiss only the explicitly checked location.
+    pub(crate) fn acknowledge_cleanup(&mut self, parent: &Path) {
+        if self.editable() {
+            self.cleanup_parents.retain(|path| path != parent);
         }
     }
 

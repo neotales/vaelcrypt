@@ -272,6 +272,55 @@ fn archive_mode_queues_mixed_sources_and_selects_one_destination_without_startin
 
 #[cfg(target_os = "linux")]
 #[test]
+fn cleanup_warning_keeps_original_parent_after_retarget_and_success_until_acknowledged() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("archive.tar.zst.age");
+    fs::write(&input, b"synthetic fixture").unwrap();
+    let original_parent = temp.path().join("original");
+    let retry_parent = temp.path().join("retry");
+    let retry = retry_parent.join("out");
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    click(&mut rt, "decrypt-mode");
+    click(&mut rt, "archive-mode");
+    rt.update(|s, _| {
+        s.add_sources(&[input]);
+        s.record_result(
+            vec![0],
+            original_parent.join("out"),
+            Err(Failure::ArchiveCleanup("synthetic extraction failure")),
+        );
+    });
+    rt.frame(0.02);
+    let assert_warning = |rt: &Runtime<State>| {
+        let tree = format!("{:?}", rt.accessibility_tree());
+        assert!(tree.contains("Staging cleanup also failed"));
+        assert!(tree.contains(original_parent.to_str().unwrap()));
+        assert_eq!(
+            rt.state.cleanup_parents,
+            std::slice::from_ref(&original_parent)
+        );
+    };
+    assert_warning(&rt);
+
+    click(&mut rt, "output-0");
+    rt.resolve_file_dialog(Some(retry.clone())).unwrap();
+    rt.frame(0.02);
+    assert_eq!(rt.state.destination(&rt.state.queue[0]), retry);
+    assert_warning(&rt);
+
+    rt.update(|s, _| s.record_result(vec![0], retry, Ok(())));
+    rt.frame(0.02);
+    assert_eq!(rt.state.pending(), 0);
+    assert_warning(&rt);
+
+    click(&mut rt, "cleanup-ack-0");
+    assert!(rt.state.cleanup_parents.is_empty());
+    assert!(!format!("{:?}", rt.accessibility_tree()).contains("Staging cleanup also failed"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cached_keys_cover_retries_but_not_new_queue_entries() {
     let dir = tempfile::tempdir().unwrap();
     let one = dir.path().join("one");

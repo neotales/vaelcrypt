@@ -248,7 +248,6 @@ cmp "$work/first-archive.age" "$archive_work/archive.tar.zst.age"
 cmp "$archive_work/extra.txt" "$archive_work/retried/extra.txt"
 render --script "$work/archive-extract-missing.json" --frames 165 --realtime --tree "$work/archive-extract-missing-tree.json"
 grep -Fq 'existing private parent (mode 0700)' "$work/archive-extract-missing-tree.json"
-grep -Fq 'Once no extraction is running, check the shown output' "$work/archive-extract-missing-tree.json"
 if grep -Fq 'Staging cleanup also failed' "$work/archive-extract-missing-tree.json"; then
     echo 'The missing-parent error falsely claimed rollback failed.' >&2
     exit 1
