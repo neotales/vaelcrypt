@@ -160,7 +160,8 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
         .max_w(700.0)
         .padding(28.0)
         .gap(13.0)
-        .child(header);
+        .child(header)
+        .children((!s.cleanup_parents.is_empty()).then(|| cleanup_notices(s, p)));
     if s.keybook.open {
         return window(s, p, page.child(content.child(keybook_view::render(s, p))));
     }
@@ -331,7 +332,6 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
 
     window(s, p, page.child(
         content
-            .children((!s.cleanup_parents.is_empty()).then(|| cleanup_notices(s, p)))
             .child(mode)
             .children(s.queue.iter().any(|entry| entry.result.is_some() || entry.destination_override.is_some()).then(|| {
                 ink("Switching operation or archive format clears results and custom output paths, but leaves saved files in place.", BODY, p.quiet).wrap()
@@ -418,7 +418,9 @@ fn window(s: &State, p: &Palette, page: El) -> El {
                 .fill(p.surface)
                 .child(
                     ink(
-                        if s.closing() {
+                        if s.closing() && wait_may_need_cleanup_review(s) {
+                            "Closing after this operation unless a cleanup warning needs review."
+                        } else if s.closing() {
                             "Closing when the current operation finishes."
                         } else {
                             "An operation is running."
@@ -442,8 +444,15 @@ fn window(s: &State, p: &Palette, page: El) -> El {
         .children((s.close_prompt && s.working()).then(|| exit_dialog(s, p)))
 }
 
+fn wait_may_need_cleanup_review(s: &State) -> bool {
+    !s.cleanup_parents.is_empty()
+        || (!s.keybook.busy && !s.keys.busy && s.mode == Mode::Decrypt && s.archive)
+}
+
 fn exit_dialog(s: &State, p: &Palette) -> El {
-    let wait = if s.keybook.busy {
+    let wait = if wait_may_need_cleanup_review(s) {
+        "The app will close after this operation unless a cleanup warning needs review. Remaining files won’t run."
+    } else if s.keybook.busy {
         "The app will close when the keybook operation finishes."
     } else if s.keys.busy {
         "The app will close when the key operation finishes."

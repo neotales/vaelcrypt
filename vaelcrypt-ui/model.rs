@@ -193,9 +193,17 @@ impl State {
         self.close_requested.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn finish_closing(&self, tx: &mut Tx) {
-        if self.closing() {
+    /// Settle a deferred close once work ends, without discarding cleanup warnings.
+    pub(crate) fn finish_closing(&mut self, tx: &mut Tx) {
+        let requested = self.close_requested.swap(false, Ordering::Relaxed);
+        self.close_prompt = false;
+        if !requested {
+            return;
+        }
+        if self.cleanup_parents.is_empty() {
             tx.close_window();
+        } else {
+            tx.scroll_to_y("vaelcrypt", 0.0);
         }
     }
 
@@ -689,15 +697,18 @@ impl State {
                     failed += usize::from(!published);
                     handle.update(move |s, _| s.record_result(indices, destination, result));
                 }
-                handle.update(move |s, tx| {
-                    s.phase = Phase::Done { saved, failed };
-                    s.finish_closing(tx);
-                });
+                handle.update(move |s, tx| s.finish_batch(saved, failed, tx));
             })
             .is_err()
         {
             self.phase = Phase::Error("Couldn’t start the file worker.");
         }
+    }
+
+    /// Settle the batch after all results (including any cleanup failures) have been recorded.
+    pub(crate) fn finish_batch(&mut self, saved: usize, failed: usize, tx: &mut Tx) {
+        self.phase = Phase::Done { saved, failed };
+        self.finish_closing(tx);
     }
 
     /// Keep extraction cleanup locations independent of queue edits and retries.
@@ -922,4 +933,63 @@ pub(crate) fn display_name(path: &Path) -> String {
                 .collect()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime, Shell};
+
+    // Exercise the shared close policy without manufacturing a filesystem rollback failure.
+    #[test]
+    fn any_unacknowledged_parent_blocks_deferred_close_even_after_other_work() {
+        let first = PathBuf::from("first");
+        let second = PathBuf::from("second");
+        let state = State {
+            cleanup_parents: vec![first.clone(), second.clone()],
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, |_, _| rune::el(), (100.0, 100.0), Env::default());
+        rt.update(|s, tx| {
+            s.keys.busy = true;
+            assert_eq!(s.request_close(tx), CloseResponse::Defer);
+            s.acknowledge_cleanup(&first);
+            assert_eq!(s.cleanup_parents.len(), 2);
+            s.keys.busy = false;
+            s.finish_closing(tx);
+            assert!(!s.closing());
+            assert!(!s.close_prompt);
+            s.acknowledge_cleanup(&first);
+        });
+        assert_eq!(rt.shell_request, None);
+        assert_eq!(rt.state.cleanup_parents, std::slice::from_ref(&second));
+
+        rt.update(|s, tx| {
+            s.keybook.busy = true;
+            assert_eq!(s.request_close(tx), CloseResponse::Defer);
+            s.keybook.busy = false;
+            s.finish_closing(tx);
+        });
+        assert_eq!(rt.shell_request, None);
+        assert!(!rt.state.closing());
+        assert!(!rt.state.close_prompt);
+
+        rt.update(|s, tx| {
+            // A fresh, idle close is explicit, not a continuation of the old request.
+            assert_eq!(s.request_close(tx), CloseResponse::Close);
+            s.acknowledge_cleanup(&second);
+            s.finish_closing(tx);
+        });
+        assert_eq!(rt.shell_request, None);
+
+        rt.update(|s, tx| {
+            s.keys.busy = true;
+            assert_eq!(s.request_close(tx), CloseResponse::Defer);
+            s.keys.busy = false;
+            s.finish_closing(tx);
+        });
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert!(!rt.state.closing());
+        assert!(!rt.state.close_prompt);
+    }
 }

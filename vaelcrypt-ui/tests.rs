@@ -321,6 +321,67 @@ fn cleanup_warning_keeps_original_parent_after_retarget_and_success_until_acknow
 
 #[cfg(target_os = "linux")]
 #[test]
+fn keep_waiting_leaves_the_window_open_on_a_new_cleanup_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("archive.tar.zst.age");
+    fs::write(&input, b"synthetic fixture").unwrap();
+    let original_parent = temp.path().join("original");
+    let state = State {
+        mode: Mode::Decrypt,
+        archive: true,
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, render, (600.0, 480.0), Env::new(true, 1.25));
+    rt.update(|s, tx| {
+        s.add_sources(&[input]);
+        s.phase = Phase::Working {
+            index: 0,
+            position: 1,
+            total: 1,
+            progress: Progress::Saving,
+        };
+        assert_eq!(s.request_close(tx), CloseResponse::Defer);
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.description()
+            .is_some_and(|label| label.contains("unless a cleanup warning needs review"))
+    }));
+    click(&mut rt, "exit-wait");
+    assert!(rt.state.closing());
+    assert!(rt.find("exit-confirm").is_none());
+    assert_eq!(rt.shell_request, None);
+
+    // Deliver the same result and completion callbacks as the worker.
+    rt.update(|s, _| {
+        s.record_result(
+            vec![0],
+            original_parent.join("out"),
+            Err(Failure::ArchiveCleanup("synthetic extraction failure")),
+        );
+    });
+    rt.update(|s, tx| s.finish_batch(0, 1, tx));
+    rt.frame(0.02);
+    assert_eq!(rt.shell_request, None);
+    assert!(!rt.state.closing());
+    assert!(!rt.state.working());
+    assert!(rt.find("exit-confirm").is_none());
+    let tree = format!("{:?}", rt.accessibility_tree());
+    assert!(tree.contains("Staging cleanup also failed"));
+    assert!(tree.contains("Original extraction parent:"));
+    assert!(tree.contains(original_parent.to_str().unwrap()));
+
+    click(&mut rt, "cleanup-ack-0");
+    assert!(rt.state.cleanup_parents.is_empty());
+    assert_eq!(
+        rt.shell_request, None,
+        "acknowledgment must not resume closing"
+    );
+    rt.update(|s, tx| assert_eq!(s.request_close(tx), CloseResponse::Close));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn zip_export_requires_recipients_and_has_no_decrypt_mode() {
     use crate::model::Credential;
     let temp = tempfile::tempdir().unwrap();
