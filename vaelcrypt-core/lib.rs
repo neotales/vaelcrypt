@@ -34,22 +34,29 @@ mod crypto;
 mod identity;
 mod keybook;
 mod native_archive;
+mod progress;
 mod remote;
 mod sender;
 mod zip_export;
 
 pub use age::{Callbacks, NoCallbacks, secrecy::SecretString};
-pub use archive::encrypt_bundle;
+pub use archive::{encrypt_bundle, encrypt_bundle_with_progress};
 pub use crypto::{
-    Credentials, Encryption, Identity, Recipient, RecipientKind, decrypt, encrypt,
-    write_new_ciphertext_file, write_new_file, write_new_unnamed_file,
+    Credentials, Encryption, Identity, Recipient, RecipientKind, decrypt, decrypt_with_progress,
+    encrypt, encrypt_with_progress, write_new_ciphertext_file, write_new_file,
+    write_new_unnamed_file,
 };
 pub use identity::{KeyKind, generate_identity, generate_identity_unnamed, identity_recipients};
 pub use keybook::{Contact, Keybook, Member, PinUpdate};
-pub use native_archive::{create_archive, extract_archive};
+pub use native_archive::{
+    create_archive, create_archive_with_progress, extract_archive, extract_archive_with_progress,
+};
+pub use progress::ProgressEvent;
 pub use remote::{FetchedKeys, RemoteSource, fetch_keys};
 pub use sender::SenderSettings;
-pub use zip_export::{ZipPasswordDelivery, create_encrypted_zip};
+pub use zip_export::{
+    ZipPasswordDelivery, create_encrypted_zip, create_encrypted_zip_with_progress,
+};
 
 /// Failures returned by the shared core. Messages do not echo user input or secrets.
 #[derive(Debug, thiserror::Error)]

@@ -61,5 +61,10 @@ pub(super) fn extract<R: Read>(
     options: &ExtractOptions,
     check_deadline: impl Fn() -> Result<(), ArchiveError>,
 ) -> Result<ExtractSummary, ArchiveError> {
-    Destination::open(dest)?.extract(reader, options, check_deadline)
+    Destination::open(dest)?.extract(
+        reader,
+        options,
+        &mut crate::progress::Progress::new(None),
+        check_deadline,
+    )
 }

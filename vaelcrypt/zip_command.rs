@@ -1,7 +1,7 @@
 use std::path::Path;
-use vaelcrypt_core::{Error, Result, ZipPasswordDelivery, create_encrypted_zip};
+use vaelcrypt_core::{Error, Result, ZipPasswordDelivery, create_encrypted_zip_with_progress};
 
-use super::{Args, encryption_recipients, output_path};
+use super::{Args, encryption_recipients, output_path, terminal_progress};
 
 pub(super) fn run(args: &Args) -> Result<()> {
     if !args.cmd_create {
@@ -15,11 +15,14 @@ pub(super) fn run(args: &Args) -> Result<()> {
         return show_password(&args.arg_file, &output);
     }
     let recipients = encryption_recipients(args)?;
-    create_encrypted_zip(
-        &args.arg_file,
-        &output,
-        ZipPasswordDelivery::Recipients(&recipients),
-    )
+    terminal_progress::track(|progress| {
+        create_encrypted_zip_with_progress(
+            &args.arg_file,
+            &output,
+            ZipPasswordDelivery::Recipients(&recipients),
+            progress,
+        )
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -39,26 +42,29 @@ fn show_password(inputs: &[std::path::PathBuf], output: &Path) -> Result<()> {
     if !foreground(&tty) {
         return Err(Error::ZipPasswordHandoff);
     }
-    create_encrypted_zip(
-        inputs,
-        output,
-        ZipPasswordDelivery::PlaintextHandoff(&mut |password| {
-            if !foreground(&tty) {
-                return Err(io::Error::other(
-                    "controlling terminal is not in the foreground",
-                ));
-            }
-            writeln!(
-                tty,
-                "Anyone who can see or record this terminal can read the ZIP password."
-            )?;
-            writeln!(
-                tty,
-                "Generated ZIP password (publication pending): {password}"
-            )?;
-            tty.flush()
-        }),
-    )
+    terminal_progress::track(|progress| {
+        create_encrypted_zip_with_progress(
+            inputs,
+            output,
+            ZipPasswordDelivery::PlaintextHandoff(&mut |password| {
+                if !foreground(&tty) {
+                    return Err(io::Error::other(
+                        "controlling terminal is not in the foreground",
+                    ));
+                }
+                writeln!(
+                    tty,
+                    "Anyone who can see or record this terminal can read the ZIP password."
+                )?;
+                writeln!(
+                    tty,
+                    "Generated ZIP password (publication pending): {password}"
+                )?;
+                tty.flush()
+            }),
+            progress,
+        )
+    })
 }
 
 #[cfg(not(target_os = "linux"))]

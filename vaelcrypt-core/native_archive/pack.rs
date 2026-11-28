@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::{ProgressEvent, progress::Progress};
 use walkdir::WalkDir;
 use zstd::Encoder;
 
@@ -55,6 +56,7 @@ pub fn pack<W: Write>(
     writer: W,
     inputs: &[PathBuf],
     staging: Option<&fs::Metadata>,
+    progress: &mut Progress<'_>,
 ) -> Result<PackSummary, ArchiveError> {
     if inputs.is_empty() {
         return Err(ArchiveError::NoInputs);
@@ -83,7 +85,7 @@ pub fn pack<W: Write>(
                 EntryKind::File,
             )?;
             let file = open_input_file(input)?;
-            append_file(&mut archive, file, &name, &mut summary, staging)?;
+            append_file(&mut archive, file, &name, &mut summary, staging, progress)?;
         } else if metadata.is_dir() {
             #[cfg(unix)]
             let root_fd = open_input_dir(input)?;
@@ -137,7 +139,14 @@ pub fn pack<W: Write>(
                     let file = open_tree_file(&root_fd, relative, entry.path())?;
                     #[cfg(not(unix))]
                     let file = open_path_file(entry.path())?;
-                    append_file(&mut archive, file, &archive_name, &mut summary, staging)?;
+                    append_file(
+                        &mut archive,
+                        file,
+                        &archive_name,
+                        &mut summary,
+                        staging,
+                        progress,
+                    )?;
                 } else {
                     return Err(ArchiveError::UnsupportedInput {
                         path: entry.path().to_path_buf(),
@@ -158,6 +167,7 @@ pub fn pack<W: Write>(
         }
     }
 
+    progress.phase(ProgressEvent::Finalizing);
     archive.finish()?;
     let encoder = archive.into_inner()?;
     encoder.finish()?;
@@ -238,6 +248,7 @@ fn append_file<W: Write>(
     archive_name: &str,
     summary: &mut PackSummary,
     _staging: Option<&fs::Metadata>,
+    progress: &mut Progress<'_>,
 ) -> Result<(), ArchiveError> {
     let metadata = file.metadata()?;
     #[cfg(unix)]
@@ -272,10 +283,10 @@ fn append_file<W: Write>(
     archive.append_data(
         &mut header,
         archive_name,
-        ExactReader {
+        progress.reader(ExactReader {
             inner: file,
             remaining: size,
-        },
+        }),
     )?;
 
     summary.entries += 1;

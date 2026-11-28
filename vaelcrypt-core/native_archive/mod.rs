@@ -13,7 +13,7 @@ mod tests;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::{Credentials, Encryption, Error, Result};
+use crate::{Credentials, Encryption, Error, ProgressEvent, Result, progress::Progress};
 use error::ArchiveError;
 
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -29,6 +29,19 @@ const MAX_PATH_DEPTH: usize = 24;
 /// Publishes a new file only after finalizing age; existing output is never
 /// replaced. A crash can leave a temporary ciphertext file, not a plaintext archive.
 pub fn create_archive(inputs: &[PathBuf], destination: &Path, mode: Encryption<'_>) -> Result<()> {
+    create_archive_with_progress(inputs, destination, mode, None)
+}
+
+/// Like [`create_archive`], optionally reporting phases and cumulative member
+/// bytes read during the single traversal. The observer is synchronous.
+pub fn create_archive_with_progress(
+    inputs: &[PathBuf],
+    destination: &Path,
+    mode: Encryption<'_>,
+    observer: Option<&mut dyn FnMut(ProgressEvent)>,
+) -> Result<()> {
+    let mut progress = Progress::new(observer);
+    progress.phase(ProgressEvent::Preparing);
     if inputs.is_empty() {
         return Err(Error::ArchiveEntry);
     }
@@ -57,8 +70,8 @@ pub fn create_archive(inputs: &[PathBuf], destination: &Path, mode: Encryption<'
     }
     crate::write_new_ciphertext_file(destination, |output| {
         let staging = output.metadata()?;
-        crate::crypto::encrypt_with(output, mode, false, |output| {
-            pack::pack(output, &inputs, Some(&staging))
+        crate::crypto::encrypt_with(output, mode, false, &mut progress, |output, progress| {
+            pack::pack(output, &inputs, Some(&staging), progress)
                 .map_err(|error| archive_error(error, false))?;
             Ok(())
         })
@@ -84,11 +97,40 @@ pub fn create_archive(inputs: &[PathBuf], destination: &Path, mode: Encryption<'
 /// Publication is atomic and no-replace, not crash-durable; a crash or failed
 /// cleanup can leave owner-only plaintext staging behind. [`Error::ArchiveCleanup`]
 /// reports a detected cleanup failure alongside the primary error.
+pub fn extract_archive(input: impl Read, destination: &Path, mode: Credentials<'_>) -> Result<()> {
+    extract_archive_with_progress(input, destination, mode, None)
+}
+
+/// Like [`extract_archive`], optionally reporting phases and cumulative member
+/// bytes written to private staging, not bytes published. The observer is
+/// synchronous. On other platforms this fails without reading or observing input.
+pub fn extract_archive_with_progress(
+    input: impl Read,
+    destination: &Path,
+    mode: Credentials<'_>,
+    observer: Option<&mut dyn FnMut(ProgressEvent)>,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut progress = Progress::new(observer);
+        progress.phase(ProgressEvent::Preparing);
+        extract_linux(input, destination, mode, &mut progress)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (input, destination, mode, observer);
+        Err(Error::ArchiveUnsupported(
+            "secure directory extraction requires Linux",
+        ))
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub fn extract_archive(
+fn extract_linux(
     mut input: impl Read,
     destination: &Path,
     mode: Credentials<'_>,
+    progress: &mut Progress<'_>,
 ) -> Result<()> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -113,15 +155,20 @@ pub fn extract_archive(
         deadline,
         exceeded: false,
     };
-    let result = crate::crypto::with_decrypted(&mut budget, mode, |reader| {
+    let result = crate::crypto::with_decrypted(&mut budget, mode, progress, |reader, progress| {
         destination
-            .extract(reader, &extract::ExtractOptions::default(), || {
-                if Instant::now() >= deadline {
-                    Err(ArchiveError::LimitExceeded("extraction deadline elapsed"))
-                } else {
-                    Ok(())
-                }
-            })
+            .extract(
+                reader,
+                &extract::ExtractOptions::default(),
+                progress,
+                || {
+                    if Instant::now() >= deadline {
+                        Err(ArchiveError::LimitExceeded("extraction deadline elapsed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
             .map_err(|error| archive_error(error, true))?;
         Ok(())
     });
@@ -137,19 +184,6 @@ pub fn extract_archive(
     } else {
         result
     }
-}
-
-/// Fails closed without reading the input. See the Linux implementation for
-/// the extraction and destination contracts.
-#[cfg(not(target_os = "linux"))]
-pub fn extract_archive(
-    _input: impl Read,
-    _destination: &Path,
-    _mode: Credentials<'_>,
-) -> Result<()> {
-    Err(Error::ArchiveUnsupported(
-        "secure directory extraction requires Linux",
-    ))
 }
 
 fn archive_error(error: ArchiveError, extracting: bool) -> Error {

@@ -6,7 +6,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use vaelcrypt_core::{Error, Recipient, ZipPasswordDelivery, create_encrypted_zip};
+use vaelcrypt_core::{
+    Error, ProgressEvent, Recipient, ZipPasswordDelivery, create_encrypted_zip,
+    create_encrypted_zip_with_progress,
+};
 use zeroize::Zeroizing;
 
 fn seven_zip_tests(archive: &Path, password: &str) -> bool {
@@ -156,12 +159,19 @@ fn zip64_sparse_member_streams_through_7zip() {
         password.push_str(value);
         Ok(())
     };
-    create_encrypted_zip(
+    let mut input_bytes = 0;
+    create_encrypted_zip_with_progress(
         &[input],
         &out,
         ZipPasswordDelivery::PlaintextHandoff(&mut deliver),
+        Some(&mut |event| {
+            if let ProgressEvent::Bytes(bytes) = event {
+                input_bytes = bytes;
+            }
+        }),
     )
     .unwrap();
+    assert_eq!(input_bytes, size);
     let archive = out.join("archive.zip");
     let archive_len = fs::metadata(&archive).unwrap().len();
     assert!(archive_len < 64 * 1024 * 1024);

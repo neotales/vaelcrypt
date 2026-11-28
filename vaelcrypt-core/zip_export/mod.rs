@@ -1,6 +1,6 @@
 //! Creation-only WinZip AES interoperability, independent of the native archive.
 
-use crate::{Recipient, Result};
+use crate::{ProgressEvent, Recipient, Result};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -36,13 +36,29 @@ pub fn create_encrypted_zip(
     destination: &Path,
     delivery: ZipPasswordDelivery<'_>,
 ) -> Result<()> {
+    create_encrypted_zip_with_progress(inputs, destination, delivery, None)
+}
+
+/// Like [`create_encrypted_zip`], optionally reporting phases and cumulative
+/// member bytes read. The synchronous observer never receives the password.
+pub fn create_encrypted_zip_with_progress(
+    inputs: &[PathBuf],
+    destination: &Path,
+    delivery: ZipPasswordDelivery<'_>,
+    observer: Option<&mut dyn FnMut(ProgressEvent)>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        linux::create(inputs, destination, delivery)
+        linux::create(
+            inputs,
+            destination,
+            delivery,
+            &mut crate::progress::Progress::new(observer),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (inputs, destination, delivery);
+        let _ = (inputs, destination, delivery, observer);
         Err(crate::Error::ZipUnsupported)
     }
 }

@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::{Encryption, Error, Result};
+use crate::{Encryption, Error, ProgressEvent, Result, progress::Progress};
 
 /// Streams a flat `.tar.zst.age` bundle of explicitly selected regular files.
 /// Supports up to 1024 inputs and uses their basenames, requiring portable ASCII
@@ -20,6 +20,20 @@ pub fn encrypt_bundle(
     mode: Encryption<'_>,
     armor: bool,
 ) -> Result<()> {
+    encrypt_bundle_with_progress(inputs, output, mode, armor, None)
+}
+
+/// Like [`encrypt_bundle`], optionally reporting phases and cumulative member
+/// bytes read, excluding TAR metadata and padding. The observer is synchronous.
+pub fn encrypt_bundle_with_progress(
+    inputs: &[PathBuf],
+    output: impl Write,
+    mode: Encryption<'_>,
+    armor: bool,
+    observer: Option<&mut dyn FnMut(ProgressEvent)>,
+) -> Result<()> {
+    let mut progress = Progress::new(observer);
+    progress.phase(ProgressEvent::Preparing);
     if inputs.is_empty() {
         return Err(Error::BundleInput);
     }
@@ -40,7 +54,7 @@ pub fn encrypt_bundle(
             Ok(name)
         })
         .collect::<Result<Vec<_>>>()?;
-    crate::crypto::encrypt_with(output, mode, armor, |output| {
+    crate::crypto::encrypt_with(output, mode, armor, &mut progress, |output, progress| {
         let mut archive = tar::Builder::new(zstd::stream::write::Encoder::new(output, 3)?);
         for (path, name) in inputs.iter().zip(names) {
             let file = regular_file(path)?;
@@ -52,12 +66,13 @@ pub fn encrypt_bundle(
             archive.append_data(
                 &mut header,
                 name,
-                ExactFile {
+                progress.reader(ExactFile {
                     file,
                     remaining: size,
-                },
+                }),
             )?;
         }
+        progress.phase(ProgressEvent::Finalizing);
         archive.into_inner()?.finish()?;
         Ok(())
     })

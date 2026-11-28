@@ -13,7 +13,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::{Callbacks, Error, Result};
+use crate::{Callbacks, Error, ProgressEvent, Result, progress::Progress};
 
 pub(crate) const MAX_RECIPIENTS: usize = 128;
 const MAX_SSH_BCRYPT_ROUNDS: u32 = 64;
@@ -315,13 +315,28 @@ pub enum Credentials<'a> {
 /// output. On error the writer may contain a prefix; for files use
 /// [`write_new_ciphertext_file`].
 pub fn encrypt(
-    mut input: impl Read,
+    input: impl Read,
     output: impl Write,
     mode: Encryption<'_>,
     armor: bool,
 ) -> Result<()> {
-    encrypt_with(output, mode, armor, |output| {
-        io::copy(&mut input, output)?;
+    encrypt_with_progress(input, output, mode, armor, None)
+}
+
+/// Like [`encrypt`], optionally reporting phases and cumulative source bytes
+/// read via a synchronous observer. The observer does not signal publication.
+pub fn encrypt_with_progress(
+    input: impl Read,
+    output: impl Write,
+    mode: Encryption<'_>,
+    armor: bool,
+    observer: Option<&mut dyn FnMut(ProgressEvent)>,
+) -> Result<()> {
+    let mut progress = Progress::new(observer);
+    progress.phase(ProgressEvent::Preparing);
+    encrypt_with(output, mode, armor, &mut progress, |output, progress| {
+        io::copy(&mut progress.reader(input), output)?;
+        progress.phase(ProgressEvent::Finalizing);
         Ok(())
     })
 }
@@ -330,12 +345,14 @@ pub(crate) fn encrypt_with(
     output: impl Write,
     mode: Encryption<'_>,
     armor: bool,
-    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+    progress: &mut Progress<'_>,
+    write: impl FnOnce(&mut dyn Write, &mut Progress<'_>) -> Result<()>,
 ) -> Result<()> {
     let encryptor = match mode {
         Encryption::Recipients(keys) => recipient_encryptor(keys)?,
         Encryption::Passphrase(passphrase) => {
             check_passphrase(&passphrase)?;
+            progress.phase(ProgressEvent::DerivingKey);
             let mut key = age::scrypt::Recipient::new(passphrase);
             key.set_work_factor(18);
             age::Encryptor::with_recipients(std::iter::once(&key as &dyn age::Recipient))?
@@ -347,7 +364,8 @@ pub(crate) fn encrypt_with(
         Format::Binary
     };
     let mut output = encryptor.wrap_output(ArmoredWriter::wrap_output(output, format)?)?;
-    write(&mut output)?;
+    progress.phase(ProgressEvent::Streaming);
+    write(&mut output, progress)?;
     output.finish()?.finish()?.flush()?;
     Ok(())
 }
@@ -364,9 +382,24 @@ pub(crate) fn recipient_encryptor(keys: &[Recipient]) -> Result<age::Encryptor> 
 /// For a destination file use [`write_new_file`] for private staging and publication
 /// only on success. Direct callers are responsible for securing any partial output.
 /// Headers are limited to 128 KiB and scrypt work factors to `N <= 2^19`.
-pub fn decrypt(input: impl Read, mut output: impl Write, mode: Credentials<'_>) -> Result<()> {
-    with_decrypted(input, mode, |plaintext| {
-        io::copy(plaintext, &mut output)?;
+pub fn decrypt(input: impl Read, output: impl Write, mode: Credentials<'_>) -> Result<()> {
+    decrypt_with_progress(input, output, mode, None)
+}
+
+/// Like [`decrypt`], optionally reporting phases and cumulative plaintext bytes
+/// read. Earlier authenticated chunks do not prove that the stream is complete;
+/// the observer does not signal successful authentication or publication.
+pub fn decrypt_with_progress(
+    input: impl Read,
+    mut output: impl Write,
+    mode: Credentials<'_>,
+    observer: Option<&mut dyn FnMut(ProgressEvent)>,
+) -> Result<()> {
+    let mut progress = Progress::new(observer);
+    progress.phase(ProgressEvent::Preparing);
+    with_decrypted(input, mode, &mut progress, |plaintext, progress| {
+        io::copy(&mut progress.reader(plaintext), &mut output)?;
+        progress.phase(ProgressEvent::Finalizing);
         output.flush()?;
         Ok(())
     })
@@ -375,7 +408,8 @@ pub fn decrypt(input: impl Read, mut output: impl Write, mode: Credentials<'_>) 
 pub(crate) fn with_decrypted(
     mut input: impl Read,
     mode: Credentials<'_>,
-    consume: impl FnOnce(&mut dyn Read) -> Result<()>,
+    progress: &mut Progress<'_>,
+    consume: impl FnOnce(&mut dyn Read, &mut Progress<'_>) -> Result<()>,
 ) -> Result<()> {
     const MARKER: &[u8; 34] = b"-----BEGIN AGE ENCRYPTED FILE-----";
     let mut prefix = [0; MARKER.len()];
@@ -396,10 +430,12 @@ pub(crate) fn with_decrypted(
     let mut plaintext = match mode {
         Credentials::Identities(keys) if !input.is_scrypt() => {
             check_key_count(keys.len())?;
+            progress.phase(ProgressEvent::Unlocking);
             input.decrypt(keys.iter().map(|key| key.0.as_ref() as &dyn age::Identity))?
         }
         Credentials::Passphrase(passphrase) if input.is_scrypt() => {
             check_passphrase(&passphrase)?;
+            progress.phase(ProgressEvent::Unlocking);
             let mut key = age::scrypt::Identity::new(passphrase);
             // At N = 2^19, scrypt's main allocation is approximately 512 MiB.
             key.set_max_work_factor(19);
@@ -407,7 +443,8 @@ pub(crate) fn with_decrypted(
         }
         _ => return Err(Error::CredentialMode),
     };
-    consume(&mut plaintext)
+    progress.phase(ProgressEvent::Streaming);
+    consume(&mut plaintext, progress)
 }
 
 struct HeaderLimit<'a, R> {

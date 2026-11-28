@@ -38,7 +38,12 @@ fn pack_vec(inputs: &[PathBuf]) -> Vec<u8> {
 }
 
 fn pack(writer: impl Write, inputs: &[PathBuf]) -> Result<super::pack::PackSummary, ArchiveError> {
-    super::pack::pack(writer, inputs, None)
+    super::pack::pack(
+        writer,
+        inputs,
+        None,
+        &mut crate::progress::Progress::new(None),
+    )
 }
 
 // Bind mounting is not available to an unprivileged test runner. A hard-link
@@ -54,6 +59,7 @@ fn pack_rejects_an_input_alias_of_the_open_staging_file() {
         std::io::sink(),
         &[source],
         Some(&stage.as_file().metadata().unwrap()),
+        &mut crate::progress::Progress::new(None),
     )
     .unwrap_err();
     assert!(matches!(err, ArchiveError::StagingInInput));
@@ -1011,7 +1017,10 @@ fn public_archive_requires_late_authentication_and_refuses_last_moment_clobber()
 #[test]
 #[ignore = "writes more than 4 GiB of staging data; run this disk-streaming lane explicitly"]
 fn streams_native_archive_larger_than_four_gib() {
-    use crate::{Credentials, Encryption, Identity, NoCallbacks, create_archive, extract_archive};
+    use crate::{
+        Credentials, Encryption, Identity, NoCallbacks, ProgressEvent,
+        create_archive_with_progress, extract_archive_with_progress,
+    };
     use std::io::{Seek, SeekFrom};
 
     let temp = tempdir().unwrap();
@@ -1030,14 +1039,33 @@ fn streams_native_archive_larger_than_four_gib() {
     )
     .unwrap();
     let path = temp.path().join("encrypted.age");
-    create_archive(&[source], &path, Encryption::Recipients(&[recipient])).unwrap();
+    let mut packed_bytes = 0;
+    create_archive_with_progress(
+        &[source],
+        &path,
+        Encryption::Recipients(&[recipient]),
+        Some(&mut |event| {
+            if let ProgressEvent::Bytes(bytes) = event {
+                packed_bytes = bytes;
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(packed_bytes, size);
     let destination = temp.path().join("out");
-    extract_archive(
+    let mut extracted_bytes = 0;
+    extract_archive_with_progress(
         fs::File::open(path).unwrap(),
         &destination,
         Credentials::Identities(&secrets),
+        Some(&mut |event| {
+            if let ProgressEvent::Bytes(bytes) = event {
+                extracted_bytes = bytes;
+            }
+        }),
     )
     .unwrap();
+    assert_eq!(extracted_bytes, size);
     let mut restored = fs::File::open(destination.join("large")).unwrap();
     assert_eq!(restored.metadata().unwrap().len(), size);
     let mut marker = [0; 4];

@@ -19,7 +19,7 @@ use zip::write::SimpleFileOptions;
 use zip::{AesMode, CompressionMethod, ZipWriter};
 
 use super::ZipPasswordDelivery;
-use crate::{Error, Result, crypto::recipient_encryptor};
+use crate::{Error, ProgressEvent, Result, crypto::recipient_encryptor, progress::Progress};
 
 const ARCHIVE: &str = "archive.zip";
 
@@ -27,7 +27,9 @@ pub(super) fn create(
     inputs: &[PathBuf],
     destination: &Path,
     delivery: ZipPasswordDelivery<'_>,
+    progress: &mut Progress<'_>,
 ) -> Result<()> {
+    progress.phase(ProgressEvent::Preparing);
     let names = input_names(inputs)?;
     let encryptor = match &delivery {
         ZipPasswordDelivery::Recipients(recipients) => Some(recipient_encryptor(recipients)?),
@@ -86,7 +88,14 @@ pub(super) fn create(
     if stage_dir.metadata()?.mode() & 0o777 != 0o700 {
         return Err(Error::ArchiveDirectoryPermissions);
     }
-    let digest = write_zip(new_file(&stage_dir, ARCHIVE)?, inputs, &names, password)?;
+    progress.phase(ProgressEvent::Streaming);
+    let digest = write_zip(
+        new_file(&stage_dir, ARCHIVE)?,
+        inputs,
+        &names,
+        password,
+        progress,
+    )?;
     if let Some(encryptor) = encryptor {
         let file = new_file(&stage_dir, "password.age")?;
         let mut writer = encryptor.wrap_output(file)?;
@@ -198,6 +207,7 @@ fn write_zip(
     inputs: &[PathBuf],
     names: &[&str],
     password: &str,
+    progress: &mut Progress<'_>,
 ) -> Result<sha2::digest::Output<Sha256>> {
     let output = HashWriter(BufWriter::with_capacity(128 * 1024, file), Sha256::new());
     // Seeking would let the writer switch larger entries to AE-1. This keeps AE-2,
@@ -221,12 +231,12 @@ fn write_zip(
             .large_file(size >= (1 << 31))
             .with_aes_encryption(AesMode::Aes256, password);
         zip.start_file(name, options).map_err(zip_error)?;
-        let mut limited = (&mut reader).take(size);
-        let n = io::copy(&mut limited, &mut zip)?;
+        let n = io::copy(&mut progress.reader((&mut reader).take(size)), &mut zip)?;
         if n != size || reader.read(&mut [0u8; 1])? != 0 {
             return Err(Error::ZipInput);
         }
     }
+    progress.phase(ProgressEvent::Finalizing);
     let HashWriter(mut buf, digest) = zip.finish().map_err(zip_error)?.into_inner();
     buf.flush()?;
     buf.get_ref().sync_all()?;

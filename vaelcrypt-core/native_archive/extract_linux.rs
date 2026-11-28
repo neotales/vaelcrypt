@@ -20,6 +20,7 @@ use rustix::process::geteuid;
 use super::super::error::ArchiveError;
 use super::super::path::{check_component, collision_key, validate_archive_path};
 use super::{ExtractOptions, ExtractSummary};
+use crate::{ProgressEvent, progress::Progress};
 
 const BLOCK: u64 = 512;
 
@@ -27,6 +28,7 @@ fn extract<R: Read>(
     reader: R,
     stage: &Stage,
     options: &ExtractOptions,
+    progress: &mut Progress<'_>,
     check_deadline: impl Fn() -> Result<(), ArchiveError>,
 ) -> Result<ExtractSummary, ArchiveError> {
     let mut decoder = zstd::Decoder::new(reader)?.single_frame();
@@ -105,7 +107,7 @@ fn extract<R: Read>(
                 seen.reserve(&path, NodeKind::File, options)?;
 
                 let mut file = stage.create_file(&path)?;
-                let copied = copy_exact(&mut entry, &mut file, size, &check_deadline)?;
+                let copied = copy_exact(&mut entry, &mut file, size, progress, &check_deadline)?;
                 drop(file);
                 if copied != size {
                     return Err(ArchiveError::Malformed {
@@ -136,6 +138,7 @@ fn extract<R: Read>(
 
     // tar stops at the first zero header. Consume and verify the rest of the decoded frame:
     // a second zero block, any record padding, and nothing non-zero.
+    progress.phase(ProgressEvent::Finalizing);
     metadata_used = add_metadata(metadata_used, BLOCK, options)?;
     let mut decoder = archive.into_inner();
     consume_tar_trailer(&mut decoder, options, &mut metadata_used)?;
@@ -367,6 +370,7 @@ fn copy_exact<R: Read, W: io::Write>(
     reader: &mut R,
     writer: &mut W,
     size: u64,
+    progress: &mut Progress<'_>,
     check_deadline: impl Fn() -> Result<(), ArchiveError>,
 ) -> Result<u64, ArchiveError> {
     let mut remaining = size;
@@ -382,6 +386,7 @@ fn copy_exact<R: Read, W: io::Write>(
             });
         }
         writer.write_all(&buffer[..read]).map_err(destination_io)?;
+        progress.advance(read);
         remaining -= read as u64;
     }
     Ok(size)
@@ -582,11 +587,12 @@ impl Destination {
         self,
         reader: impl Read,
         options: &ExtractOptions,
+        progress: &mut Progress<'_>,
         check_deadline: impl Fn() -> Result<(), ArchiveError>,
     ) -> Result<ExtractSummary, ArchiveError> {
         check_deadline()?;
         let mut stage = Stage::new(self)?;
-        let result = extract(reader, &stage, options, check_deadline)
+        let result = extract(reader, &stage, options, progress, check_deadline)
             .and_then(|summary| stage.publish().map(|()| summary));
         match result {
             Ok(summary) => Ok(summary),

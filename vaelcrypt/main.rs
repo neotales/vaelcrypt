@@ -6,11 +6,13 @@ use age::secrecy::ExposeSecret;
 use serde::Deserialize;
 use vaelcrypt_core::{
     Callbacks, Credentials, Encryption, Error, Identity, KeyKind, Keybook, Member, PinUpdate,
-    Recipient, Result, SecretString, SenderSettings, create_archive, decrypt, encrypt,
-    encrypt_bundle, extract_archive, fetch_keys, generate_identity, identity_recipients,
+    Recipient, Result, SecretString, SenderSettings, create_archive_with_progress,
+    decrypt_with_progress, encrypt_bundle_with_progress, encrypt_with_progress,
+    extract_archive_with_progress, fetch_keys, generate_identity, identity_recipients,
     write_new_ciphertext_file, write_new_file,
 };
 
+mod terminal_progress;
 mod terminal_theme;
 #[cfg(target_os = "linux")]
 mod vault;
@@ -78,6 +80,10 @@ Options:
 
   Use '-' for stdin with an explicit output file. Output to stdout is not supported.
   Default output adds '.age' on encryption or removes it on decryption.
+  'encrypt', 'decrypt', 'bundle', 'archive', 'extract', and 'zip create' show plain
+  progress lines on terminal stderr only. Counts track payload, not percentages:
+  source bytes read when sealing, plaintext bytes read when decrypting, or file
+  bytes staged when extracting. 'Complete.' appears only after publication succeeds.
   'bundle' seals regular files as a flat TAR+Zstandard archive; conventionally
   use an output name ending in '.tar.zst.age'. Decrypt recovers the TAR.ZST.
   'archive' seals files and folders together as binary .tar.zst.age. Save
@@ -292,7 +298,11 @@ fn run(args: Args) -> Result<()> {
     }
     if args.cmd_archive {
         let output = output_path(Path::new("-"), args.flag_output.as_deref(), true)?;
-        return with_encryption(&args, |mode| create_archive(&args.arg_file, &output, mode));
+        return with_encryption(&args, |mode| {
+            terminal_progress::track(|progress| {
+                create_archive_with_progress(&args.arg_file, &output, mode, progress)
+            })
+        });
     }
     if args.cmd_extract {
         if !cfg!(target_os = "linux") {
@@ -303,33 +313,49 @@ fn run(args: Args) -> Result<()> {
         let input = args.arg_input.as_deref().ok_or_else(invalid_input)?;
         let dest = output_path(Path::new("-"), args.flag_output.as_deref(), false)?;
         return with_credentials(&args, |mode| {
-            extract_archive(open_input(input)?, &dest, mode)
+            terminal_progress::track(|progress| {
+                extract_archive_with_progress(open_input(input)?, &dest, mode, progress)
+            })
         });
     }
     if args.cmd_bundle {
         let output = output_path(Path::new("-"), args.flag_output.as_deref(), true)?;
-        return write_new_ciphertext_file(&output, |output| {
-            with_encryption(&args, |mode| {
-                encrypt_bundle(&args.arg_file, output, mode, args.flag_armor)
+        return terminal_progress::track(|progress| {
+            write_new_ciphertext_file(&output, |output| {
+                with_encryption(&args, |mode| {
+                    encrypt_bundle_with_progress(
+                        &args.arg_file,
+                        output,
+                        mode,
+                        args.flag_armor,
+                        progress,
+                    )
+                })
             })
         });
     }
     if args.cmd_encrypt || args.cmd_decrypt {
         let input_path = args.arg_input.as_deref().ok_or_else(invalid_input)?;
         let output_path = output_path(input_path, args.flag_output.as_deref(), args.cmd_encrypt)?;
-        let write = |output: &mut File| {
-            let input = open_input(input_path)?;
+        return terminal_progress::track(|progress| {
+            let write = |output: &mut File| {
+                let input = open_input(input_path)?;
+                if args.cmd_encrypt {
+                    with_encryption(&args, |mode| {
+                        encrypt_with_progress(input, output, mode, args.flag_armor, progress)
+                    })
+                } else {
+                    with_credentials(&args, |mode| {
+                        decrypt_with_progress(input, output, mode, progress)
+                    })
+                }
+            };
             if args.cmd_encrypt {
-                with_encryption(&args, |mode| encrypt(input, output, mode, args.flag_armor))
+                write_new_ciphertext_file(&output_path, write)
             } else {
-                with_credentials(&args, |mode| decrypt(input, output, mode))
+                write_new_file(&output_path, write)
             }
-        };
-        return if args.cmd_encrypt {
-            write_new_ciphertext_file(&output_path, write)
-        } else {
-            write_new_file(&output_path, write)
-        };
+        });
     }
     if args.cmd_generate {
         let kind = if args.cmd_age {
