@@ -84,6 +84,18 @@ def main(binary, work):
         actual, redirected = read_pty(binary, ["--help"], disabled, stream="stdout", status=0)
         assert actual == plain and not redirected
 
+    vault = subprocess.check_output([binary, "vault", "--help"], env=env, timeout=5)
+    for args in (["vault", "--help"], ["vault", "help"]):
+        expected = vault
+        for heading in (vault.splitlines()[0], b"Usage:", b"Options:"):
+            expected = expected.replace(heading, foreground_background + heading + pair_reset, 1)
+        actual, redirected = read_pty(binary, args, env, stream="stdout", status=0)
+        assert actual == expected and not redirected
+        actual, redirected = read_pty(binary, args, env, stream="stderr", status=0)
+        assert not actual and redirected == vault
+        actual, redirected = read_pty(binary, args, dict(env, NO_COLOR=""), stream="stdout", status=0)
+        assert actual == vault and not redirected
+
     (Path(env["XDG_CONFIG_HOME"]) / "vaelcrypt" / "terminal-theme").write_bytes(
         b"custom \x1b]11;attempted-background-change\n"
     )

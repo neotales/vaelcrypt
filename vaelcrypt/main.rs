@@ -126,10 +126,46 @@ Options:
   No OS lock/suspend revocation or persistent unlock. Export is encrypted only.
   'vault decrypt' never reads stdin and needs an explicit absolute output
   outside the profile tree and the selected backup's containing directory.
+  See 'vcrypt vault --help' for vault-specific usage.
   'theme' changes only interactive help headings and diagnostic labels; the
   default is plain. Choose light/dark to match your terminal background.
   Color requires a truecolor terminal and is disabled when NO_COLOR is set.
 ";
+
+const VAULT_HELP_TITLE: &str = "Vaelcrypt — manual vault pilot (Linux only).";
+
+/// Reuses the vault operation patterns from the main Docopt grammar.
+fn vault_help() -> String {
+    let patterns = USAGE
+        .lines()
+        .filter(|line| line.starts_with("  vcrypt vault "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{VAULT_HELP_TITLE}
+
+Usage:
+{patterns}
+  vcrypt vault (--help | help)
+
+Options:
+  --help                    Show vault usage.
+  --profile=<dir>           Absolute path to an existing private profile directory.
+                            It must be empty for init and restore.
+  --backup=<file>           Absolute path to an encrypted snapshot outside the profile.
+                            For init, use a new filename ending in .sqlite.
+  --backup-id=<id>          Independently recorded backup ID (32 hex digits).
+  --new-backup=<file>       New encrypted snapshot outside the profile (absolute .sqlite path).
+  --keep-original           Confirm you will retain a separately usable identity copy.
+  -o --output=<output>      New absolute plaintext output path; never overwrite.
+
+  Vault operations prompt on a private foreground controlling terminal only.
+  Never use the vault as your sole copy of an identity. Lost master passwords cannot be recovered.
+  'add' requires an absolute identity-file path. Record IDs are 32 hex digits.
+  'decrypt' reads a ciphertext file, not stdin. Choose an output outside the profile
+  tree and not directly in the selected backup's directory."
+    )
+}
 
 #[derive(Deserialize)]
 struct Args {
@@ -210,6 +246,13 @@ fn main() {
         };
         arguments.push(arg);
     }
+    if let [_, scope, action] = arguments.as_slice()
+        && scope == "vault"
+        && matches!(action.as_str(), "--help" | "help")
+    {
+        style.help(&vault_help());
+        return;
+    }
     let arguments: Args = docopt::Docopt::new(USAGE)
         .and_then(|docopt| {
             docopt
@@ -225,10 +268,10 @@ fn main() {
                 style.report(format_args!("invalid arguments; see 'vcrypt --help'"));
                 std::process::exit(2);
             }
-            if let docopt::Error::WithProgramUsage(ref cause, _) = error
+            if let docopt::Error::WithProgramUsage(ref cause, ref usage) = error
                 && matches!(**cause, docopt::Error::Help)
             {
-                style.help(error);
+                style.help(usage);
                 std::process::exit(0);
             }
             error.exit()

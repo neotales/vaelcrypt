@@ -117,6 +117,13 @@ def receipt(output, name):
 
 
 def vault(root, binary):
+    help_outputs = []
+    for form in ("--help", "help"):
+        output, errors = foreground(binary, ["vault", form], [])
+        assert b"Usage:\n  vcrypt vault init " in output and not errors
+        help_outputs.append(output)
+    assert help_outputs[0] == help_outputs[1]
+
     profile, backups, originals, outputs, recovery = [
         root / name for name in ("profile", "backups", "originals", "outputs", "recovery")
     ]

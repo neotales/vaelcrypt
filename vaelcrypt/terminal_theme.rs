@@ -125,10 +125,10 @@ impl TerminalStyle {
     }
 
     /// Writes help, styling only known headings and leaving the rest byte-for-byte plain.
-    pub(super) fn help(&self, help: docopt::Error) {
+    pub(super) fn help(&self, help: &str) {
         const TITLE: &str = "Vaelcrypt — local age encryption and pinned public keys.";
-        let mut help = help.to_string();
-        for heading in [TITLE, "Usage:", "Options:"] {
+        let mut help = help.to_owned();
+        for heading in [TITLE, super::VAULT_HELP_TITLE, "Usage:", "Options:"] {
             help = help.replacen(heading, &self.stdout.label(heading), 1);
         }
         let _ = writeln!(io::stdout().lock(), "{help}");
