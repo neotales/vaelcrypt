@@ -452,6 +452,39 @@ originals. Authenticity is not freshness: a previously valid profile and
 matching old backup can still pass with that backup's retained ID. This
 pilot is not FIPS approved.
 
+## FIPS prototype status
+
+Vaelcrypt does not claim FIPS compliance and ships no production FIPS backend.
+The synthetic-data-only prototype is not in this repository. It explores a
+separate, passphrase-only format for files at rest, not compatible with age:
+the [age format][age-spec] requires ChaCha20-Poly1305 for the payload, regardless
+of how the file key is wrapped. The CLI and desktop still use age for native
+file encryption.
+
+The candidate is **AWS-LC FIPS 4.0.0 (static `bcm.o`), [CMVP #5596][cmvp-5596]**.
+The selected tested environment in the [module security policy][policy-5596]
+(§2.2) is Amazon Linux 2023 on bare-metal EC2 `c6i.metal`, with an Intel Xeon
+Platinum 8375C, 192 GiB RAM, and 200 GiB EBS. The prototype has not run there.
+Local Fedora 45/KVM builds failed on a glibc `memchr` const-qualifier diagnostic
+treated as an error, before linkage or any runtime cryptography tests.
+Other deployment platforms are unconfirmed; a matching OS image or
+a successful build in a VM or container is not evidence of certificate coverage.
+
+Before considering production use, verify certificate applicability for the
+exact host and configuration, including processor algorithm acceleration (PAA)
+and the certificate's caveat on externally loaded keys. Record a clean,
+unmodified §11.1 build, source and artifact hashes, and static linkage in the
+final binary. On that host, verify module identity, integrity and self-tests,
+the actual policy-specified entropy path, and an affirmative approved-service
+indicator for each cryptographic operation. Require passing positive and
+negative end-to-end tests, including no output publication on failure, and
+independent review of the format and key lifecycle. The certificate covers the
+module in approved mode, not Vaelcrypt, its formats, or its builds as a whole.
+
+[age-spec]: https://c2sp.org/age@v1.1.0
+[cmvp-5596]: https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596
+[policy-5596]: https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf
+
 ## Checks
 
 Linux workspace tests use `age`, `age-keygen`, `ssh-keygen`, GNU `tar`, `zstd`,
