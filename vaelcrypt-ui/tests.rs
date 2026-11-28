@@ -41,7 +41,7 @@ fn appearance_applies_and_restores_only_readable_saved_colors() {
     rt.frame(0.0);
     click(&mut rt, "theme");
     let tree = |rt: &Runtime<State>| format!("{:?}", rt.accessibility_tree());
-    assert!(tree(&rt).contains("Could not load the saved theme. Using Dark"));
+    assert!(tree(&rt).contains("The saved theme has invalid contents. Using Dark"));
     assert_eq!(rt.state.appearance.palette.bg.hex(), "#0b1413ff");
     click(&mut rt, "theme-light");
     assert!(tree(&rt).contains("Active theme: Light"));
@@ -78,6 +78,34 @@ fn appearance_applies_and_restores_only_readable_saved_colors() {
     assert_eq!(fs::read(&sender).unwrap(), b"persistent sender fixture");
     click(&mut rt, "theme-dark");
     assert_eq!(state().appearance.palette.bg.hex(), "#0b1413ff");
+}
+
+#[test]
+fn appearance_reports_blocked_preference_without_suggesting_replacement() {
+    use crate::appearance::Appearance;
+    use vaelcrypt_core::appearance::AppearanceFile;
+
+    let config = tempfile::tempdir().unwrap();
+    let path = config.path().join("desktop-theme");
+    fs::create_dir(&path).unwrap();
+    let fixture = path.join("untouched");
+    fs::write(&fixture, b"synthetic fixture").unwrap();
+    let state = State {
+        appearance: Appearance::load(Some(AppearanceFile::at(path))),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, render, TEST_SIZE, Env::new(true, 1.25));
+    rt.frame(0.0);
+    click(&mut rt, "theme");
+    let tree = format!("{:?}", rt.accessibility_tree());
+    assert!(tree.contains("check desktop-theme and its config directory"));
+    assert!(!tree.contains("save a theme to replace it"));
+    click(&mut rt, "theme-light");
+    let tree = format!("{:?}", rt.accessibility_tree());
+    assert!(tree.contains("The previous theme is still active"));
+    assert!(tree.contains("check desktop-theme and its config directory"));
+    assert_eq!(rt.state.appearance.name(), "Dark");
+    assert_eq!(fs::read(fixture).unwrap(), b"synthetic fixture");
 }
 
 #[test]

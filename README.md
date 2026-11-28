@@ -277,8 +277,11 @@ in Vaelcrypt’s per-user config directory (on Linux,
 `${XDG_CONFIG_HOME:-$HOME/.config}/vaelcrypt/`). They do not change
 `sender-recipient` or the keybook. The desktop falls back to Dark and the CLI
 falls back to plain if a saved theme cannot be loaded. **Appearance** and
-`vcrypt theme show` report invalid preferences; saving a valid theme replaces
-the invalid setting.
+`vcrypt theme show` distinguish malformed contents from a preference they
+cannot read. If the contents are malformed, save a valid theme to replace
+them. For a read or save error, inspect the preference entry and its config
+directory for permissions or a blocking entry (such as a directory named
+`desktop-theme` or `terminal-theme`) before retrying.
 
 ## Keep access to files you encrypt
 

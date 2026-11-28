@@ -35,10 +35,10 @@ impl Theme {
 
     fn load(file: &AppearanceFile) -> Result<Self, &'static str> {
         const INVALID: &str = "Invalid terminal theme; replace it with 'vcrypt theme set plain'.";
-        let Some(value) = file
-            .load()
-            .map_err(|_| "Could not read the terminal theme.")?
-        else {
+        let Some(value) = file.load().map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData => INVALID,
+            _ => "Could not read the terminal theme; check terminal-theme and its config directory for permissions or blocking entries.",
+        })? else {
             return Ok(Self::Plain);
         };
         match value
@@ -163,5 +163,5 @@ pub(super) fn configure(args: &super::Args) -> Result<(), &'static str> {
         Theme::Plain
     };
     file.save(&theme.encode())
-        .map_err(|_| "Could not save the terminal theme.")
+        .map_err(|_| "Could not save the terminal theme; check terminal-theme and its config directory for permissions or blocking entries.")
 }

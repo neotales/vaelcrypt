@@ -1,12 +1,16 @@
 //! Desktop theme selection, validation and persistence.
 
+use std::io;
+
 use rune::{Color, SelectionStyle, TextEdit, Tx};
 use vaelcrypt_core::appearance::{AppearanceFile, Rgb};
 
 use crate::model::State;
 
 const INVALID_FILE: &str =
-    "Could not load the saved theme. Using Dark; save a theme to replace it.";
+    "The saved theme has invalid contents. Using Dark; save a theme to replace it.";
+const UNREADABLE_FILE: &str = "Could not read the saved theme. Using Dark; check desktop-theme and its config directory for permissions or blocking entries.";
+const NO_FILE_LOCATION: &str = "No per-user desktop theme location is available.";
 
 #[derive(Clone, Copy, Default)]
 enum Theme {
@@ -191,8 +195,13 @@ impl Appearance {
         let saved = result
             .file
             .as_ref()
-            .ok_or(INVALID_FILE)
-            .and_then(|file| file.load().map_err(|_| INVALID_FILE));
+            .ok_or(NO_FILE_LOCATION)
+            .and_then(|file| {
+                file.load().map_err(|error| match error.kind() {
+                    io::ErrorKind::InvalidData => INVALID_FILE,
+                    _ => UNREADABLE_FILE,
+                })
+            });
         match saved {
             Ok(None) => {}
             Ok(Some(value)) => {
@@ -230,12 +239,11 @@ impl Appearance {
 
     fn save(&mut self, theme: Theme) -> Result<(), &'static str> {
         let palette = Palette::build(theme)?;
-        let write_error = "Could not save the theme. The previous theme is still active.";
         self.file
             .as_ref()
-            .ok_or(write_error)?
+            .ok_or(NO_FILE_LOCATION)?
             .save(&theme.encode())
-            .map_err(|_| write_error)?;
+            .map_err(|_| "Could not save the theme. The previous theme is still active; check desktop-theme and its config directory for permissions or blocking entries.")?;
         self.apply(theme, palette);
         Ok(())
     }

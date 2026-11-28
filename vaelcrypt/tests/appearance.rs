@@ -85,6 +85,21 @@ fn terminal_preferences_validate_before_saving_and_do_not_touch_sender() {
     assert_eq!(fs::read(&sender).unwrap(), b"persistent sender fixture");
     assert_eq!(fs::read(&preference).unwrap(), canonical);
     fs::write(&preference, b"x".repeat(129)).unwrap();
-    assert!(!run(&["theme", "show"]).status.success());
+    let malformed = run(&["theme", "show"]);
+    assert!(!malformed.status.success());
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("replace it with"));
     assert_eq!(run(&["--help"]).stdout, help);
+    fs::remove_file(&preference).unwrap();
+    fs::create_dir(&preference).unwrap();
+    let fixture = preference.join("untouched");
+    fs::write(&fixture, b"synthetic fixture").unwrap();
+    for result in [run(&["theme", "show"]), run(&custom)] {
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert!(diagnostic.contains("check terminal-theme and its config directory"));
+        assert!(!diagnostic.contains("replace it with"));
+        assert!(!diagnostic.contains(dir.path().to_str().unwrap()));
+    }
+    assert_eq!(fs::read(fixture).unwrap(), b"synthetic fixture");
 }
