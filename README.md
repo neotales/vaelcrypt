@@ -67,8 +67,8 @@ in an unnamed owner-only inode and publishes it without overwrite only on
 success; the desktop will not fall back to a named plaintext temporary file.
 This is not a disk-encryption guarantee.
 
-The desktop does not persist its queue or passphrases. It does not offer an
-encrypted vault, use the OS keyring or ssh-agent, or claim FIPS compliance.
+The desktop does not persist its queue or passphrases. It does not access the
+CLI vault, use the OS keyring or ssh-agent, or claim FIPS compliance.
 Do not use Rune’s debug capture tools with real credentials.
 
 ### Native encrypted archives
@@ -333,13 +333,101 @@ under your control: whoever can change this setting can add a decryption key
 to future files. No private key, identity path, or passphrase is persisted
 there.
 
+## Manual CLI vault pilot (Linux only)
+
+The vault stores a copy of one age X25519 key or one **already-encrypted**
+OpenSSH Ed25519/RSA identity per record. It never remembers the OpenSSH
+passphrase; decryption prompts for it separately when needed. An OpenSSH
+public key shown by the vault is the embedded, unverified public key. Verify
+the key independently and try a decryption before relying on it. The pilot
+does not store arbitrary passwords, export private keys, integrate with the
+desktop, OS keyring, or SSH agent, or auto-unlock.
+
+**Never make the vault your only copy.** Keep each original usable
+independently, including any SSH passphrase. Keep a verified encrypted
+snapshot on separate trusted local storage and record its `backup-id`
+independently. Use a long, unique master password and keep it safely apart
+from the backup. **There is no reset or recovery for a lost master
+password.** Without the master, usable originals are your only fallback.
+
+Use one foreground `vcrypt` process per profile in a private, unrecorded
+terminal. Each invocation takes an exclusive advisory lock, verifies the
+encrypted snapshot against the live records, and exits after its operation.
+The password goes only to the controlling terminal prompt, never arguments,
+environment, stdin, or logs. Type only after the prompt appears; Ctrl+C
+cancels a prompt. If a forced kill leaves terminal echo off, restore it with
+`stty sane`. **OS lock or suspend does not revoke an invocation in flight.**
+Do not leave it open when walking away. The CLI disables Linux process
+dumps before secret use and wipes owned buffers where practicable.
+Decrypted identities and passwords still exist transiently in process
+memory; this is not protection against swap, hostile same-user software,
+administrators, hypervisors, or an untrusted terminal.
+
+Use absolute paths and existing, owner-only (`0700`) profile, backup,
+identity-file and decrypted-output directories. Ancestors must belong to
+root or your effective user, with no symlinks or group/other write access.
+Existing identities and vault artifacts must be single-link, owner-only
+regular files (`0600`). Use trusted local ext2/3/4, XFS, Btrfs or overlayfs
+with trusted local backing. Shared temporary directories, tmpfs and
+network filesystems are refused. Do not sync writable replicas or copy a
+live SQLite file. The app cannot verify that your copies are on different
+devices or that you will retain the originals.
+
+For example, from a private directory under a stable path, with a `0600`
+age identity named `original.identity` in that directory:
+
+```sh
+mkdir -m 700 profile vault-backups recovered
+vcrypt vault init --profile "$PWD/profile" --backup "$PWD/vault-backups/first.sqlite"
+# Record backup-id independently. Substitute it for FIRST_ID, not the password.
+vcrypt vault add --profile "$PWD/profile" \
+  --backup "$PWD/vault-backups/first.sqlite" --backup-id FIRST_ID \
+  --new-backup "$PWD/vault-backups/current.sqlite" --keep-original "$PWD/original.identity"
+# Record the new backup-id and the record-id. Keep your original.
+vcrypt vault public --profile "$PWD/profile" \
+  --backup "$PWD/vault-backups/current.sqlite" --backup-id CURRENT_ID RECORD_ID
+vcrypt vault decrypt --profile "$PWD/profile" \
+  --backup "$PWD/vault-backups/current.sqlite" --backup-id CURRENT_ID \
+  RECORD_ID -o "$PWD/recovered/message.txt" message.txt.age
+```
+
+`list` prints opaque record IDs; `verify` checks the provided backup and
+live profile without writing. `export` requires a matching backup and writes
+another encrypted snapshot with a fresh ID and encryption key, never
+plaintext. Keep the previous verified backup and ID until the new one has
+been recorded and backed up. `add` publishes and reopens the prospective
+encrypted snapshot and prints its ID **before** committing the live record;
+a failure can leave a verified snapshot ahead of the live profile. Check
+the exit status and keep the original and previous backup. Decryption
+publishes a new `0600` plaintext file only after the age stream authenticates.
+It requires `O_TMPFILE` and procfs; it never prints plaintext or uses named
+plaintext staging. It does not extract archives or read ciphertext from stdin.
+
+If the profile is missing or damaged, or a rollback journal remains after an
+interruption, do not delete the journal, replace the pin, or rerun `init`
+there. Use `vcrypt vault restore --profile NEW_DIR --backup BACKUP
+--backup-id BACKUP_ID` with an existing **empty private directory**, the
+independently retained backup ID and its master password, then `verify`
+against that same snapshot. Restore writes a freshly keyed profile and
+preserves the opaque record IDs. Rehearse this with expendable data. Real
+power-loss recovery is unverified.
+
+Argon2id (64 MiB, three passes, four lanes) protects the master-password
+envelope. XChaCha20-Poly1305 independently seals each secret field before
+SQLite sees it. SQLite still exposes the schema, opaque IDs, field kinds,
+counts and sizes. The vault accepts at most 256 records, with at most
+256 KiB per field and an 80 MiB SQLite main file. A stolen snapshot
+permits offline password guessing.
+Authenticity checks do not prove freshness: jointly replayed old snapshots
+and deletion can go undetected. This pilot is not FIPS approved.
+
 ## Checks
 
 Linux workspace tests use `age`, `age-keygen`, `ssh-keygen`, GNU `tar`, `zstd`,
 `7z`, and util-linux `setsid`.
-Archive tests need a home directory with stable ancestors as described above. The headless
-desktop smoke test also needs Python 3 and a working headless GPU backend (a
-software Vulkan device is sufficient).
+Archive and vault tests need a home directory with safe ancestors as described
+above. The headless smoke test also needs Python 3 with the standard `sqlite3`
+module and a working headless GPU backend (a software Vulkan device is sufficient).
 
 ```sh
 cargo fmt --all -- --check

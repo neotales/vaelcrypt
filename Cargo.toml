@@ -22,3 +22,6 @@ opt-level = 3
 
 [profile.dev.package.salsa20]
 opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3

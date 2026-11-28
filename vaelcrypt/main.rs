@@ -12,6 +12,8 @@ use vaelcrypt_core::{
 };
 
 mod terminal_theme;
+#[cfg(target_os = "linux")]
+mod vault;
 mod zip_command;
 
 const USAGE: &str = "
@@ -36,6 +38,13 @@ Usage:
   vcrypt key public <identity-file>
   vcrypt key self set <public-key>
   vcrypt key self (show | clear)
+  vcrypt vault init --profile=<dir> --backup=<file>
+  vcrypt vault add --profile=<dir> --backup=<file> --backup-id=<id> --new-backup=<file> --keep-original <identity-file>
+  vcrypt vault (list | verify) --profile=<dir> --backup=<file> --backup-id=<id>
+  vcrypt vault public --profile=<dir> --backup=<file> --backup-id=<id> <record-id>
+  vcrypt vault decrypt --profile=<dir> --backup=<file> --backup-id=<id> <record-id> -o <output> <input>
+  vcrypt vault export --profile=<dir> --backup=<file> --backup-id=<id> --new-backup=<file>
+  vcrypt vault restore --profile=<dir> --backup=<file> --backup-id=<id>
   vcrypt group create [--db=<db>] <name>
   vcrypt group add [--db=<db>] <name> <member>...
   vcrypt group show [--db=<db>] <name>
@@ -61,6 +70,11 @@ Options:
   --search=<term>           Filter by contact name, fingerprint, or key type.
   --text=<rgb>              Terminal label color as quoted '#RRGGBB'.
   --background=<rgb>        Optional background for terminal labels only.
+  --profile=<dir>           Existing private vault profile directory (absolute path).
+  --backup=<file>           Encrypted vault snapshot outside the profile (absolute path).
+  --backup-id=<id>          32 hex digits recorded independently of the snapshot.
+  --new-backup=<file>       New verified encrypted snapshot (absolute path).
+  --keep-original           Confirm you will retain a separately usable identity copy.
 
   Use '-' for stdin with an explicit output file. Output to stdout is not supported.
   Default output adds '.age' on encryption or removes it on decryption.
@@ -98,6 +112,10 @@ Options:
   the shareable public key. 'key public' reprints it from an identity file.
   For an encrypted SSH identity, 'key public' prints the unverified public field
   without unlocking the private key; it is not proof of a matching private key.
+  'vault' is a Linux foreground pilot requiring a verified encrypted backup.
+  Passwords are prompted on a private controlling terminal only. Never use it
+  as the sole copy of an identity. Lost master passwords cannot be recovered.
+  No OS lock/suspend revocation or persistent unlock. Export is encrypted only.
   'theme' changes only interactive help headings and diagnostic labels; the
   default is plain. Choose light/dark to match your terminal background.
   Color requires a truecolor terminal and is disabled when NO_COLOR is set.
@@ -126,6 +144,17 @@ struct Args {
     cmd_light: bool,
     cmd_dark: bool,
     cmd_custom: bool,
+    cmd_vault: bool,
+    #[cfg(target_os = "linux")]
+    cmd_init: bool,
+    #[cfg(target_os = "linux")]
+    cmd_list: bool,
+    #[cfg(target_os = "linux")]
+    cmd_verify: bool,
+    #[cfg(target_os = "linux")]
+    cmd_export: bool,
+    #[cfg(target_os = "linux")]
+    cmd_restore: bool,
     flag_armor: bool,
     flag_passphrase: bool,
     flag_show_password: bool,
@@ -139,6 +168,16 @@ struct Args {
     flag_search: Option<String>,
     flag_text: Option<String>,
     flag_background: Option<String>,
+    #[cfg(target_os = "linux")]
+    flag_profile: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    flag_backup: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    flag_backup_id: Option<String>,
+    #[cfg(target_os = "linux")]
+    flag_new_backup: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    flag_keep_original: bool,
     arg_name: Option<String>,
     arg_public_key: Option<String>,
     arg_account: Option<String>,
@@ -146,6 +185,8 @@ struct Args {
     arg_input: Option<PathBuf>,
     arg_file: Vec<PathBuf>,
     arg_identity_file: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    arg_record_id: Option<String>,
 }
 
 fn main() {
@@ -182,6 +223,21 @@ fn main() {
             }
             error.exit()
         });
+    if arguments.cmd_vault {
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(error) = vault::run(&arguments) {
+                style.report(format_args!("{error}"));
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            style.report(format_args!("the foreground vault pilot is Linux-only"));
+            std::process::exit(1);
+        }
+    }
     if arguments.cmd_theme {
         if let Err(error) = terminal_theme::configure(&arguments) {
             style.report(format_args!("{error}"));
