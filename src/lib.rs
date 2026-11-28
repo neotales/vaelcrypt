@@ -1,0 +1,135 @@
+//! Local age encryption and pinned public-recipient management for Vaelcrypt clients.
+//!
+//! Use [`write_new_file`] for jobs that publish to disk, so an interrupted or
+//! unauthenticated stream does not appear as a completed output file.
+//! Prefer dedicated age keys. SSH RSA support is intended for offline
+//! interoperability: the upstream RSA dependency has [a timing advisory]
+//! and should not be used for a remotely observable decryption service.
+//!
+//! [a timing advisory]: https://rustsec.org/advisories/RUSTSEC-2023-0071.html
+//!
+//! ```
+//! # #[cfg(unix)]
+//! # fn main() -> vaelcrypt_core::Result<()> {
+//! use std::fs::File;
+//! use vaelcrypt_core::{Encryption, KeyKind, encrypt, generate_identity, write_new_file};
+//!
+//! let directory = tempfile::tempdir()?;
+//! let recipient = generate_identity(&directory.path().join("private"), KeyKind::Age)?;
+//! let plaintext = directory.path().join("message");
+//! std::fs::write(&plaintext, b"example message")?;
+//! write_new_file(&plaintext.with_extension("age"), |output| {
+//!     encrypt(File::open(&plaintext)?, output, Encryption::Recipients(&[recipient]), false)
+//! })?;
+//! # Ok(())
+//! # }
+//! # #[cfg(not(unix))]
+//! # fn main() {}
+//! ```
+
+mod archive;
+mod crypto;
+mod identity;
+mod keybook;
+mod remote;
+
+pub use age::{Callbacks, NoCallbacks, secrecy::SecretString};
+pub use archive::encrypt_bundle;
+pub use crypto::{
+    Credentials, Encryption, Identity, Recipient, RecipientKind, decrypt, encrypt, write_new_file,
+};
+pub use identity::{KeyKind, generate_identity, identity_recipients};
+pub use keybook::{Contact, Keybook, Member, PinUpdate};
+pub use remote::{FetchedKeys, RemoteSource, fetch_keys};
+
+/// Failures returned by the shared core. Messages do not echo user input or secrets.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// Underlying stream or filesystem operation failed.
+    #[error("I/O operation failed ({})", .0.kind())]
+    Io(#[from] std::io::Error),
+    /// The requested output already exists, including a symlink.
+    #[error("output already exists; nothing was replaced")]
+    OutputExists,
+    /// The input was not a supported public key.
+    #[error(
+        "invalid or unsupported recipient (expected age X25519, ssh-ed25519, or ssh-rsa ≥ 2048 bits)"
+    )]
+    Recipient,
+    /// The identity data is not a supported private key file.
+    #[error("invalid or unsupported identity file")]
+    Identity,
+    /// Failed to generate or serialize a private key.
+    #[error("key generation failed")]
+    KeyGeneration,
+    /// Secure key generation requires Unix file permissions in this release.
+    #[error("key generation is not available on this platform")]
+    KeyGenerationUnsupported,
+    /// The two terminal passphrase prompts did not match.
+    #[error("passphrases do not match")]
+    PassphraseMismatch,
+    /// Bundle inputs must be regular files with distinct, portable basenames.
+    #[error("bundle requires distinct portable file names and regular, non-symlink files")]
+    BundleInput,
+    /// A trust mutation was requested without a terminal to present the diff.
+    #[error("forge import and refresh require an interactive terminal")]
+    ConfirmationTerminal,
+    /// The selected credential mode does not match the ciphertext.
+    #[error("ciphertext requires a different credential mode (passphrase or identities)")]
+    CredentialMode,
+    /// An empty passphrase is not accepted.
+    #[error("passphrase must not be empty")]
+    EmptyPassphrase,
+    /// No usable recipients or identities were supplied.
+    #[error("at least one usable recipient or identity is required")]
+    NoKeys,
+    /// age rejected encryption inputs.
+    #[error("age encryption failed")]
+    Encrypt(#[from] age::EncryptError),
+    /// age rejected a ciphertext or could not unlock it.
+    #[error("age decryption failed: check credentials and ciphertext")]
+    Decrypt(#[from] age::DecryptError),
+    /// An identifier is malformed or reserved.
+    #[error("invalid contact, group, or remote handle")]
+    Name,
+    /// A contact or group does not exist.
+    #[error("contact or group not found")]
+    NotFound,
+    /// A contact or group with that name already exists.
+    #[error("contact or group already exists")]
+    AlreadyExists,
+    /// An update had no usable keys or had malformed supported keys.
+    #[error("remote response is empty or invalid; no pins changed")]
+    RemoteKeys,
+    /// Every published SSH key was of an unsupported type.
+    #[error("forge returned no usable keys (skipped {0} unsupported SSH key(s)); no pins changed")]
+    RemoteUnsupported(usize),
+    /// A remote request failed; no pins were changed.
+    #[error("forge request failed")]
+    Remote(#[source] reqwest::Error),
+    /// An unexpected HTTP status or oversized body was received.
+    #[error("forge returned an unexpected status or oversized response")]
+    RemoteResponse,
+    /// The pins have changed since the diff was prepared.
+    #[error("pins changed since preview; fetch and review again")]
+    StaleUpdate,
+    /// Groups cannot reference themselves, directly or indirectly.
+    #[error("group membership would form a cycle")]
+    GroupCycle,
+    /// A selected group would contribute no recipients.
+    #[error("selected group is empty")]
+    EmptyGroup,
+    /// A keybook or recipient-graph limit was exceeded.
+    #[error("keybook or recipient limit exceeded")]
+    Limit,
+    /// The database is not a recognized Vaelcrypt schema.
+    #[error("unsupported keybook database format")]
+    Schema,
+    /// SQLite failed to complete an operation.
+    #[error("keybook database operation failed")]
+    Database(#[from] rusqlite::Error),
+}
+
+/// Result of a shared-core operation.
+pub type Result<T> = std::result::Result<T, Error>;

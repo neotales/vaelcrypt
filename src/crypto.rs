@@ -1,0 +1,369 @@
+use std::cell::Cell;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::path::Path;
+use std::str::FromStr;
+
+use age::armor::{ArmoredReader, ArmoredWriter, Format};
+use age::secrecy::{ExposeSecret, SecretString};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::{Callbacks, Error, Result};
+
+pub(crate) const MAX_RECIPIENTS: usize = 128;
+
+/// Public key formats supported by this build.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecipientKind {
+    /// Standard age X25519 key.
+    Age,
+    /// OpenSSH Ed25519 public key.
+    SshEd25519,
+    /// OpenSSH RSA public key of at least 2048 bits.
+    SshRsa,
+}
+
+impl fmt::Display for RecipientKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Age => "age-x25519",
+            Self::SshEd25519 => "ssh-ed25519",
+            Self::SshRsa => "ssh-rsa",
+        })
+    }
+}
+
+/// A validated public key without comments. Parse from standard age or OpenSSH text;
+/// SSH authorized-key options and certificates are not accepted.
+#[derive(Clone, Debug)]
+pub struct Recipient {
+    text: String,
+    inner: RecipientKey,
+}
+
+#[derive(Clone, Debug)]
+enum RecipientKey {
+    Age(age::x25519::Recipient),
+    Ssh(age::ssh::Recipient),
+}
+
+impl Recipient {
+    /// Returns the format of this validated key.
+    pub fn kind(&self) -> RecipientKind {
+        match &self.inner {
+            RecipientKey::Age(_) => RecipientKind::Age,
+            RecipientKey::Ssh(age::ssh::Recipient::SshEd25519(..)) => RecipientKind::SshEd25519,
+            RecipientKey::Ssh(age::ssh::Recipient::SshRsa(..)) => RecipientKind::SshRsa,
+        }
+    }
+
+    /// Returns the canonical public key; SSH comments are discarded.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Returns `SHA256:` plus unpadded Base64. SSH fingerprints match OpenSSH's;
+    /// age fingerprints hash the canonical recipient text (no newline).
+    pub fn fingerprint(&self) -> String {
+        let hash = match &self.inner {
+            RecipientKey::Age(_) => Sha256::digest(self.text.as_bytes()),
+            RecipientKey::Ssh(
+                age::ssh::Recipient::SshEd25519(blob, _) | age::ssh::Recipient::SshRsa(blob, _),
+            ) => Sha256::digest(blob),
+        };
+        format!("SHA256:{}", STANDARD_NO_PAD.encode(hash))
+    }
+
+    fn backend(&self) -> &dyn age::Recipient {
+        match &self.inner {
+            RecipientKey::Age(key) => key,
+            RecipientKey::Ssh(key) => key,
+        }
+    }
+}
+
+impl FromStr for Recipient {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.len() > 16 * 1024 || value.contains(['\n', '\r', '\0']) {
+            return Err(Error::Recipient);
+        }
+        let mut fields = value.split_ascii_whitespace();
+        let kind = fields.next().ok_or(Error::Recipient)?;
+        if matches!(kind, "ssh-ed25519" | "ssh-rsa") {
+            let encoded = fields.next().ok_or(Error::Recipient)?;
+            let blob = STANDARD
+                .decode(encoded)
+                .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+                .map_err(|_| Error::Recipient)?;
+            let canonical = format!("{kind} {}", STANDARD_NO_PAD.encode(&blob));
+            let key: age::ssh::Recipient = canonical.parse().map_err(|_| Error::Recipient)?;
+            match &key {
+                age::ssh::Recipient::SshEd25519(parsed, point)
+                    if parsed == &blob && !point.is_small_order() && point.is_torsion_free() => {}
+                age::ssh::Recipient::SshRsa(parsed, _) if parsed == &blob => {}
+                _ => return Err(Error::Recipient),
+            }
+            Ok(Self {
+                text: key.to_string(),
+                inner: RecipientKey::Ssh(key),
+            })
+        } else {
+            if fields.next().is_some() {
+                return Err(Error::Recipient);
+            }
+            let key: age::x25519::Recipient = kind.parse().map_err(|_| Error::Recipient)?;
+            let text = key.to_string();
+            let (_, bytes) = bech32::decode(&text).map_err(|_| Error::Recipient)?;
+            let point =
+                curve25519_dalek::MontgomeryPoint(bytes.try_into().map_err(|_| Error::Recipient)?);
+            // Reject low-order public points before age's X25519 wrap can panic on all-zero DH.
+            if point.mul_clamped([0; 32]).to_bytes() == [0; 32] {
+                return Err(Error::Recipient);
+            }
+            Ok(Self {
+                text,
+                inner: RecipientKey::Age(key),
+            })
+        }
+    }
+}
+
+/// A decryption identity. Never prints or serializes private key material.
+pub struct Identity(Box<dyn age::Identity + Send + Sync>);
+
+impl Identity {
+    /// Parses an age X25519 identity file or a single OpenSSH Ed25519/RSA identity
+    /// from a reader. Reads at most 1 MiB plus one byte and closes the reader on
+    /// return. Encrypted SSH keys synchronously request their passphrase through
+    /// `callbacks` during [`decrypt`], not during this call.
+    pub fn read(input: impl Read, callbacks: impl Callbacks) -> Result<Vec<Self>> {
+        let bytes = read_identity_bytes(input)?;
+        if bytes.starts_with(b"-----BEGIN ") {
+            let key = read_ssh_identity(&bytes)?;
+            Ok(vec![Self(Box::new(key.with_callbacks(callbacks)))])
+        } else {
+            let keys = age::IdentityFile::from_buffer(bytes.as_slice())
+                .map_err(|_| Error::Identity)?
+                .into_identities()?;
+            if keys.is_empty() {
+                return Err(Error::NoKeys);
+            }
+            if keys.len() > MAX_RECIPIENTS {
+                return Err(Error::Limit);
+            }
+            Ok(keys.into_iter().map(Self).collect())
+        }
+    }
+}
+
+pub(crate) fn read_identity_bytes(input: impl Read) -> Result<Zeroizing<Vec<u8>>> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let mut bytes = Zeroizing::new(Vec::new());
+    input.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_ssh_identity(bytes: &[u8]) -> Result<age::ssh::Identity> {
+    let key = age::ssh::Identity::from_buffer(bytes, None).map_err(|_| Error::Identity)?;
+    if matches!(key, age::ssh::Identity::Unsupported(_)) {
+        return Err(Error::Identity);
+    }
+    Ok(key)
+}
+
+/// Mutually exclusive age v1 encryption modes.
+pub enum Encryption<'a> {
+    /// Encrypt to one or more public recipients (at most 128).
+    Recipients(&'a [Recipient]),
+    /// Encrypt to a nonempty passphrase using age scrypt.
+    Passphrase(SecretString),
+}
+
+/// Credential mode for an age v1 ciphertext.
+pub enum Credentials<'a> {
+    /// One or more private identities (at most 128), tried in order.
+    Identities(&'a [Identity]),
+    /// Nonempty passphrase for an age scrypt ciphertext.
+    Passphrase(SecretString),
+}
+
+/// Streams a complete age v1 file, optionally ASCII-armored, then flushes the
+/// output. On error the writer may contain a prefix; for files use [`write_new_file`].
+pub fn encrypt(
+    mut input: impl Read,
+    output: impl Write,
+    mode: Encryption<'_>,
+    armor: bool,
+) -> Result<()> {
+    encrypt_with(output, mode, armor, |output| {
+        io::copy(&mut input, output)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn encrypt_with(
+    output: impl Write,
+    mode: Encryption<'_>,
+    armor: bool,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let encryptor = match mode {
+        Encryption::Recipients(keys) => {
+            check_key_count(keys.len())?;
+            age::Encryptor::with_recipients(keys.iter().map(Recipient::backend))?
+        }
+        Encryption::Passphrase(passphrase) => {
+            check_passphrase(&passphrase)?;
+            let mut key = age::scrypt::Recipient::new(passphrase);
+            key.set_work_factor(18);
+            age::Encryptor::with_recipients(std::iter::once(&key as &dyn age::Recipient))?
+        }
+    };
+    let format = if armor {
+        Format::AsciiArmor
+    } else {
+        Format::Binary
+    };
+    let mut output = encryptor.wrap_output(ArmoredWriter::wrap_output(output, format)?)?;
+    write(&mut output)?;
+    output.finish()?.finish()?.flush()?;
+    Ok(())
+}
+
+/// Streams binary or armored age v1 data and validates the final chunk.
+/// The writer may receive authenticated earlier chunks before a later failure.
+/// For a destination file use [`write_new_file`] to publish only on success.
+/// Headers are limited to 128 KiB and scrypt work factors to `N <= 2^19`.
+pub fn decrypt(mut input: impl Read, mut output: impl Write, mode: Credentials<'_>) -> Result<()> {
+    const MARKER: &[u8; 34] = b"-----BEGIN AGE ENCRYPTED FILE-----";
+    let mut prefix = [0; MARKER.len()];
+    input.read_exact(&mut prefix)?;
+    let armored = &prefix == MARKER;
+    let input = prefix.as_slice().chain(input);
+    let input = ArmoredReader::new(ArmorLineLimit {
+        input,
+        armored,
+        line_len: 0,
+    });
+    let header_remaining = Cell::new(Some(128 * 1024));
+    let input = age::Decryptor::new_buffered(BufReader::new(HeaderLimit {
+        input,
+        remaining: &header_remaining,
+    }))?;
+    header_remaining.set(None);
+    let mut plaintext = match mode {
+        Credentials::Identities(keys) if !input.is_scrypt() => {
+            check_key_count(keys.len())?;
+            input.decrypt(keys.iter().map(|key| key.0.as_ref() as &dyn age::Identity))?
+        }
+        Credentials::Passphrase(passphrase) if input.is_scrypt() => {
+            check_passphrase(&passphrase)?;
+            let mut key = age::scrypt::Identity::new(passphrase);
+            // At N = 2^19, scrypt's main allocation is approximately 512 MiB.
+            key.set_max_work_factor(19);
+            input.decrypt(std::iter::once(&key as &dyn age::Identity))?
+        }
+        _ => return Err(Error::CredentialMode),
+    };
+    io::copy(&mut plaintext, &mut output)?;
+    output.flush()?;
+    Ok(())
+}
+
+struct HeaderLimit<'a, R> {
+    input: R,
+    remaining: &'a Cell<Option<usize>>,
+}
+
+impl<R: Read> Read for HeaderLimit<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if let Some(remaining) = self.remaining.get() {
+            let len = remaining.min(bytes.len());
+            let read = self.input.read(&mut bytes[..len])?;
+            self.remaining.set(Some(remaining - read));
+            Ok(read)
+        } else {
+            self.input.read(bytes)
+        }
+    }
+}
+
+struct ArmorLineLimit<R> {
+    input: R,
+    armored: bool,
+    line_len: usize,
+}
+
+impl<R: Read> Read for ArmorLineLimit<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let read = self.input.read(bytes)?;
+        if self.armored {
+            for segment in bytes[..read].split_inclusive(|byte| *byte == b'\n') {
+                self.line_len += segment.len();
+                if self.line_len > 1024 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if segment.ends_with(b"\n") {
+                    self.line_len = 0;
+                }
+            }
+        }
+        Ok(read)
+    }
+}
+
+fn check_key_count(count: usize) -> Result<()> {
+    match count {
+        0 => Err(Error::NoKeys),
+        1..=MAX_RECIPIENTS => Ok(()),
+        _ => Err(Error::Limit),
+    }
+}
+
+fn check_passphrase(value: &SecretString) -> Result<()> {
+    if value.expose_secret().is_empty() {
+        return Err(Error::EmptyPassphrase);
+    }
+    Ok(())
+}
+
+/// Runs `write` against a temporary file in the destination directory with mode
+/// 0600 on Unix and inherited directory ACLs on Windows.
+/// Syncs and publishes the completed file without replacing any existing entry.
+/// Use a trusted destination directory: a crash can leave a private temporary
+/// file behind, and directory metadata is not fsynced.
+pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let Some(parent) = path.parent().filter(|_| path.file_name().is_some()) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    match path.symlink_metadata() {
+        Ok(_) => return Err(Error::OutputExists),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+    write(pending.as_file_mut())?;
+    pending.as_file().sync_all()?;
+    pending.persist_noclobber(path).map_err(|err| {
+        if err.error.kind() == io::ErrorKind::AlreadyExists {
+            Error::OutputExists
+        } else {
+            err.error.into()
+        }
+    })?;
+    Ok(())
+}

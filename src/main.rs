@@ -1,0 +1,405 @@
+use std::fs::{self, File};
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+
+use age::secrecy::ExposeSecret;
+use serde::Deserialize;
+use vaelcrypt_core::{
+    Callbacks, Credentials, Encryption, Error, Identity, KeyKind, Keybook, Member, PinUpdate,
+    Recipient, Result, SecretString, decrypt, encrypt, encrypt_bundle, fetch_keys,
+    generate_identity, identity_recipients, write_new_file,
+};
+
+const USAGE: &str = "
+Vaelcrypt — local age encryption and pinned public keys.
+
+Usage:
+  vcrypt encrypt [--db=<db>] [--armor] [-o <output>] (--to=<recipient>... | --group=<group>...)... <input>
+  vcrypt encrypt [--armor] [-o <output>] --passphrase <input>
+  vcrypt bundle [--db=<db>] [--armor] -o <output> (--to=<recipient>... | --group=<group>...)... <file>...
+  vcrypt bundle [--armor] -o <output> --passphrase <file>...
+  vcrypt decrypt [-o <output>] (--identity=<file>... | --passphrase) <input>
+  vcrypt key add [--db=<db>] (--name=<name> <public-key> | <account>)
+  vcrypt key refresh [--db=<db>] <account>
+  vcrypt key list [--db=<db>] [--search=<term>]
+  vcrypt key generate (age | ssh-ed25519) -o <output>
+  vcrypt key public <identity-file>
+  vcrypt group create [--db=<db>] <name>
+  vcrypt group add [--db=<db>] <name> <member>...
+  vcrypt group show [--db=<db>] <name>
+  vcrypt group list [--db=<db>]
+  vcrypt (-h | --help | --version)
+
+Options:
+  -h --help                 Show usage.
+  --version                 Show version.
+  -o --output=<output>      Write a new file; never overwrite.
+  -i --identity=<file>      Read an age or OpenSSH private key file; repeatable.
+  --to=<recipient>          Public key or pinned contact; repeatable. Quote SSH keys.
+  --group=<group>           Include a saved group; repeatable.
+  --passphrase              Prompt on the controlling terminal.
+  --armor                   Produce ASCII-armored age output.
+  --db=<db>                 Use this SQLite file instead of the user-data keybook.
+  --name=<name>             Assign a local name to a manually supplied public key.
+  --search=<term>           Filter by contact name, fingerprint, or key type.
+
+  Use '-' for stdin with an explicit output file. Output to stdout is not supported.
+  Default output adds '.age' on encryption or removes it on decryption.
+  'bundle' seals regular files as a flat TAR+Zstandard archive; conventionally
+  use an output name ending in '.tar.zst.age'. Decrypt recovers the TAR.ZST.
+  Group members are pinned names, quoted keys, or @group for nested groups.
+  Forge accounts: github:HANDLE, gitlab:HANDLE, codeberg:HANDLE, srht:HANDLE.
+  Forge import and refresh require fingerprint review and interactive confirmation.
+  Encryption never fetches keys. Include your own recipient explicitly if needed.
+  Prefer dedicated age keys; SSH RSA is intended for offline interoperability.
+  'key generate' writes a new unencrypted private key (Unix only) and prints only
+  the shareable public key. 'key public' reprints it from an identity file.
+";
+
+#[derive(Deserialize)]
+struct Args {
+    cmd_encrypt: bool,
+    cmd_bundle: bool,
+    cmd_decrypt: bool,
+    cmd_key: bool,
+    cmd_generate: bool,
+    cmd_age: bool,
+    cmd_public: bool,
+    cmd_add: bool,
+    cmd_refresh: bool,
+    cmd_create: bool,
+    cmd_show: bool,
+    flag_armor: bool,
+    flag_passphrase: bool,
+    flag_output: Option<PathBuf>,
+    flag_db: Option<PathBuf>,
+    flag_name: Option<String>,
+    flag_to: Vec<String>,
+    flag_group: Vec<String>,
+    flag_identity: Vec<PathBuf>,
+    flag_search: Option<String>,
+    arg_name: Option<String>,
+    arg_public_key: Option<String>,
+    arg_account: Option<String>,
+    arg_member: Vec<String>,
+    arg_input: Option<PathBuf>,
+    arg_file: Vec<PathBuf>,
+    arg_identity_file: Option<PathBuf>,
+}
+
+fn main() {
+    let mut arguments = Vec::new();
+    // docopt works with UTF-8. Non-UTF-8 paths are still supported by the Rust core.
+    for arg in std::env::args_os() {
+        let Ok(arg) = arg.into_string() else {
+            eprintln!("vcrypt: command-line arguments must be UTF-8");
+            std::process::exit(2);
+        };
+        arguments.push(arg);
+    }
+    let arguments: Args = docopt::Docopt::new(USAGE)
+        .and_then(|docopt| {
+            docopt
+                .argv(arguments)
+                .version(Some(
+                    concat!("vcrypt ", env!("CARGO_PKG_VERSION")).to_owned(),
+                ))
+                .deserialize()
+        })
+        .unwrap_or_else(|error| {
+            // Docopt parse errors can echo arguments. Do not log them.
+            if error.fatal() {
+                eprintln!("vcrypt: invalid arguments; see 'vcrypt --help'");
+                std::process::exit(2);
+            }
+            error.exit()
+        });
+    if let Err(error) = run(arguments) {
+        eprintln!("vcrypt: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run(args: Args) -> Result<()> {
+    if args.cmd_bundle {
+        let output = output_path(Path::new("-"), args.flag_output.as_deref(), true)?;
+        return write_new_file(&output, |output| {
+            with_encryption(&args, |mode| {
+                encrypt_bundle(&args.arg_file, output, mode, args.flag_armor)
+            })
+        });
+    }
+    if args.cmd_encrypt || args.cmd_decrypt {
+        let input_path = args.arg_input.as_deref().ok_or_else(invalid_input)?;
+        let output_path = output_path(input_path, args.flag_output.as_deref(), args.cmd_encrypt)?;
+        let input: Box<dyn Read> = if input_path == Path::new("-") {
+            Box::new(io::stdin().lock())
+        } else {
+            Box::new(File::open(input_path)?)
+        };
+        return write_new_file(&output_path, |output| {
+            if args.cmd_encrypt {
+                with_encryption(&args, |mode| encrypt(input, output, mode, args.flag_armor))
+            } else if args.flag_passphrase {
+                decrypt(
+                    input,
+                    output,
+                    Credentials::Passphrase(prompt("Passphrase: ")?),
+                )
+            } else {
+                let mut keys = Vec::new();
+                for path in &args.flag_identity {
+                    keys.extend(Identity::read(File::open(path)?, TerminalCallbacks)?);
+                    if keys.len() > 128 {
+                        return Err(Error::Limit);
+                    }
+                }
+                decrypt(input, output, Credentials::Identities(&keys))
+            }
+        });
+    }
+    if args.cmd_generate {
+        let kind = if args.cmd_age {
+            KeyKind::Age
+        } else {
+            KeyKind::SshEd25519
+        };
+        let path = output_path(Path::new("-"), args.flag_output.as_deref(), false)?;
+        let public = generate_identity(&path, kind)?;
+        writeln!(io::stdout().lock(), "{}", public.as_str())?;
+        return Ok(());
+    }
+    if args.cmd_public {
+        let path = args
+            .arg_identity_file
+            .as_deref()
+            .ok_or_else(invalid_input)?;
+        let mut stdout = io::stdout().lock();
+        for public in identity_recipients(File::open(path)?)? {
+            writeln!(stdout, "{}", public.as_str())?;
+        }
+        return Ok(());
+    }
+    if args.cmd_key && (args.cmd_refresh || (args.cmd_add && args.flag_name.is_none())) {
+        require_confirmation_terminal()?;
+    }
+    let mut keybook = open_keybook(args.flag_db.as_deref())?;
+    if args.cmd_key {
+        if let (Some(name), Some(key)) = (&args.flag_name, &args.arg_public_key) {
+            keybook.add_local(name, &key.parse()?)?;
+        } else if args.cmd_add || args.cmd_refresh {
+            let source = args
+                .arg_account
+                .as_deref()
+                .ok_or_else(invalid_input)?
+                .parse()?;
+            let fetched = fetch_keys(source)?;
+            let preview = if args.cmd_refresh {
+                keybook.preview_refresh(fetched)?
+            } else {
+                keybook.preview_import(fetched)?
+            };
+            review_pins(&mut keybook, preview)?;
+        } else {
+            let mut stdout = io::stdout().lock();
+            for contact in keybook.contacts(args.flag_search.as_deref())? {
+                writeln!(
+                    stdout,
+                    "{} (pinned Unix time: {})",
+                    contact.name, contact.pinned_at_unix
+                )?;
+                for key in contact.keys {
+                    writeln!(stdout, "  {} {}", key.kind(), key.fingerprint())?;
+                }
+            }
+        }
+    } else if let Some(name) = &args.arg_name {
+        if args.cmd_create {
+            keybook.create_group(name)?;
+        } else if args.cmd_add {
+            let members = args
+                .arg_member
+                .iter()
+                .map(|value| parse_member(value, true))
+                .collect::<Result<Vec<_>>>()?;
+            keybook.add_members(name, &members)?;
+        } else if args.cmd_show {
+            let mut stdout = io::stdout().lock();
+            for member in keybook.group_members(name)? {
+                match member {
+                    Member::Contact(value) => writeln!(stdout, "{value}")?,
+                    Member::Group(value) => writeln!(stdout, "@{value}")?,
+                    Member::Key(key) => writeln!(stdout, "{} {}", key.kind(), key.fingerprint())?,
+                }
+            }
+        }
+    } else {
+        let mut stdout = io::stdout().lock();
+        for group in keybook.groups()? {
+            writeln!(stdout, "{group}")?;
+        }
+    }
+    Ok(())
+}
+
+fn with_encryption(args: &Args, seal: impl FnOnce(Encryption<'_>) -> Result<()>) -> Result<()> {
+    if args.flag_passphrase {
+        let password = prompt("Passphrase: ")?;
+        let confirmed = prompt("Confirm passphrase: ")?;
+        if password.expose_secret() != confirmed.expose_secret() {
+            return Err(Error::PassphraseMismatch);
+        }
+        seal(Encryption::Passphrase(password))
+    } else {
+        let recipients = resolve_recipients(args)?;
+        seal(Encryption::Recipients(&recipients))
+    }
+}
+
+fn output_path(input: &Path, output: Option<&Path>, encrypting: bool) -> Result<PathBuf> {
+    if let Some(output) = output {
+        if output == Path::new("-") {
+            return Err(invalid_input());
+        }
+        return Ok(output.to_owned());
+    }
+    if input == Path::new("-") {
+        return Err(invalid_input());
+    }
+    if encrypting {
+        let mut value = input.as_os_str().to_owned();
+        value.push(".age");
+        Ok(value.into())
+    } else if input.extension().is_some_and(|ext| ext == "age") {
+        Ok(input.with_extension(""))
+    } else {
+        Err(invalid_input())
+    }
+}
+
+fn open_keybook(selected: Option<&Path>) -> Result<Keybook> {
+    if let Some(path) = selected {
+        return Keybook::open(path);
+    }
+    let dirs = directories::ProjectDirs::from("", "", "vaelcrypt")
+        .ok_or_else(|| Error::Io(io::ErrorKind::NotFound.into()))?;
+    fs::create_dir_all(dirs.data_local_dir())?;
+    Keybook::open(&dirs.data_local_dir().join("keybook.sqlite3"))
+}
+
+fn parse_member(value: &str, allow_group: bool) -> Result<Member> {
+    if allow_group && let Some(name) = value.strip_prefix('@') {
+        return Ok(Member::Group(name.to_owned()));
+    }
+    let value = value.trim_ascii();
+    if value
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("age1"))
+        || value.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        return Ok(Member::Key(value.parse()?));
+    }
+    Ok(Member::Contact(value.to_owned()))
+}
+
+fn resolve_recipients(args: &Args) -> Result<Vec<Recipient>> {
+    let mut members = args
+        .flag_to
+        .iter()
+        .map(|value| parse_member(value, false))
+        .collect::<Result<Vec<_>>>()?;
+    members.extend(args.flag_group.iter().cloned().map(Member::Group));
+    if members
+        .iter()
+        .all(|member| matches!(member, Member::Key(_)))
+    {
+        let mut keys: Vec<_> = members
+            .into_iter()
+            .filter_map(|member| match member {
+                Member::Key(key) => Some(key),
+                _ => None,
+            })
+            .collect();
+        keys.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+        keys.dedup_by(|left, right| left.as_str() == right.as_str());
+        Ok(keys)
+    } else {
+        open_keybook(args.flag_db.as_deref())?.resolve(&members)
+    }
+}
+
+fn require_confirmation_terminal() -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(Error::ConfirmationTerminal);
+    }
+    Ok(())
+}
+
+fn review_pins(keybook: &mut Keybook, update: PinUpdate) -> Result<()> {
+    let mut stderr = io::stderr().lock();
+    writeln!(stderr, "Account: {}", update.fetched().source())?;
+    for key in update.fetched().keys() {
+        let mark = if update
+            .added()
+            .iter()
+            .any(|added| added.as_str() == key.as_str())
+        {
+            "+"
+        } else {
+            "="
+        };
+        writeln!(stderr, "{mark} {} {}", key.kind(), key.fingerprint())?;
+    }
+    for key in update.removed() {
+        writeln!(stderr, "- {} {}", key.kind(), key.fingerprint())?;
+    }
+    for (kind, count) in update.fetched().skipped() {
+        writeln!(stderr, "Skipped {count} unsupported {kind} key(s)")?;
+    }
+    if !update.changed() {
+        writeln!(stderr, "No changes to trusted pins.")?;
+        return Ok(());
+    }
+    writeln!(
+        stderr,
+        "Verify every proposed fingerprint independently. Each listed key can decrypt future files."
+    )?;
+    write!(stderr, "Type 'yes' to trust exactly this set: ")?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if answer.trim() == "yes" {
+        keybook.apply_pins(update)?;
+        writeln!(stderr, "Pins saved.")?;
+    } else {
+        writeln!(stderr, "No pins changed.")?;
+    }
+    Ok(())
+}
+
+fn invalid_input() -> Error {
+    io::Error::from(io::ErrorKind::InvalidInput).into()
+}
+
+fn prompt(description: &str) -> Result<SecretString> {
+    Ok(rpassword::prompt_password(description)?.into())
+}
+
+#[derive(Clone)]
+struct TerminalCallbacks;
+
+impl Callbacks for TerminalCallbacks {
+    fn display_message(&self, _: &str) {}
+
+    fn confirm(&self, _: &str, _: &str, _: Option<&str>) -> Option<bool> {
+        None
+    }
+
+    fn request_public_string(&self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn request_passphrase(&self, _: &str) -> Option<SecretString> {
+        prompt("SSH identity passphrase: ").ok()
+    }
+}

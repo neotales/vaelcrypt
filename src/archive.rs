@@ -1,0 +1,130 @@
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::{Encryption, Error, Result};
+
+/// Streams a flat `.tar.zst.age` bundle of explicitly selected regular files.
+/// Supports up to 1024 inputs and uses their basenames, requiring portable ASCII
+/// names and no case-insensitive collisions. Never walks directories or stores
+/// links, ownership, or source permissions. The source directories must be
+/// trusted and files should not be modified during the operation. Decrypt with
+/// [`crate::decrypt`] to recover the compressed TAR; this library does not extract.
+/// For safe filesystem publication, wrap the call in [`crate::write_new_file`].
+pub fn encrypt_bundle(
+    inputs: &[PathBuf],
+    output: impl Write,
+    mode: Encryption<'_>,
+    armor: bool,
+) -> Result<()> {
+    if inputs.is_empty() {
+        return Err(Error::BundleInput);
+    }
+    if inputs.len() > 1024 {
+        return Err(Error::Limit);
+    }
+    let mut names = BTreeSet::new();
+    let names = inputs
+        .iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(Error::BundleInput)?;
+            if !portable_name(name) || !names.insert(name.to_ascii_lowercase()) {
+                return Err(Error::BundleInput);
+            }
+            Ok(name)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::crypto::encrypt_with(output, mode, armor, |output| {
+        let mut archive = tar::Builder::new(zstd::stream::write::Encoder::new(output, 3)?);
+        for (path, name) in inputs.iter().zip(names) {
+            let file = regular_file(path)?;
+            let size = file.metadata()?.len();
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o600);
+            header.set_size(size);
+            archive.append_data(
+                &mut header,
+                name,
+                ExactFile {
+                    file,
+                    remaining: size,
+                },
+            )?;
+        }
+        archive.into_inner()?.finish()?;
+        Ok(())
+    })
+}
+
+fn portable_name(name: &str) -> bool {
+    if name.len() > 100
+        || !name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || name.ends_with([' ', '.'])
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" ._-".contains(&byte))
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !(matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem.len() == 4
+            && matches!(&stem[..3], "COM" | "LPT")
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn regular_file(path: &Path) -> Result<File> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(Error::BundleInput);
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        let descriptor = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        File::from(descriptor)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::BundleInput);
+    }
+    Ok(file)
+}
+
+struct ExactFile {
+    file: File,
+    remaining: u64,
+}
+
+impl Read for ExactFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let len = self.remaining.min(buffer.len() as u64) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        let read = self.file.read(&mut buffer[..len])?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}

@@ -1,0 +1,44 @@
+[package]
+name = "vaelcrypt-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "vcrypt"
+path = "src/main.rs"
+
+[dependencies]
+age = { version = "0.12.1", features = ["armor", "ssh"] }
+base64 = "0.22"
+bech32 = "0.11"
+curve25519-dalek = "4"
+directories = "6"
+docopt = "1"
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
+rpassword = "7.5"
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tempfile = "3.27"
+thiserror = "2"
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
+rustix = { version = "1.1", features = ["fs"] }
+ssh-key = { version = "0.6", default-features = false, features = ["std", "ed25519"] }
+
+[dependencies.tar]
+version = "0.4"
+default-features = false
+
+[dependencies.zstd]
+version = "0.13"
+default-features = false
+
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
