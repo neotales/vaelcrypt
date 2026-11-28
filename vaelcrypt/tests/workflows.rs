@@ -132,6 +132,39 @@ fn zstd_fixture(payload: &[u8]) -> Vec<u8> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn dangling_sender_config_directory_blocks_encryption_unless_opted_out() {
+    let root = tempdir().unwrap();
+    let root = root.path();
+    let recipient = generate_identity(&root.join("recipient"), KeyKind::Age).unwrap();
+    ok(&mut cli(root, &["key", "self", "set", recipient.as_str()]));
+    let config = root.join("config/vaelcrypt");
+    let saved = root.join("saved-config");
+    fs::rename(&config, &saved).unwrap();
+    symlink("missing-target", &config).unwrap();
+    fs::write(root.join("plain"), b"fixture").unwrap();
+    let args = ["encrypt", "--to", recipient.as_str(), "plain"];
+    fails(
+        &mut cli(root, &args),
+        "could not read own public key settings",
+    );
+    assert!(!root.join("plain.age").exists());
+    ok(cli(root, &args).arg("--no-self"));
+    fs::remove_file(root.join("plain.age")).unwrap();
+    fs::remove_file(&config).unwrap();
+
+    // A redirect higher up the path must not make a missing descendant look
+    // like a legitimately absent sender entry either.
+    fs::remove_dir(root.join("config")).unwrap();
+    symlink("missing-target", root.join("config")).unwrap();
+    fails(
+        &mut cli(root, &args),
+        "could not read own public key settings",
+    );
+    assert!(!root.join("plain.age").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn invalid_sender_settings_fail_closed_without_echoing_input() {
     let root = tempdir().unwrap();
     let root = root.path();

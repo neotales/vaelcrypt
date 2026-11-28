@@ -153,6 +153,63 @@ fn sender_control_reports_missing_or_broken_settings_without_affecting_other_mod
     assert!(matches!(rt.state.phase, Phase::Idle));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sender_added_rotated_or_removed_after_display_requires_another_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings");
+    let settings = core::SenderSettings::at(settings_path.clone());
+    let make_key = |name| core::generate_identity(&dir.path().join(name), KeyKind::Age).unwrap();
+    let explicit = make_key("explicit");
+    let first = make_key("first");
+    let rotated = make_key("rotated");
+    let source = dir.path().join("plain");
+    fs::write(&source, b"example").unwrap();
+    let state = State {
+        sender_settings: Ok(core::SenderSettings::at(settings_path)),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    click(&mut rt, "key-mode");
+    rt.update(|s, _| {
+        s.add_sources(&[source]);
+        s.recipients = rune::TextEdit::new(explicit.as_str());
+    });
+    rt.frame(0.02);
+    let tree = |rt: &Runtime<State>| format!("{:?}", rt.accessibility_tree());
+    assert!(tree(&rt).contains("No own public key configured"));
+    for replacement in [Some(&first), Some(&rotated), None] {
+        if let Some(key) = replacement {
+            settings.set(key).unwrap();
+            assert!(!tree(&rt).contains(&key.fingerprint()));
+        } else {
+            settings.clear().unwrap();
+        }
+        click(&mut rt, "start");
+        assert!(matches!(
+            rt.state.phase,
+            Phase::Error(message) if message.contains("then start again. No files were processed.")
+        ));
+        let shown = tree(&rt);
+        if let Some(key) = replacement {
+            assert!(shown.contains(&key.fingerprint()));
+        } else {
+            assert!(shown.contains("No own public key configured"));
+        }
+        if replacement.is_none_or(|key| key.as_str() != first.as_str()) {
+            assert!(!shown.contains(&first.fingerprint()));
+        }
+        assert!(!dir.path().join("plain.age").exists());
+    }
+    // After reviewing the latest state, a second click reaches worker dispatch.
+    // This detached runtime has no AppHandle, so it cannot produce a file.
+    rt.update(|s, _| s.phase = Phase::Idle);
+    rt.frame(0.02);
+    click(&mut rt, "start");
+    assert!(matches!(rt.state.phase, Phase::Idle));
+}
+
 #[test]
 fn drops_and_browse_only_edit_a_visible_queue() {
     let dir = tempfile::tempdir().unwrap();

@@ -477,12 +477,16 @@ fn key_tools(s: &State, p: &Palette) -> El {
             .child(ink("03  /  CREDENTIAL STORAGE", MICRO, p.accent))
             .child(ink("Passphrases are not saved. Identity files stay where you save them. There is no vault, OS keyring or ssh-agent integration.", BODY, p.quiet).wrap())
             .child(ink(match s.sender_status {
-                SenderStatus::Configured => "Own public key configured. The desktop and CLI use it for recipient encryption.",
+                SenderStatus::Configured(_) => "Own public key configured. The desktop and CLI use it for recipient encryption.",
                 SenderStatus::Missing => "No own public key configured. Use a public key above only if you control its private identity.",
                 SenderStatus::Invalid => "Own public key settings are invalid. Set a new key or clear the setting.",
                 SenderStatus::Unreadable => "Couldn’t read own public key settings.",
             }, BODY, p.quiet).wrap().role("status"))
-            .child(row().child(button(p, "clear-sender", "Clear my key", false, enabled && s.sender_status != SenderStatus::Missing, State::clear_sender))))
+            .children(match &s.sender_status {
+                SenderStatus::Configured(key) => Some(ink(key.fingerprint(), MICRO, p.ink).wrap_anywhere()),
+                _ => None,
+            })
+            .child(row().child(button(p, "clear-sender", "Clear my key", false, enabled && !matches!(s.sender_status, SenderStatus::Missing), State::clear_sender))))
 }
 
 fn queue(s: &State, p: &Palette) -> El {
@@ -788,6 +792,17 @@ fn credentials(s: &State, p: &Palette) -> El {
         .child(switch)
         .child(form)
         .child(ink(detail, BODY, p.quiet).wrap())
+        .children(
+            match (
+                s.accepts_cached_recipients() && s.include_sender,
+                &s.sender_status,
+            ) {
+                (true, SenderStatus::Configured(key)) => Some(
+                    ink(format!("Your key · {}", key.fingerprint()), MICRO, p.ink).wrap_anywhere(),
+                ),
+                _ => None,
+            },
+        )
 }
 
 fn field(

@@ -34,7 +34,12 @@ impl SenderSettings {
     pub fn load(&self) -> Result<Option<Recipient>> {
         let file = match open_setting(&self.0) {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // ENOENT alone cannot tell a missing component from a dangling
+                // redirect in the configuration directory.
+                check_existing_parent(&self.0).map_err(|_| Error::SenderSettingsRead)?;
+                return Ok(None);
+            }
             Err(_) => return Err(Error::SenderSettingsRead),
         };
         let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SETTING_BYTES + 1));
@@ -112,6 +117,26 @@ impl SenderSettings {
         file.persist(&self.0)?;
         Ok(())
     }
+}
+
+fn check_existing_parent(path: &Path) -> io::Result<()> {
+    for parent in path
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        match fs::symlink_metadata(parent) {
+            Ok(_) => {
+                if fs::metadata(parent)?.is_dir() {
+                    return Ok(());
+                }
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn open_setting(path: &Path) -> io::Result<File> {

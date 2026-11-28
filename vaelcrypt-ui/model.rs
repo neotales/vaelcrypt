@@ -11,7 +11,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use vaelcrypt_core::{Error, SenderSettings};
+use vaelcrypt_core::{Error, Recipient, SenderSettings};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Mode {
@@ -27,9 +27,8 @@ pub(crate) enum Credential {
     Identity,
 }
 
-#[derive(PartialEq, Eq)]
 pub(crate) enum SenderStatus {
-    Configured,
+    Configured(Box<Recipient>),
     Missing,
     Invalid,
     Unreadable,
@@ -38,9 +37,9 @@ pub(crate) enum SenderStatus {
 impl SenderStatus {
     pub(crate) fn message(&self) -> &'static str {
         match self {
-            Self::Configured => "Your configured public key will be included.",
+            Self::Configured(_) => "Your configured public key will be included.",
             Self::Missing => {
-                "No own public key configured. Only explicitly entered recipients can decrypt. Set your key on the Keys page."
+                "No own public key configured. Only explicitly chosen recipients can decrypt. Set your key on the Keys page."
             }
             Self::Invalid => {
                 "Own public key settings are invalid. Set or clear your key on the Keys page, or turn off Include my key for this batch."
@@ -232,21 +231,21 @@ impl State {
     }
 
     pub(crate) fn refresh_sender(&mut self) {
-        let result = self
+        self.sender_status = self.read_sender();
+    }
+
+    fn read_sender(&self) -> SenderStatus {
+        match self
             .sender_settings
             .as_ref()
             .map_err(|_| Error::SenderSettingsRead)
-            .and_then(SenderSettings::load);
-        self.update_sender_status(result.map(|key| key.is_some()));
-    }
-
-    fn update_sender_status(&mut self, result: vaelcrypt_core::Result<bool>) {
-        self.sender_status = match result {
-            Ok(true) => SenderStatus::Configured,
-            Ok(false) => SenderStatus::Missing,
+            .and_then(SenderSettings::load)
+        {
+            Ok(Some(key)) => SenderStatus::Configured(Box::new(key)),
+            Ok(None) => SenderStatus::Missing,
             Err(Error::SenderSettingsInvalid) => SenderStatus::Invalid,
             Err(_) => SenderStatus::Unreadable,
-        };
+        }
     }
 
     pub(crate) fn drop_sources(&mut self, paths: &[PathBuf], _: &mut Tx) {
@@ -542,22 +541,34 @@ impl State {
                     return None;
                 }
                 if self.include_sender {
-                    let result = self
-                        .sender_settings
-                        .as_ref()
-                        .map_err(|_| Error::SenderSettingsRead)
-                        .and_then(|settings| settings.include(&mut recipients));
-                    let failed = result.is_err();
-                    if matches!(result, Err(Error::Limit)) {
-                        self.phase = Phase::Error(
-                            "Including your key would exceed 128 recipients. Remove a recipient or turn off Include my key.",
-                        );
-                        return None;
-                    }
-                    self.update_sender_status(result);
-                    if failed {
-                        self.phase = Phase::Error(self.sender_status.message());
-                        return None;
+                    let actual = self.read_sender();
+                    match (&self.sender_status, &actual) {
+                        (_, SenderStatus::Invalid | SenderStatus::Unreadable) => {
+                            self.phase = Phase::Error(actual.message());
+                            self.sender_status = actual;
+                            return None;
+                        }
+                        (SenderStatus::Missing, SenderStatus::Missing) => {}
+                        (SenderStatus::Configured(shown), SenderStatus::Configured(key))
+                            if shown.as_str() == key.as_str() =>
+                        {
+                            if !recipients.iter().any(|item| item.as_str() == key.as_str()) {
+                                if recipients.len() == 128 {
+                                    self.phase = Phase::Error(
+                                        "Including your key would exceed 128 recipients. Remove a recipient or turn off Include my key.",
+                                    );
+                                    return None;
+                                }
+                                recipients.push(key.as_ref().clone());
+                            }
+                        }
+                        _ => {
+                            self.sender_status = actual;
+                            self.phase = Phase::Error(
+                                "Your sender setting changed. Review Include my key, then start again. No files were processed.",
+                            );
+                            return None;
+                        }
                     }
                 }
                 Operation::EncryptRecipients(recipients)
