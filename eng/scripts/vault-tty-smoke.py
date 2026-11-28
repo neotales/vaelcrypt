@@ -123,7 +123,9 @@ def vault(root, binary):
     for directory in (profile, backups, originals, outputs, recovery):
         directory.mkdir(mode=0o700)
 
-    first, second, third, export = [backups / name for name in ("first", "second", "third", "export")]
+    first, second, third, export = [
+        backups / f"{name}.sqlite" for name in ("first", "second", "third", "export")
+    ]
 
     def args(operation, backup=first, backup_id=None, target=profile):
         spec = ["vault", operation, "--profile", target, "--backup", backup]
@@ -132,6 +134,19 @@ def vault(root, binary):
     init = args("init")
     refuse(binary, init, b"foreground controlling terminal")
     refuse(binary, args("init", profile / "in-profile"), b"outside the profile")
+    sidecars = ("-journal", "-wal", "-shm")
+    backup_name_error = b"new backup filename ending in .sqlite"
+    for suffix in sidecars:
+        reserved = first.with_name(first.name + suffix)
+        refuse(binary, args("init", reserved), backup_name_error)
+        assert not reserved.exists()
+    for suffix in sidecars:
+        # An existing dangling alias also occupies a valid destination's own sidecar.
+        reserved = first.with_name(first.name + suffix)
+        reserved.symlink_to(backups / "missing")
+        refuse(binary, init, b"path already exists")
+        assert reserved.is_symlink() and not first.exists()
+        reserved.unlink()
     alias = root / "profile-link"
     alias.symlink_to(profile, target_is_directory=True)
     refuse(binary, args("init", target=str(alias) + "/."), b"safe ancestors")
@@ -170,7 +185,12 @@ def vault(root, binary):
     assert not list(recovery.iterdir())
     initial_copy = root / "empty-copy"
     initial_copy.mkdir(mode=0o700)
-    foreground(binary, args("restore", first, first_id, initial_copy), master)
+    # Snapshots created by earlier builds do not need renaming to verify or restore.
+    legacy = backups / "legacy"
+    legacy.write_bytes(first.read_bytes())
+    legacy.chmod(0o600)
+    foreground(binary, args("verify", legacy, first_id), master)
+    foreground(binary, args("restore", legacy, first_id, initial_copy), master)
     verify = args("verify", first, first_id)
     refuse(binary, verify, b"foreground controlling terminal")
     foreground(binary, verify, master, during_prompt=lambda _: refuse(binary, verify, b"another command"))
@@ -181,6 +201,24 @@ def vault(root, binary):
     public_age = subprocess.check_output([binary, "key", "generate", "age", "-o", identity])
     identity_bytes = identity.read_bytes()
     native = next(line for line in identity_bytes.splitlines() if line.startswith(b"AGE-SECRET-KEY-1"))
+    for operation in ("add", "export"):
+        for selected, other in ((first, legacy), (legacy, first)):
+            source = args(operation, selected, first_id)
+            for suffix in sidecars:
+                # Reserve sidecars for selected and unselected backups alike, even
+                # when the destination uses an alternate spelling of its parent.
+                for dest in (
+                    str(backups / (selected.name + suffix)),
+                    str(backups) + "//./" + other.name + suffix,
+                    str(backups) + "/./" + selected.name.upper() + suffix.upper(),
+                ):
+                    attempt = [*source, "--new-backup", dest]
+                    if operation == "add":
+                        attempt.extend(["--keep-original", identity])
+                    refuse(binary, attempt, backup_name_error)
+                    assert not os.path.lexists(dest)
+    foreground(binary, verify, master)
+    foreground(binary, args("verify", legacy, first_id), master)
     add = [*args("add", first, first_id), "--new-backup", second]
     refuse(binary, [*add, identity], b"invalid arguments", code=2)
     refuse(binary, [*add, "--keep-original", originals / "missing"], b"identity file needs")
@@ -190,7 +228,7 @@ def vault(root, binary):
     )
     assert b"0600" in error and not second.exists()
     identity.chmod(0o600)
-    interrupted = backups / "unreported"
+    interrupted = backups / "unreported.sqlite"
     _, error = foreground(
         binary, [*args("add", first, first_id), "--new-backup", interrupted, "--keep-original", identity],
         master, code=1, fail_stdout=True,

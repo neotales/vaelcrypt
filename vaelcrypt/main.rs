@@ -71,9 +71,9 @@ Options:
   --text=<rgb>              Terminal label color as quoted '#RRGGBB'.
   --background=<rgb>        Optional background for terminal labels only.
   --profile=<dir>           Existing private vault profile directory (absolute path).
-  --backup=<file>           Encrypted vault snapshot outside the profile (absolute path).
+  --backup=<file>           Encrypted vault snapshot outside the profile (absolute path; init requires .sqlite).
   --backup-id=<id>          32 hex digits recorded independently of the snapshot.
-  --new-backup=<file>       New verified encrypted snapshot (absolute path).
+  --new-backup=<file>       New verified encrypted snapshot (absolute path ending in .sqlite).
   --keep-original           Confirm you will retain a separately usable identity copy.
 
   Use '-' for stdin with an explicit output file. Output to stdout is not supported.

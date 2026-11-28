@@ -52,6 +52,8 @@ pub(super) enum Error {
     Filesystem,
     #[error("choose a separate private backup directory outside the profile")]
     BackupLocation,
+    #[error("choose a new backup filename ending in .sqlite; SQLite sidecar names are reserved")]
+    BackupName,
     #[error("choose a plaintext output outside the profile tree and the backup's directory")]
     OutputLocation,
     #[error("identity file needs an absolute safe path and an owned single-link 0600 regular file")]
@@ -150,7 +152,7 @@ pub(super) fn run(args: &Args) -> Result<()> {
 
     if args.cmd_init {
         let setup = ProfileSetup::new(profile)?;
-        check_new(backup_path)?;
+        storage::backup_destination(backup_path)?;
         let tty = terminal::foreground()?;
         return setup.init(backup_path, || confirmed_master(&tty), backup_receipt);
     }
@@ -164,7 +166,7 @@ pub(super) fn run(args: &Args) -> Result<()> {
     }
 
     if let Some(path) = fresh {
-        check_new(path)?;
+        storage::backup_destination(path)?;
     }
     let record = if args.cmd_public || args.cmd_decrypt {
         Some(parse_id(args.arg_record_id.as_deref()).ok_or(Error::RecordId)?)
@@ -240,11 +242,6 @@ pub(super) fn run(args: &Args) -> Result<()> {
             })
         },
     )
-}
-
-fn check_new(path: &Path) -> Result<()> {
-    storage::absent(path)?;
-    storage::no_sidecars(path)
 }
 
 fn identity_input(path: &Path) -> Result<File> {

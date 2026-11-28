@@ -3,6 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::fd::AsRawFd,
+    os::unix::ffi::OsStrExt,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     time::Duration,
@@ -71,8 +72,6 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn parent(path: &Path) -> Result<&Path> {
-    use std::os::unix::ffi::OsStrExt;
-
     let name = path
         .as_os_str()
         .as_bytes()
@@ -149,6 +148,22 @@ pub(crate) fn absent(path: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Reserve SQLite's sidecar namespace for all new backups, not only for the
+/// currently selected copy. Existing backups need not have this suffix.
+pub(super) fn backup_destination(path: &Path) -> Result<()> {
+    parent(path)?;
+    // None of -wal, -shm or -journal can alias a name ending in .sqlite,
+    // including on case-folded directories. No source path comparison is needed.
+    if !path
+        .file_name()
+        .is_some_and(|name| name.as_bytes().ends_with(b".sqlite"))
+    {
+        return Err(Error::BackupName);
+    }
+    absent(path)?;
+    no_sidecars(path)
 }
 
 /// Hold one cooperating invocation's exclusive locks for its whole lifetime, including

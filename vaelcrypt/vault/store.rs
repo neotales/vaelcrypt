@@ -279,6 +279,7 @@ impl Unlocked {
         let expected = fresh.header.uuid();
         let stage = fresh.stage(path)?;
         drop(fresh);
+        storage::backup_destination(path)?;
         storage::publish(stage, path)?;
         let copy = Existing::backup(path, expected)?.image.unlock(password)?;
         self.verify_matches(&copy)?;
