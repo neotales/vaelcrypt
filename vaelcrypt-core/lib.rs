@@ -31,6 +31,7 @@ mod archive;
 mod crypto;
 mod identity;
 mod keybook;
+mod native_archive;
 mod remote;
 mod sender;
 
@@ -42,6 +43,7 @@ pub use crypto::{
 };
 pub use identity::{KeyKind, generate_identity, generate_identity_unnamed, identity_recipients};
 pub use keybook::{Contact, Keybook, Member, PinUpdate};
+pub use native_archive::{create_archive, extract_archive};
 pub use remote::{FetchedKeys, RemoteSource, fetch_keys};
 pub use sender::SenderSettings;
 
@@ -96,6 +98,23 @@ pub enum Error {
     /// Bundle inputs must be regular files with distinct, portable basenames.
     #[error("bundle requires distinct portable file names and regular, non-symlink files")]
     BundleInput,
+    /// A native archive input, member, or collision was rejected.
+    #[error("archive contains an unsupported input, unsafe name, link, or conflicting entry")]
+    ArchiveEntry,
+    /// Archive extraction requires a private local parent under stable ancestors.
+    #[error("unsafe archive destination: {0}")]
+    ArchiveDestination(&'static str),
+    /// The platform or destination does not support atomic archive extraction.
+    #[error("archive extraction unavailable: {0}")]
+    ArchiveUnsupported(&'static str),
+    /// An archive crossed a resource budget.
+    #[error("archive limit exceeded: {0}")]
+    ArchiveLimit(&'static str),
+    /// Extraction could not finish due to invalid data, late authentication, or I/O.
+    #[error(
+        "could not verify or extract the archive (invalid or incomplete stream, or I/O failure)"
+    )]
+    ArchiveStream,
     /// A trust mutation was requested without a terminal to present the diff.
     #[error("forge import and refresh require an interactive terminal")]
     ConfirmationTerminal,

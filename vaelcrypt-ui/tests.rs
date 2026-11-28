@@ -228,10 +228,46 @@ fn sender_added_rotated_or_removed_requires_explicit_acknowledgment() {
     assert!(matches!(rt.state.phase, Phase::Idle));
     settings.set(&rotated).unwrap();
     click(&mut rt, "start");
+    assert!(tree(&rt).contains("Skip automatic sender inclusion"));
     click(&mut rt, "skip-sender-change");
     click(&mut rt, "start");
     assert!(!rt.state.include_sender);
     assert!(matches!(rt.state.phase, Phase::Idle));
+}
+
+#[test]
+fn archive_mode_queues_mixed_sources_and_selects_one_destination_without_starting() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("plain");
+    let folder = temp.path().join("tree");
+    fs::write(&file, b"archive fixture").unwrap();
+    fs::create_dir(&folder).unwrap();
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    click(&mut rt, "archive-mode");
+    let target = rt.find("source-drop");
+    rt.drop_files(vec![file, folder], target);
+    rt.frame(0.02);
+    assert_eq!(rt.state.pending(), 2);
+    assert!(rt.find("add-folder").is_some());
+    assert!(rt.find("output-0").is_none());
+    assert!(matches!(rt.state.phase, Phase::Idle));
+    assert_eq!(
+        rt.state.destination(&rt.state.queue[0]),
+        rt.state.destination(&rt.state.queue[1])
+    );
+    assert!(!temp.path().join("archive.tar.zst.age").exists());
+
+    click(&mut rt, "destination");
+    assert_eq!(
+        rt.file_dialog().map(|(kind, _)| kind),
+        Some(FileDialogKind::Save)
+    );
+    let output = temp.path().join("custom.tar.zst.age");
+    rt.resolve_file_dialog(Some(output.clone())).unwrap();
+    rt.frame(0.02);
+    assert_eq!(rt.state.destination(&rt.state.queue[0]), output);
+    assert!(!output.exists());
 }
 
 #[cfg(target_os = "linux")]

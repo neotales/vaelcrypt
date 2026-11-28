@@ -4,7 +4,12 @@ cd "$(dirname "$0")/../.."
 cargo build --locked -j 2 -p vaelcrypt-ui -p vaelcrypt
 target="$(cargo metadata --offline --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 work="$(mktemp -d "$target/desktop-smoke.XXXXXXXX")"
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work" "${archive_work:-}"' EXIT
+# Archive extraction rejects writable ancestors, including sticky /tmp.
+archive_work="$(mktemp -d "$HOME/.vaelcrypt-desktop-smoke.XXXXXXXX")"
+mkdir -p "$archive_work/tree/empty" "$archive_work/tree/nested"
+printf 'headless archive folder fixture\n' > "$archive_work/tree/nested/payload"
+printf 'headless archive loose fixture\n' > "$archive_work/extra.txt"
 mkdir -m 700 "$work/runtime"
 mkdir "$work/decrypted"
 export XDG_RUNTIME_DIR="$work/runtime"
@@ -23,9 +28,10 @@ age-keygen -y "$work/sender" > "$XDG_CONFIG_HOME/vaelcrypt/sender-recipient"
 ssh-keygen -q -t ed25519 -a 4 -N synthetic-ssh-fixture -C smoke-fixture -f "$work/ssh-identity"
 "$target/debug/vcrypt" key add --name alice "$(age-keygen -y "$work/identity")"
 "$target/debug/vcrypt" key add --name bob "$(age-keygen -y "$work/bob")"
-python3 - "$work" "$(age-keygen -y "$work/identity")" <<'PY'
+python3 - "$work" "$(age-keygen -y "$work/identity")" "$archive_work" <<'PY'
 import json, pathlib, sys
 work = pathlib.Path(sys.argv[1])
+archive = pathlib.Path(sys.argv[3])
 drop = {"t": 0.1, "drop_files": {"paths": [str(work / "one.txt"), str(work / "two.txt")], "key": "source-drop"}}
 fixtures = {
     "drop": [drop],
@@ -118,6 +124,25 @@ fixtures["keybook-remove-preview"] = [
 fixtures["keybook-remove-run"] = fixtures["keybook-remove-preview"] + [
     {"t": 2.1, "type": "tap", "key": "book-group-confirm-remove"},
 ]
+fixtures["archive-drop"] = [
+    {"t": 0.1, "type": "tap", "key": "archive-mode"},
+    {"t": 0.4, "drop_files": {"paths": [str(archive / "tree"), str(archive / "extra.txt")], "key": "source-drop"}},
+]
+fixtures["archive-create"] = fixtures["archive-drop"] + [
+    {"t": 0.6, "type": "tap", "key": "key-mode"},
+    {"t": 0.8, "type": "tap", "key": "recipient"},
+    {"t": 1.0, "paste": sys.argv[2]},
+    {"t": 1.4, "type": "tap", "key": "start"},
+]
+fixtures["archive-extract"] = [
+    {"t": 0.1, "type": "tap", "key": "decrypt-mode"},
+    {"t": 0.3, "type": "tap", "key": "archive-mode"},
+    {"t": 0.5, "drop_files": {"paths": [str(archive / "archive.tar.zst.age")], "key": "source-drop"}},
+    {"t": 0.7, "type": "tap", "key": "key-mode"},
+    {"t": 0.9, "type": "tap", "key": "identity"},
+    {"t": 1.1, "type": "file-dialog", "path": str(work / "identity")},
+    {"t": 1.5, "type": "tap", "key": "start"},
+]
 for name, events in fixtures.items():
     (work / f"{name}.json").write_text(json.dumps(events))
 PY
@@ -196,4 +221,14 @@ if grep -q 'AGE-SECRET-KEY-' "$work/key-tree.json"; then
     echo "The headless tree must not contain a private key." >&2
     exit 1
 fi
-printf 'Headless smoke: queue, mixed recipients, narrow keybook, reviewed group edits, cached-key batch isolation, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, and key configuration passed.\n'
+render --script "$work/archive-drop.json" --frames 45 --realtime --tree "$work/archive-drop-tree.json"
+grep -q 'FILE QUEUE.*2' "$work/archive-drop-tree.json"
+test ! -e "$archive_work/archive.tar.zst.age"
+render --script "$work/archive-create.json" --frames 126 --realtime --tree "$work/archive-create-tree.json"
+test -f "$archive_work/archive.tar.zst.age"
+grep -q '1 saved. Originals unchanged.' "$work/archive-create-tree.json"
+render --script "$work/archive-extract.json" --frames 126 --realtime --tree "$work/archive-extract-tree.json"
+cmp "$archive_work/extra.txt" "$archive_work/archive-extracted/extra.txt"
+cmp "$archive_work/tree/nested/payload" "$archive_work/archive-extracted/tree/nested/payload"
+test -d "$archive_work/archive-extracted/tree/empty"
+printf 'Headless smoke: queue, mixed recipients, narrow keybook, reviewed group edits, cached-key batch isolation, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, key configuration, and explicit archive creation and extraction passed.\n'

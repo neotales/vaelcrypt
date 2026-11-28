@@ -360,7 +360,19 @@ pub(crate) fn encrypt_with(
 /// For a destination file use [`write_new_file`] for private staging and publication
 /// only on success. Direct callers are responsible for securing any partial output.
 /// Headers are limited to 128 KiB and scrypt work factors to `N <= 2^19`.
-pub fn decrypt(mut input: impl Read, mut output: impl Write, mode: Credentials<'_>) -> Result<()> {
+pub fn decrypt(input: impl Read, mut output: impl Write, mode: Credentials<'_>) -> Result<()> {
+    with_decrypted(input, mode, |plaintext| {
+        io::copy(plaintext, &mut output)?;
+        output.flush()?;
+        Ok(())
+    })
+}
+
+pub(crate) fn with_decrypted(
+    mut input: impl Read,
+    mode: Credentials<'_>,
+    consume: impl FnOnce(&mut dyn Read) -> Result<()>,
+) -> Result<()> {
     const MARKER: &[u8; 34] = b"-----BEGIN AGE ENCRYPTED FILE-----";
     let mut prefix = [0; MARKER.len()];
     input.read_exact(&mut prefix)?;
@@ -391,9 +403,7 @@ pub fn decrypt(mut input: impl Read, mut output: impl Write, mode: Credentials<'
         }
         _ => return Err(Error::CredentialMode),
     };
-    io::copy(&mut plaintext, &mut output)?;
-    output.flush()?;
-    Ok(())
+    consume(&mut plaintext)
 }
 
 struct HeaderLimit<'a, R> {

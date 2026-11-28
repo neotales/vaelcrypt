@@ -3,7 +3,7 @@
 Vaelcrypt encrypts local files in the age format. The Cargo workspace shares one
 implementation between the command line and the Rune desktop app:
 
-- [`vaelcrypt`](vaelcrypt/) — the `vcrypt` CLI, including pinned recipients and bundles.
+- [`vaelcrypt`](vaelcrypt/) — the `vcrypt` CLI, including pinned recipients and archives.
 - [`vaelcrypt-core`](vaelcrypt-core/) — key handling, streaming encryption, and safe file publication.
 - [`vaelcrypt-ui`](vaelcrypt-ui/) — the desktop file queue, public keybook, and identity tools.
 
@@ -39,8 +39,9 @@ cargo run --locked -p vaelcrypt-ui --release
    Choose **Keep waiting** to let the current operation finish before the app
    closes, or confirm **Force quit now** to exit without waiting for a stalled
    worker. The latter can leave a ciphertext temporary file from encryption.
-   Unpublished plaintext and private keys have no temporary filename, but
-   already published files stay in place. Check the destination after restarting.
+   For individual file decryption and key generation, unpublished plaintext has
+   no temporary filename. Archive extraction instead uses a private staging
+   directory described below. Already published outputs stay in place.
 
 Encrypt with a passphrase, or select **Age or SSH key** to paste public
 recipients (one per line) and/or choose recipients from the keybook. Supported
@@ -66,6 +67,60 @@ This is not a disk-encryption guarantee.
 The desktop does not persist its queue or passphrases. It does not offer an
 encrypted vault, use the OS keyring or ssh-agent, or claim FIPS compliance.
 Do not use Rune’s debug capture tools with real credentials.
+
+### Native encrypted archives
+
+On the desktop, turn on **Archive mode** in **Encrypt**, add files and folders,
+check the single destination, and choose **Create archive**. **Add folder…**
+and drag-and-drop only queue sources. All pending entries go into one archive;
+previously saved entries are skipped. Use **Archive output…** to choose a new
+output outside the selected trees. To restore, choose **Decrypt** with
+**Archive mode** on, add encrypted archives, and choose **Extract queue**.
+Each archive gets a new output directory, by default ending in `-extracted`.
+
+From a private directory under a stable path (for example, in your Linux home
+directory), with a previously generated age identity:
+
+```sh
+vcrypt archive --to "$(vcrypt key public identity)" -o delivery.tar.zst.age report.txt deliverables/
+mkdir -m 700 restore
+vcrypt extract --identity identity -o restore/delivery delivery.tar.zst.age
+```
+
+Both commands also support `--passphrase`. The format is standard **binary
+age v1** wrapping one Zstandard-compressed TAR. It preserves regular files,
+root names, directory structure, and empty folders. Adding a folder includes
+its entire tree. Use trusted, stable inputs and a trusted, stable output
+directory for creation. Links, special files, and conflicting or unsafe
+member names are rejected. The existing `bundle` command still creates flat
+bundles; `decrypt` still outputs a file, not a tree. `extract` does not accept
+ASCII-armored, raw TAR, or ZIP input. **Encrypted ZIP export and import are not implemented.**
+
+Extraction is Linux-only. The new directory must not already exist. Its
+existing parent must be owned by your effective user, with no group/other
+access (`0700` recommended). Every ancestor from `/` must be owned by root or
+your user, not writable by group/other, and not symlinked. `/tmp` and writable
+ancestors are refused even above an owner-only parent. The filesystem chain
+must use ext2/3/4, XFS, Btrfs, tmpfs, or overlayfs with trusted backing storage;
+the destination must support `renameat2(RENAME_NOREPLACE)`. This does not
+defend against the same user, administrators, or an untrusted mount namespace.
+
+Files (`0600`) and directories (`0700`) are staged privately on disk. Nothing
+is published at the requested path until the archive and age stream finish
+validation. Age protects integrity and confidentiality, not sender identity.
+Publication is atomic but not crash-durable. Forced exit, a crash, or a
+cleanup error can leave an owner-only `.vaelcrypt-stage-*` directory containing
+plaintext. Check the extraction parent after an interruption. Remove leftover
+staging only after verifying no extraction is running. This is not a
+disk-encryption or secure-deletion guarantee.
+
+Extraction limits include 10 GiB of ciphertext, 8 GiB of file payload, 8,192
+explicit entries plus at most 8,192 directories including implicit ones,
+1,024-byte member paths and 24 components, 32 MiB of TAR metadata, and an
+8 MiB zstd window. There is one extraction per process and a 30-minute
+cooperative deadline; blocked reads, filesystem calls, and credential unlock
+cannot be interrupted by that deadline. This is an interactive local tool,
+not a service for unattended or concurrently submitted archives.
 
 ### Desktop public keybook
 
@@ -119,7 +174,7 @@ the **Keys** page, then select **Use as my key** below a single public key you
 control. **Include my key** is on by default for recipient encryption. The
 recipient form shows the sender fingerprint. If the setting changes before
 you start, Rune shows the previous and current settings without processing
-files. Choose **Use updated sender setting** or **Continue without my key**
+files. Choose **Use updated sender setting** or **Skip automatic sender inclusion**
 before starting again. Viewing the key on the **Keys** page does not approve
 it for a queued batch. You can also uncheck **Include my key** to skip automatic
 inclusion for the current recipient form.
@@ -141,7 +196,7 @@ cmp message.txt restored.txt
 ```
 
 Set only a key whose matching private identity you control, and keep that
-identity separately to decrypt. Recipient `encrypt` and `bundle` add your
+identity separately to decrypt. Recipient `encrypt`, `bundle`, and `archive` add your
 configured key to the explicit recipients and do not add it twice. You still
 need at least one explicit recipient; 128 total keys can be used. `--no-self`
 and the desktop opt-out skip the automatic addition, not any explicitly
@@ -166,7 +221,8 @@ there.
 
 ## Checks
 
-Linux workspace tests use `age`, `age-keygen`, and `ssh-keygen`. The headless
+Linux workspace tests use `age`, `age-keygen`, `ssh-keygen`, GNU `tar`, and `zstd`.
+Archive tests need a home directory with stable ancestors as described above. The headless
 desktop smoke test also needs Python 3 and a working headless GPU backend (a
 software Vulkan device is sufficient).
 
@@ -175,4 +231,6 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 bash eng/scripts/headless-smoke.sh
+# Separate disk-streaming check; needs >4 GiB of free space:
+cargo test --locked -p vaelcrypt-core --lib streams_native_archive_larger_than_four_gib -- --ignored
 ```

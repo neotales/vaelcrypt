@@ -93,6 +93,8 @@ pub(crate) struct Entry {
 pub(crate) struct State {
     pub(crate) handle: Option<AppHandle<Self>>,
     pub(crate) mode: Mode,
+    pub(crate) archive: bool,
+    pub(crate) archive_output: Option<PathBuf>,
     pub(crate) credential: Credential,
     pub(crate) queue: Vec<Entry>,
     pub(crate) output_dir: Option<PathBuf>,
@@ -121,6 +123,8 @@ impl Default for State {
         Self {
             handle: None,
             mode: Mode::default(),
+            archive: false,
+            archive_output: None,
             credential: Credential::default(),
             queue: Vec::new(),
             output_dir: None,
@@ -201,13 +205,31 @@ impl State {
     pub(crate) fn set_mode(&mut self, mode: Mode) {
         if self.editable() && self.mode != mode {
             self.mode = mode;
-            for entry in &mut self.queue {
-                entry.result = None;
-                entry.destination_override = None;
-                entry.saved_to = None;
-            }
-            self.reset_credential();
+            self.reset_operation();
         }
+    }
+
+    /// Switch formats without starting work or silently dropping queue entries.
+    pub(crate) fn toggle_archive(&mut self, _: &mut Tx) {
+        if self.editable() {
+            self.archive = !self.archive;
+            self.reset_operation();
+        }
+    }
+
+    pub(crate) fn packing(&self) -> bool {
+        self.archive && self.mode == Mode::Encrypt
+    }
+
+    fn reset_operation(&mut self) {
+        self.archive_output = None;
+        self.queue_notice = None;
+        for entry in &mut self.queue {
+            entry.result = None;
+            entry.destination_override = None;
+            entry.saved_to = None;
+        }
+        self.reset_credential();
     }
 
     pub(crate) fn set_credential(&mut self, credential: Credential) {
@@ -306,7 +328,14 @@ impl State {
                 duplicate += 1;
                 continue;
             }
-            if !source.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            let suitable = if self.packing() {
+                source
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() || m.is_dir())
+            } else {
+                source.metadata().is_ok_and(|m| m.is_file())
+            };
+            if !suitable {
                 invalid += 1;
                 continue;
             }
@@ -321,9 +350,15 @@ impl State {
                 saved_to: None,
             });
         }
-        self.queue_notice = Some(format!(
-            "{added} added, {duplicate} duplicate, {invalid} unreadable or not a regular file."
-        ));
+        self.queue_notice = Some(if self.packing() {
+            format!(
+                "{added} added, {duplicate} duplicate, {invalid} unreadable or not a regular file or folder."
+            )
+        } else {
+            format!(
+                "{added} added, {duplicate} duplicate, {invalid} unreadable or not a regular file."
+            )
+        });
         self.summarize_queue();
     }
 
@@ -339,6 +374,7 @@ impl State {
         if self.editable() {
             self.queue.clear();
             self.queue_notice = None;
+            self.archive_output = None;
             self.reset_credential();
         }
     }
@@ -358,6 +394,26 @@ impl State {
                 }
             }
         });
+    }
+
+    pub(crate) fn pick_source_folder(&mut self, tx: &mut Tx) {
+        if !self.editable() || !self.packing() {
+            return;
+        }
+        self.dialog = true;
+        tx.open_folder(
+            dialog("Add a folder to the archive queue"),
+            |s: &mut Self, result, _| {
+                s.dialog = false;
+                match result {
+                    Ok(Some(path)) => s.add_sources(&[path]),
+                    Ok(None) => {}
+                    Err(_) => {
+                        s.phase = Phase::Error("Folder chooser unavailable. Try dropping a folder.")
+                    }
+                }
+            },
+        );
     }
 
     pub(crate) fn pick_identity(&mut self, tx: &mut Tx) {
@@ -416,12 +472,65 @@ impl State {
             .as_ref()
             .or(entry.destination_override.as_ref())
             .cloned()
-            .unwrap_or_else(|| output_path(&entry.source, self.output_dir.as_deref(), self.mode))
+            .unwrap_or_else(|| {
+                if self.packing() {
+                    self.archive_destination()
+                } else {
+                    output_path(
+                        &entry.source,
+                        self.output_dir.as_deref(),
+                        self.mode,
+                        self.archive,
+                    )
+                }
+            })
+    }
+
+    pub(crate) fn archive_destination(&self) -> PathBuf {
+        self.archive_output.clone().unwrap_or_else(|| {
+            self.output_dir
+                .as_deref()
+                .or_else(|| {
+                    self.queue
+                        .iter()
+                        .find(|entry| entry.result != Some(Ok(())))
+                        .and_then(|entry| entry.source.parent())
+                })
+                .unwrap_or_else(|| Path::new("."))
+                .join("archive.tar.zst.age")
+        })
+    }
+
+    /// Choose one exact output for the pending archive group.
+    pub(crate) fn pick_archive_output(&mut self, tx: &mut Tx) {
+        if !self.editable() || !self.packing() {
+            return;
+        }
+        let proposed = self.archive_destination();
+        self.dialog = true;
+        tx.save_file(
+            FileDialogOptions {
+                file_name: Some(display_name(&proposed)),
+                directory: proposed
+                    .parent()
+                    .filter(|p| p.is_absolute())
+                    .map(Path::to_path_buf),
+                ..dialog("Choose a new archive filename")
+            },
+            |s: &mut Self, result, _| {
+                s.dialog = false;
+                match result {
+                    Ok(Some(path)) => s.archive_output = Some(path),
+                    Ok(None) => {}
+                    Err(_) => s.phase = Phase::Error("The archive save dialog is unavailable."),
+                }
+            },
+        );
     }
 
     /// Choose an exact no-overwrite output path for one pending entry.
     pub(crate) fn pick_entry_output(&mut self, id: u64, tx: &mut Tx) {
-        if !self.editable() {
+        if !self.editable() || self.packing() {
             return;
         }
         let Some(entry) = self
@@ -437,7 +546,11 @@ impl State {
         tx.save_file(FileDialogOptions {
             file_name: Some(name),
             directory: proposed.parent().filter(|p| p.is_absolute()).map(Path::to_path_buf),
-            ..dialog("Choose a new output filename")
+            ..dialog(if self.archive {
+                "Name a new extraction directory"
+            } else {
+                "Choose a new output filename"
+            })
         }, move |s: &mut Self, result, _| {
             s.dialog = false;
             match result {
@@ -453,7 +566,10 @@ impl State {
     }
 
     pub(crate) fn start(&mut self, _: &mut Tx) {
-        if !self.editable() || self.pending() == 0 {
+        if !self.editable()
+            || self.pending() == 0
+            || (self.archive && self.mode == Mode::Decrypt && !cfg!(target_os = "linux"))
+        {
             return;
         }
         let Some(operation) = self.prepare_operation() else {
@@ -465,17 +581,25 @@ impl State {
         self.primary.clear();
         self.confirmation.clear();
         self.over = false;
-        let jobs: Vec<_> = self
+        let packing = self.packing();
+        let unpacking = self.archive && !packing;
+        let pending = self
             .queue
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.result != Some(Ok(())))
-            .map(|(index, entry)| (index, entry.source.clone(), self.destination(entry)))
-            .collect();
+            .filter(|(_, entry)| entry.result != Some(Ok(())));
+        let jobs: Vec<_> = if packing {
+            let (indices, sources) = pending.map(|(i, e)| (i, e.source.clone())).unzip();
+            vec![(indices, sources, self.archive_destination())]
+        } else {
+            pending
+                .map(|(i, e)| (vec![i], vec![e.source.clone()], self.destination(e)))
+                .collect()
+        };
         let total = jobs.len();
         let close_requested = self.close_requested.clone();
         self.phase = Phase::Working {
-            index: jobs[0].0,
+            index: jobs[0].0[0],
             position: 1,
             total,
             progress: Progress::Preparing,
@@ -485,18 +609,14 @@ impl State {
             .spawn(move || {
                 let mut saved = 0;
                 let mut failed = 0;
-                for (offset, (index, source, destination)) in jobs.into_iter().enumerate() {
+                for (offset, (indices, mut sources, destination)) in jobs.into_iter().enumerate() {
                     if close_requested.load(Ordering::Relaxed) {
                         break;
                     }
                     let position = offset + 1;
+                    let index = indices[0];
                     let mut last = None;
-                    let job = Job {
-                        source,
-                        destination: destination.clone(),
-                        operation: operation.clone(),
-                    };
-                    let result = adapter::run(job, |progress| {
+                    let notify = |progress| {
                         let now = Instant::now();
                         if matches!(progress, Progress::Streaming { read, total } if read < total)
                             && last.is_some_and(|then| {
@@ -514,14 +634,30 @@ impl State {
                                 progress,
                             }
                         });
-                    });
+                    };
+                    let result = if packing {
+                        adapter::pack(&sources, &destination, operation.clone(), notify)
+                    } else {
+                        let job = Job {
+                            source: sources.pop().expect("single-source job"),
+                            destination: destination.clone(),
+                            operation: operation.clone(),
+                        };
+                        if unpacking {
+                            adapter::unpack(job, notify)
+                        } else {
+                            adapter::run(job, notify)
+                        }
+                    };
                     saved += usize::from(result.is_ok());
                     failed += usize::from(result.is_err());
                     handle.update(move |s, _| {
-                        if result.is_ok() {
-                            s.queue[index].saved_to = Some(destination);
+                        for index in indices {
+                            if result.is_ok() {
+                                s.queue[index].saved_to = Some(destination.clone());
+                            }
+                            s.queue[index].result = Some(result);
                         }
-                        s.queue[index].result = Some(result);
                     });
                 }
                 handle.update(move |s, tx| {
@@ -633,16 +769,26 @@ impl State {
     }
 
     fn summarize_queue(&mut self) {
-        let saved = self
-            .queue
-            .iter()
-            .filter(|entry| entry.result == Some(Ok(())))
-            .count();
-        let failed = self
+        let saved = if self.packing() {
+            self.queue
+                .iter()
+                .filter_map(|entry| entry.saved_to.as_ref())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        } else {
+            self.queue
+                .iter()
+                .filter(|entry| entry.result == Some(Ok(())))
+                .count()
+        };
+        let mut failed = self
             .queue
             .iter()
             .filter(|entry| matches!(entry.result, Some(Err(_))))
             .count();
+        if self.packing() {
+            failed = usize::from(failed > 0);
+        }
         self.phase = if saved + failed > 0 {
             Phase::Done { saved, failed }
         } else {
@@ -658,9 +804,18 @@ fn dialog(title: &str) -> FileDialogOptions {
     }
 }
 
-fn output_path(source: &Path, folder: Option<&Path>, mode: Mode) -> PathBuf {
+fn output_path(source: &Path, folder: Option<&Path>, mode: Mode, archive: bool) -> PathBuf {
     let name = source.file_name().unwrap_or_else(|| OsStr::new("output"));
     let name = match mode {
+        Mode::Decrypt if archive => {
+            let mut name = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".tar.zst.age"))
+                .filter(|stem| !stem.is_empty())
+                .map_or_else(|| name.to_owned(), Into::into);
+            name.push("-extracted");
+            name
+        }
         Mode::Decrypt
             if source.extension() == Some(OsStr::new("age"))
                 && source

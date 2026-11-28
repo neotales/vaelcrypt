@@ -74,10 +74,11 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
     let p = &Palette::new(s.light);
     let enabled = s.editable();
     let is_encrypt = s.mode == Mode::Encrypt;
-    let action = if is_encrypt {
-        "Encrypt queue"
-    } else {
-        "Decrypt queue"
+    let action = match (is_encrypt, s.archive) {
+        (true, false) => "Encrypt queue",
+        (false, false) => "Decrypt queue",
+        (true, true) => "Create archive",
+        (false, true) => "Extract queue",
     };
     let header = row()
         .w_full()
@@ -165,6 +166,8 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
 
     let mode = row()
         .w_full()
+        .flex_wrap()
+        .gap(8.0)
         .items_center()
         .justify_between()
         .child(
@@ -195,6 +198,18 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                     |s, _| s.set_mode(Mode::Decrypt),
                 )),
         )
+        .child(
+            button(
+                p,
+                "archive-mode",
+                "Archive mode",
+                s.archive,
+                enabled,
+                State::toggle_archive,
+            )
+            .role("checkbox")
+            .checked(s.archive),
+        )
         .child(ink(
             if is_encrypt {
                 "MODE  /  ENCRYPT"
@@ -219,20 +234,32 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(4.0)
-                .child(ink("03  /  OUTPUT FOLDER", MICRO, p.accent))
+                .child(ink(
+                    if s.packing() {
+                        "03  /  ARCHIVE OUTPUT"
+                    } else {
+                        "03  /  OUTPUT FOLDER"
+                    },
+                    MICRO,
+                    p.accent,
+                ))
                 .child(
                     ink(
-                        s.output_dir
-                            .as_deref()
-                            .map(path_label)
-                            .unwrap_or_else(|| "Beside each source file".into()),
+                        if s.packing() {
+                            path_label(&s.archive_destination())
+                        } else {
+                            s.output_dir
+                                .as_deref()
+                                .map(path_label)
+                                .unwrap_or_else(|| "Beside each source file".into())
+                        },
                         BODY,
                         p.ink,
                     )
                     .wrap_anywhere(),
                 ),
         )
-        .children(s.output_dir.is_some().then(|| {
+        .children((!s.packing() && s.output_dir.is_some()).then(|| {
             button(
                 p,
                 "reset-output",
@@ -245,10 +272,18 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
         .child(button(
             p,
             "destination",
-            "Choose folder…",
+            if s.packing() {
+                "Archive output…"
+            } else {
+                "Choose folder…"
+            },
             false,
             enabled,
-            State::pick_output_dir,
+            if s.packing() {
+                State::pick_archive_output
+            } else {
+                State::pick_output_dir
+            },
         ));
 
     let controls = row()
@@ -280,13 +315,19 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
         content
             .child(mode)
             .children(s.queue.iter().any(|entry| entry.result.is_some() || entry.destination_override.is_some()).then(|| {
-                ink("Switching Encrypt or Decrypt clears file results and custom output paths, but leaves saved files in place.", BODY, p.quiet).wrap()
+                ink("Switching operation or archive mode clears results and custom output paths, but leaves saved files in place.", BODY, p.quiet).wrap()
             }))
             .child(source)
             .child(credential)
             .child(destination)
-            .children((!is_encrypt).then(|| ink(
-                if cfg!(target_os = "linux") {
+            .children((!is_encrypt || s.archive).then(|| ink(
+                if s.packing() {
+                    "Packs pending files and folders into one binary age archive. Keep sources unchanged and save outside the selected folders."
+                } else if s.archive && cfg!(target_os = "linux") {
+                    "Each archive extracts into a new directory. Choose a private parent (mode 0700) with no symlinks or group/other-writable ancestors. Shared temporary folders are refused."
+                } else if s.archive {
+                    "Archive extraction requires Linux."
+                } else if cfg!(target_os = "linux") {
                     "Decryption saves unencrypted files at the shown output paths. Use a trusted, private folder on a filesystem that supports unnamed staging."
                 } else {
                     "Decryption to a file requires Linux in this build."
@@ -351,6 +392,8 @@ fn exit_dialog(s: &State, p: &Palette) -> El {
         "Unpublished private keys have no temporary filename. If a private key was already saved, it remains unencrypted."
     } else if s.mode == Mode::Encrypt {
         "Force quitting may leave a ciphertext temporary file, which may be incomplete. It does not undo saved outputs."
+    } else if s.archive {
+        "Force quitting may leave an owner-only plaintext staging directory. Successfully extracted folders are not removed."
     } else {
         "Unpublished plaintext has no temporary filename. If a decrypted file was already saved, it remains unencrypted."
     };
@@ -518,7 +561,11 @@ fn queue(s: &State, p: &Palette) -> El {
                     p.accent,
                 ))
                 .child(ink(
-                    if s.over {
+                    if s.packing() && s.over {
+                        "Release to queue files and folders"
+                    } else if s.packing() {
+                        "Drop files and folders to queue them"
+                    } else if s.over {
                         "Release to add files"
                     } else {
                         "Drop files here to add them"
@@ -542,7 +589,17 @@ fn queue(s: &State, p: &Palette) -> El {
             false,
             enabled,
             State::pick_sources,
-        ));
+        ))
+        .children(s.packing().then(|| {
+            button(
+                p,
+                "add-folder",
+                "Add folder…",
+                false,
+                enabled,
+                State::pick_source_folder,
+            )
+        }));
     let list = if s.queue.is_empty() {
         el().w_full()
             .h(150.0)
@@ -556,7 +613,7 @@ fn queue(s: &State, p: &Palette) -> El {
             let id = entry.id;
             let name = name_or(Some(&entry.source), "Selected file");
             let (detail, color) = match &entry.result {
-                _ if matches!(s.phase, Phase::Working { index: active, .. } if active == index) => {
+                _ if matches!(s.phase, Phase::Working { index: active, .. } if active == index || (s.packing() && entry.result != Some(Ok(())))) => {
                     ("Working…", p.accent)
                 }
                 None => ("Queued", p.quiet),
@@ -618,7 +675,7 @@ fn queue(s: &State, p: &Palette) -> El {
                             )
                             .child(ink(detail, TextStyle::new(12.0, 400.0), color).wrap()),
                     )
-                    .child(rename)
+                    .children((!s.packing()).then_some(rename))
                     .child(remove),
             );
         }
@@ -902,7 +959,7 @@ fn sender_feedback(s: &State, p: &Palette) -> El {
                     .child(button(
                         p,
                         "skip-sender-change",
-                        "Continue without my key",
+                        "Skip automatic sender inclusion",
                         false,
                         s.editable(),
                         State::toggle_sender,

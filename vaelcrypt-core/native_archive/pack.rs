@@ -1,0 +1,514 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use walkdir::WalkDir;
+use zstd::Encoder;
+
+#[cfg(unix)]
+use rustix::fs::{self as rfs, CWD, FileType, Mode, OFlags};
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+
+use super::error::ArchiveError;
+use super::path::{check_input_component, collision_key, root_name};
+
+/// What a completed pack wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackSummary {
+    pub entries: u64,
+    pub files: u64,
+    pub directories: u64,
+    pub bytes: u64,
+}
+
+/// Stream `inputs` into `writer` as a zstd-compressed tar archive.
+///
+/// Each input is stored under its own final path component (for example
+/// `/tmp/job/report.pdf` becomes `report.pdf`, and `/tmp/job/data` becomes `data/...`).
+/// Symlinks and special files are rejected, never followed or stored. File contents are
+/// streamed, so memory use is bounded by the zstd and tar buffers rather than the input size.
+///
+/// This function takes `writer` by value, like most `Write` APIs. To encrypt with age and
+/// still call `finish` on the age writer, pass a mutable reference:
+/// `pack(&mut age_writer, ...)`. The zstd frame is finished before this function returns, but
+/// it does not finish or flush the writer's own framing.
+///
+/// Output is not deterministic across runs: file modification times are preserved.
+///
+/// On error the writer may already contain a partial zstd stream. When writing to a file or an
+/// age stream, discard that output.
+///
+/// # Errors
+///
+/// Returns [`ArchiveError::NoInputs`] if `inputs` is empty, [`ArchiveError::UnsupportedInput`]
+/// for symlinks, special files, non-UTF-8 names, or names that are not portable to Windows,
+/// [`ArchiveError::PathConflict`] if two inputs would collide (including case-only collisions),
+/// and [`ArchiveError::Io`] for stream or filesystem failures.
+pub fn pack<W: Write>(writer: W, inputs: &[PathBuf]) -> Result<PackSummary, ArchiveError> {
+    if inputs.is_empty() {
+        return Err(ArchiveError::NoInputs);
+    }
+
+    let mut encoder = Encoder::new(writer, 3)?;
+    // A frame checksum turns silent corruption in storage or transit into a read error.
+    encoder.include_checksum(true)?;
+
+    let mut archive = tar::Builder::new(encoder);
+    let mut summary = PackSummary::default();
+    let mut seen = HashMap::<String, EntryKind>::new();
+    let mut seen_folded = HashSet::<String>::new();
+    let mut has_children = HashSet::<String>::new();
+
+    for input in inputs {
+        let metadata = fs::symlink_metadata(input)?;
+        let name = root_name(input)?;
+
+        if metadata.is_file() {
+            add_name(
+                &mut seen,
+                &mut seen_folded,
+                &mut has_children,
+                &name,
+                EntryKind::File,
+            )?;
+            let file = open_input_file(input)?;
+            append_file(&mut archive, file, &name, &mut summary)?;
+        } else if metadata.is_dir() {
+            #[cfg(unix)]
+            let root_fd = open_input_dir(input)?;
+
+            for entry in WalkDir::new(input)
+                .follow_links(false)
+                .max_open(super::MAX_PATH_DEPTH + 1)
+            {
+                let entry = entry.map_err(walk_error)?;
+                if entry.depth() >= super::MAX_PATH_DEPTH {
+                    return Err(ArchiveError::LimitExceeded("path depth limit"));
+                }
+                let relative = entry.path().strip_prefix(input).map_err(|_| {
+                    ArchiveError::UnsupportedInput {
+                        path: entry.path().to_path_buf(),
+                        reason: "walked path escaped its input root",
+                    }
+                })?;
+                let archive_name = join_name(&name, relative)?;
+
+                let fs_metadata = fs::symlink_metadata(entry.path())?;
+                if fs_metadata.file_type().is_symlink() {
+                    return Err(ArchiveError::UnsupportedInput {
+                        path: entry.path().to_path_buf(),
+                        reason: "symbolic links are not archived",
+                    });
+                }
+
+                if fs_metadata.is_dir() {
+                    add_name(
+                        &mut seen,
+                        &mut seen_folded,
+                        &mut has_children,
+                        &archive_name,
+                        EntryKind::Directory,
+                    )?;
+                    #[cfg(unix)]
+                    let entry_mtime = verify_tree_dir(&root_fd, relative, entry.path())?;
+                    #[cfg(not(unix))]
+                    let entry_mtime = mtime(&fs_metadata);
+                    append_dir(&mut archive, &archive_name, entry_mtime, &mut summary)?;
+                } else if fs_metadata.is_file() {
+                    add_name(
+                        &mut seen,
+                        &mut seen_folded,
+                        &mut has_children,
+                        &archive_name,
+                        EntryKind::File,
+                    )?;
+                    #[cfg(unix)]
+                    let file = open_tree_file(&root_fd, relative, entry.path())?;
+                    #[cfg(not(unix))]
+                    let file = open_path_file(entry.path())?;
+                    append_file(&mut archive, file, &archive_name, &mut summary)?;
+                } else {
+                    return Err(ArchiveError::UnsupportedInput {
+                        path: entry.path().to_path_buf(),
+                        reason: "only regular files and directories are archived",
+                    });
+                }
+            }
+        } else {
+            let reason = if metadata.file_type().is_symlink() {
+                "symbolic links are not archived"
+            } else {
+                "only regular files and directories are archived"
+            };
+            return Err(ArchiveError::UnsupportedInput {
+                path: input.clone(),
+                reason,
+            });
+        }
+    }
+
+    archive.finish()?;
+    let encoder = archive.into_inner()?;
+    encoder.finish()?;
+    Ok(summary)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Directory,
+}
+
+fn add_name(
+    seen: &mut HashMap<String, EntryKind>,
+    seen_folded: &mut HashSet<String>,
+    has_children: &mut HashSet<String>,
+    name: &str,
+    kind: EntryKind,
+) -> Result<(), ArchiveError> {
+    if seen.len() >= super::MAX_ENTRIES {
+        return Err(ArchiveError::LimitExceeded("too many entries"));
+    }
+    if name.len() > super::MAX_PATH_BYTES {
+        return Err(ArchiveError::LimitExceeded("path length limit"));
+    }
+    let folded = collision_key(Path::new(name));
+    if !seen_folded.insert(folded) {
+        return Err(ArchiveError::PathConflict {
+            path: name.to_owned(),
+        });
+    }
+
+    for ancestor in Path::new(name).ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let ancestor = ancestor.to_string_lossy().into_owned();
+        if seen.get(&ancestor) == Some(&EntryKind::File) {
+            return Err(ArchiveError::PathConflict {
+                path: name.to_owned(),
+            });
+        }
+        if !seen.contains_key(&ancestor)
+            && seen_folded.contains(&collision_key(Path::new(&ancestor)))
+        {
+            return Err(ArchiveError::PathConflict {
+                path: name.to_owned(),
+            });
+        }
+    }
+
+    // A file cannot become the parent of an entry that was already added. Track paths that
+    // already have a child so this check is O(depth), not a scan of every prior entry.
+    if kind == EntryKind::File && has_children.contains(name) {
+        return Err(ArchiveError::PathConflict {
+            path: name.to_owned(),
+        });
+    }
+
+    if seen.insert(name.to_owned(), kind).is_some() {
+        return Err(ArchiveError::PathConflict {
+            path: name.to_owned(),
+        });
+    }
+
+    for ancestor in Path::new(name).ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        has_children.insert(ancestor.to_string_lossy().into_owned());
+    }
+    Ok(())
+}
+
+fn append_file<W: Write>(
+    archive: &mut tar::Builder<W>,
+    file: File,
+    archive_name: &str,
+    summary: &mut PackSummary,
+) -> Result<(), ArchiveError> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ArchiveError::UnsupportedInput {
+            path: PathBuf::from(archive_name),
+            reason: "opened object is not a regular file",
+        });
+    }
+
+    let size = metadata.len();
+    let total = summary.bytes.saturating_add(size);
+    if total > super::MAX_FILE_BYTES {
+        return Err(ArchiveError::LimitExceeded(
+            "archive exceeds the file byte limit",
+        ));
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(size);
+    header.set_mode(file_mode(&metadata));
+    header.set_mtime(mtime(&metadata));
+    header.set_uid(0);
+    header.set_gid(0);
+
+    archive.append_data(
+        &mut header,
+        archive_name,
+        ExactReader {
+            inner: file,
+            remaining: size,
+        },
+    )?;
+
+    summary.entries += 1;
+    summary.files += 1;
+    summary.bytes = total;
+    Ok(())
+}
+
+fn append_dir<W: Write>(
+    archive: &mut tar::Builder<W>,
+    archive_name: &str,
+    entry_mtime: u64,
+    summary: &mut PackSummary,
+) -> Result<(), ArchiveError> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(0o755);
+    header.set_mtime(entry_mtime);
+    header.set_uid(0);
+    header.set_gid(0);
+
+    archive.append_data(&mut header, archive_name, io::empty())?;
+
+    summary.entries += 1;
+    summary.directories += 1;
+    Ok(())
+}
+
+fn join_name(prefix: &str, relative: &Path) -> Result<String, ArchiveError> {
+    let mut name = prefix.to_owned();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(ArchiveError::UnsupportedInput {
+                path: relative.to_path_buf(),
+                reason: "non-normal path component while walking input",
+            });
+        };
+        let part = part
+            .to_str()
+            .ok_or_else(|| ArchiveError::UnsupportedInput {
+                path: relative.to_path_buf(),
+                reason: "file name is not valid UTF-8",
+            })?;
+        check_input_component(part)?;
+        name.push('/');
+        name.push_str(part);
+    }
+    Ok(name)
+}
+
+fn walk_error(error: walkdir::Error) -> ArchiveError {
+    let kind = error
+        .io_error()
+        .map_or(io::ErrorKind::Other, io::Error::kind);
+    ArchiveError::Io(io::Error::new(kind, error.to_string()))
+}
+
+/// Read exactly `remaining` bytes, turning a file that shrinks mid-archive into an error instead
+/// of a corrupt tar entry.
+struct ExactReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            return match self.inner.read(&mut [0])? {
+                0 => Ok(0),
+                _ => Err(io::ErrorKind::InvalidData.into()),
+            };
+        }
+        let max = usize::try_from(self.remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let read = self.inner.read(&mut buf[..max])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "file shrank while it was being archived",
+            ));
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+#[cfg(unix)]
+fn open_input_file(path: &Path) -> Result<File, ArchiveError> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = rfs::openat(CWD, path, flags, Mode::empty()).map_err(|err| {
+        input_error(
+            path,
+            err,
+            "could not open regular file without following a symlink",
+        )
+    })?;
+    verify_regular(&fd, path)?;
+    Ok(File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_input_file(path: &Path) -> Result<File, ArchiveError> {
+    open_path_file(path)
+}
+
+#[cfg(not(unix))]
+fn open_path_file(path: &Path) -> Result<File, ArchiveError> {
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(ArchiveError::UnsupportedInput {
+            path: path.to_path_buf(),
+            reason: "opened object is not a regular file",
+        });
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_input_dir(path: &Path) -> Result<OwnedFd, ArchiveError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rfs::openat(CWD, path, flags, Mode::empty()).map_err(|err| {
+        input_error(
+            path,
+            err,
+            "could not open directory without following a symlink",
+        )
+    })
+}
+
+#[cfg(unix)]
+fn open_tree_file(root: &OwnedFd, relative: &Path, label: &Path) -> Result<File, ArchiveError> {
+    let (parent, name) = open_relative_parent(root, relative, label)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = rfs::openat(&parent, name, flags, Mode::empty())
+        .map_err(|err| input_error(label, err, "tree entry is not a safe regular file"))?;
+    verify_regular(&fd, label)?;
+    Ok(File::from(fd))
+}
+
+#[cfg(unix)]
+fn verify_tree_dir(root: &OwnedFd, relative: &Path, label: &Path) -> Result<u64, ArchiveError> {
+    if relative.as_os_str().is_empty() {
+        let stat = rfs::fstat(root)?;
+        return Ok(stat_mtime(&stat));
+    }
+    let dir = open_relative_dir(root, relative, label)?;
+    let stat = rfs::fstat(&dir)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(ArchiveError::UnsupportedInput {
+            path: label.to_path_buf(),
+            reason: "tree entry is not a directory",
+        });
+    }
+    Ok(stat_mtime(&stat))
+}
+
+#[cfg(unix)]
+fn open_relative_dir(
+    root: &OwnedFd,
+    relative: &Path,
+    label: &Path,
+) -> Result<OwnedFd, ArchiveError> {
+    let (parent, name) = open_relative_parent(root, relative, label)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rfs::openat(&parent, name, flags, Mode::empty())
+        .map_err(|err| input_error(label, err, "tree entry is not a safe directory"))
+}
+
+#[cfg(unix)]
+fn open_relative_parent<'a>(
+    root: &OwnedFd,
+    relative: &'a Path,
+    label: &Path,
+) -> Result<(OwnedFd, &'a OsStr), ArchiveError> {
+    let name = relative
+        .file_name()
+        .ok_or_else(|| ArchiveError::UnsupportedInput {
+            path: label.to_path_buf(),
+            reason: "tree entry has no final component",
+        })?;
+    let mut fd = root.try_clone()?;
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            let Component::Normal(part) = component else {
+                return Err(ArchiveError::UnsupportedInput {
+                    path: label.to_path_buf(),
+                    reason: "non-normal component in tree path",
+                });
+            };
+            fd = rfs::openat(
+                &fd,
+                part,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| input_error(label, err, "unsafe directory in tree path"))?;
+        }
+    }
+    Ok((fd, name))
+}
+
+#[cfg(unix)]
+fn verify_regular(fd: &OwnedFd, label: &Path) -> Result<(), ArchiveError> {
+    let stat = rfs::fstat(fd)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(ArchiveError::UnsupportedInput {
+            path: label.to_path_buf(),
+            reason: "opened object is not a regular file",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn stat_mtime(stat: &rfs::Stat) -> u64 {
+    u64::try_from(stat.st_mtime).unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn input_error(path: &Path, err: rustix::io::Errno, reason: &'static str) -> ArchiveError {
+    match err {
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => ArchiveError::UnsupportedInput {
+            path: path.to_path_buf(),
+            reason,
+        },
+        _ => ArchiveError::Io(std::io::Error::from(err)),
+    }
+}
+
+fn mtime(metadata: &fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(unix)]
+fn file_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn file_mode(_metadata: &fs::Metadata) -> u32 {
+    0o644
+}

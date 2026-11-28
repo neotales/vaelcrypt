@@ -11,7 +11,8 @@ use crate::{Encryption, Error, Result};
 /// links, ownership, or source permissions. The source directories must be
 /// trusted and files must not be modified during the operation. A size mismatch
 /// while reading is rejected, but same-length changes are not detected. Decrypt with
-/// [`crate::decrypt`] to recover the compressed TAR; this library does not extract.
+/// [`crate::decrypt`] to recover the compressed TAR. To unpack a binary bundle on
+/// Linux within the native archive limits, use [`crate::extract_archive`].
 /// For safe filesystem publication, wrap the call in [`crate::write_new_ciphertext_file`].
 pub fn encrypt_bundle(
     inputs: &[PathBuf],

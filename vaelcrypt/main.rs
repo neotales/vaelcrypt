@@ -6,8 +6,9 @@ use age::secrecy::ExposeSecret;
 use serde::Deserialize;
 use vaelcrypt_core::{
     Callbacks, Credentials, Encryption, Error, Identity, KeyKind, Keybook, Member, PinUpdate,
-    Recipient, Result, SecretString, SenderSettings, decrypt, encrypt, encrypt_bundle, fetch_keys,
-    generate_identity, identity_recipients, write_new_ciphertext_file, write_new_file,
+    Recipient, Result, SecretString, SenderSettings, create_archive, decrypt, encrypt,
+    encrypt_bundle, extract_archive, fetch_keys, generate_identity, identity_recipients,
+    write_new_ciphertext_file, write_new_file,
 };
 
 const USAGE: &str = "
@@ -18,6 +19,9 @@ Usage:
   vcrypt encrypt [--armor] [-o <output>] --passphrase <input>
   vcrypt bundle [--db=<db>] [--armor] [--no-self] -o <output> (--to=<recipient>... | --group=<group>...)... <file>...
   vcrypt bundle [--armor] -o <output> --passphrase <file>...
+  vcrypt archive [--db=<db>] [--no-self] -o <output> (--to=<recipient>... | --group=<group>...)... <file>...
+  vcrypt archive -o <output> --passphrase <file>...
+  vcrypt extract -o <output> (--identity=<file>... | --passphrase) <input>
   vcrypt decrypt [-o <output>] (--identity=<file>... | --passphrase) <input>
   vcrypt key add [--db=<db>] (--name=<name> <public-key> | <account>)
   vcrypt key refresh [--db=<db>] <account>
@@ -35,7 +39,7 @@ Usage:
 Options:
   -h --help                 Show usage.
   --version                 Show version.
-  -o --output=<output>      Write a new file; never overwrite.
+  -o --output=<output>      New output path; never overwrite.
   -i --identity=<file>      Read an age or OpenSSH private key file; repeatable.
   --to=<recipient>          Public key or pinned contact; repeatable. Quote SSH keys.
   --group=<group>           Include a saved group; repeatable.
@@ -50,6 +54,10 @@ Options:
   Default output adds '.age' on encryption or removes it on decryption.
   'bundle' seals regular files as a flat TAR+Zstandard archive; conventionally
   use an output name ending in '.tar.zst.age'. Decrypt recovers the TAR.ZST.
+  'archive' seals files and folders together as binary .tar.zst.age.
+  'extract' authenticates and extracts into a new directory (Linux only).
+  The destination's parent must be owner-only (mode 0700), with no symlinks
+  or group/other-writable ancestors. Shared temporary directories are refused.
   Use trusted source and destination directories, and keep bundle inputs
   unchanged during sealing. Age detects ciphertext changes, not who sent it.
   Group members are pinned names, quoted keys, or @group for nested groups.
@@ -72,6 +80,8 @@ Options:
 struct Args {
     cmd_encrypt: bool,
     cmd_bundle: bool,
+    cmd_archive: bool,
+    cmd_extract: bool,
     cmd_decrypt: bool,
     cmd_key: bool,
     cmd_generate: bool,
@@ -137,6 +147,22 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<()> {
+    if args.cmd_archive {
+        let output = output_path(Path::new("-"), args.flag_output.as_deref(), true)?;
+        return with_encryption(&args, |mode| create_archive(&args.arg_file, &output, mode));
+    }
+    if args.cmd_extract {
+        if !cfg!(target_os = "linux") {
+            return Err(Error::ArchiveUnsupported(
+                "secure directory extraction requires Linux",
+            ));
+        }
+        let input = args.arg_input.as_deref().ok_or_else(invalid_input)?;
+        let dest = output_path(Path::new("-"), args.flag_output.as_deref(), false)?;
+        return with_credentials(&args, |mode| {
+            extract_archive(open_input(input)?, &dest, mode)
+        });
+    }
     if args.cmd_bundle {
         let output = output_path(Path::new("-"), args.flag_output.as_deref(), true)?;
         return write_new_ciphertext_file(&output, |output| {
@@ -149,28 +175,11 @@ fn run(args: Args) -> Result<()> {
         let input_path = args.arg_input.as_deref().ok_or_else(invalid_input)?;
         let output_path = output_path(input_path, args.flag_output.as_deref(), args.cmd_encrypt)?;
         let write = |output: &mut File| {
-            let input: Box<dyn Read> = if input_path == Path::new("-") {
-                Box::new(io::stdin().lock())
-            } else {
-                Box::new(File::open(input_path)?)
-            };
+            let input = open_input(input_path)?;
             if args.cmd_encrypt {
                 with_encryption(&args, |mode| encrypt(input, output, mode, args.flag_armor))
-            } else if args.flag_passphrase {
-                decrypt(
-                    input,
-                    output,
-                    Credentials::Passphrase(prompt("Passphrase: ")?),
-                )
             } else {
-                let mut keys = Vec::new();
-                for path in &args.flag_identity {
-                    keys.extend(Identity::read(File::open(path)?, TerminalCallbacks)?);
-                    if keys.len() > 128 {
-                        return Err(Error::Limit);
-                    }
-                }
-                decrypt(input, output, Credentials::Identities(&keys))
+                with_credentials(&args, |mode| decrypt(input, output, mode))
             }
         };
         return if args.cmd_encrypt {
@@ -276,6 +285,29 @@ fn run(args: Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn open_input(path: &Path) -> Result<Box<dyn Read>> {
+    if path == Path::new("-") {
+        Ok(Box::new(io::stdin().lock()))
+    } else {
+        Ok(Box::new(File::open(path)?))
+    }
+}
+
+fn with_credentials(args: &Args, open: impl FnOnce(Credentials<'_>) -> Result<()>) -> Result<()> {
+    if args.flag_passphrase {
+        open(Credentials::Passphrase(prompt("Passphrase: ")?))
+    } else {
+        let mut keys = Vec::new();
+        for path in &args.flag_identity {
+            keys.extend(Identity::read(File::open(path)?, TerminalCallbacks)?);
+            if keys.len() > 128 {
+                return Err(Error::Limit);
+            }
+        }
+        open(Credentials::Identities(&keys))
+    }
 }
 
 fn with_encryption(args: &Args, seal: impl FnOnce(Encryption<'_>) -> Result<()>) -> Result<()> {

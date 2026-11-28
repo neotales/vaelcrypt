@@ -38,7 +38,7 @@ pub(crate) enum Progress {
 }
 
 /// Non-sensitive errors shown by the desktop instead of underlying diagnostic chains.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Source,
     Destination,
@@ -52,6 +52,11 @@ pub(crate) enum Failure {
     UnnamedOutputFilesystem,
     UnnamedOutputProcfs,
     KeyGeneration,
+    ArchiveDestination,
+    ArchiveUnsupported,
+    ArchiveEntry,
+    ArchiveLimit,
+    ArchiveStream,
 }
 
 impl Failure {
@@ -75,12 +80,52 @@ impl Failure {
                 "The desktop cannot safely publish private files. Run it in a Linux session with accessible procfs."
             }
             Self::KeyGeneration => "Couldn’t generate a private identity. No output was saved.",
+            Self::ArchiveDestination => {
+                "Choose a private, stable extraction parent (mode 0700) or place the archive output outside the selected folders."
+            }
+            Self::ArchiveUnsupported => {
+                "Archive extraction requires Linux and a supported local filesystem."
+            }
+            Self::ArchiveEntry => {
+                "The archive has an unsupported item, unsafe name, link, or duplicate path."
+            }
+            Self::ArchiveLimit => {
+                "The archive exceeded a processing limit. No output was published."
+            }
+            Self::ArchiveStream => {
+                "Couldn’t verify or extract the binary age archive. No output was published."
+            }
         }
     }
 }
 
 /// Run on a worker. No destination is published for an incomplete or invalid stream.
 pub(crate) fn run(job: Job, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
+    run_file(job, false, &mut notify)
+}
+
+/// Unlocks and extracts one archive via the core, not through a plaintext file or pipe.
+pub(crate) fn unpack(job: Job, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
+    run_file(job, true, &mut notify)
+}
+
+/// Seals pending files and folders together, atomically publishing one ciphertext.
+pub(crate) fn pack(
+    inputs: &[PathBuf],
+    destination: &Path,
+    operation: Operation,
+    mut notify: impl FnMut(Progress),
+) -> Result<(), Failure> {
+    notify(Progress::Preparing);
+    let mode = match &operation {
+        Operation::EncryptPassphrase(passphrase) => Encryption::Passphrase(passphrase.clone()),
+        Operation::EncryptRecipients(recipients) => Encryption::Recipients(recipients),
+        _ => unreachable!("packing requires encryption credentials"),
+    };
+    core::create_archive(inputs, destination, mode).map_err(output_error)
+}
+
+fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
     notify(Progress::Preparing);
     let file = open_regular(&job.source).map_err(|_| Failure::Source)?;
     let total = file.metadata().map_err(|_| Failure::Source)?.len();
@@ -133,11 +178,15 @@ pub(crate) fn run(job: Job, mut notify: impl FnMut(Progress)) -> Result<(), Fail
                 }
                 _ => unreachable!("encryption is handled above"),
             };
-            core::write_new_unnamed_file(&job.destination, |output| {
-                core::decrypt(&mut input, output, mode)?;
-                (input.notify)(Progress::Saving);
-                Ok(())
-            })
+            if unpack {
+                core::extract_archive(&mut input, &job.destination, mode)
+            } else {
+                core::write_new_unnamed_file(&job.destination, |output| {
+                    core::decrypt(&mut input, output, mode)?;
+                    (input.notify)(Progress::Saving);
+                    Ok(())
+                })
+            }
         }
     };
     result.map_err(|error| match error {
@@ -165,6 +214,11 @@ fn output_error(error: Error) -> Failure {
         Error::UnnamedOutputFilesystem => Failure::UnnamedOutputFilesystem,
         Error::UnnamedOutputProcfs => Failure::UnnamedOutputProcfs,
         Error::KeyGeneration => Failure::KeyGeneration,
+        Error::ArchiveDestination(_) => Failure::ArchiveDestination,
+        Error::ArchiveUnsupported(_) => Failure::ArchiveUnsupported,
+        Error::ArchiveEntry => Failure::ArchiveEntry,
+        Error::ArchiveLimit(_) => Failure::ArchiveLimit,
+        Error::ArchiveStream => Failure::ArchiveStream,
         _ => Failure::Destination,
     }
 }
