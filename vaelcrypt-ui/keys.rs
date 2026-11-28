@@ -2,7 +2,7 @@
 
 use crate::{
     adapter::{self, Failure},
-    model::State,
+    model::{SenderStatus, State},
 };
 use rune::{FileDialogOptions, Tx};
 use std::path::PathBuf;
@@ -14,6 +14,7 @@ pub(crate) struct Keys {
     pub(crate) busy: bool,
     pub(crate) public: Option<String>,
     pub(crate) message: Option<&'static str>,
+    pub(crate) sender_status: SenderStatus,
 }
 
 impl State {

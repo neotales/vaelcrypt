@@ -155,7 +155,7 @@ fn sender_control_reports_missing_or_broken_settings_without_affecting_other_mod
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sender_added_rotated_or_removed_after_display_requires_another_start() {
+fn sender_added_rotated_or_removed_requires_explicit_acknowledgment() {
     let dir = tempfile::tempdir().unwrap();
     let settings_path = dir.path().join("settings");
     let settings = core::SenderSettings::at(settings_path.clone());
@@ -179,6 +179,7 @@ fn sender_added_rotated_or_removed_after_display_requires_another_start() {
     rt.frame(0.02);
     let tree = |rt: &Runtime<State>| format!("{:?}", rt.accessibility_tree());
     assert!(tree(&rt).contains("No own public key configured"));
+    let mut previous = None;
     for replacement in [Some(&first), Some(&rotated), None] {
         if let Some(key) = replacement {
             settings.set(key).unwrap();
@@ -186,28 +187,153 @@ fn sender_added_rotated_or_removed_after_display_requires_another_start() {
         } else {
             settings.clear().unwrap();
         }
+        // The Keys page is allowed to display the current on-disk setting.
+        // Returning to the queue must not treat this as approval.
+        click(&mut rt, "keys");
+        if let Some(key) = replacement {
+            assert!(tree(&rt).contains(&key.fingerprint()));
+        }
+        click(&mut rt, "keys");
+        if let Some(key) = replacement {
+            assert!(!tree(&rt).contains(&key.fingerprint()));
+        }
+        click(&mut rt, "start");
         click(&mut rt, "start");
         assert!(matches!(
             rt.state.phase,
-            Phase::Error(message) if message.contains("then start again. No files were processed.")
+            Phase::Error(message) if message.contains("Choose whether to use it")
         ));
         let shown = tree(&rt);
-        if let Some(key) = replacement {
-            assert!(shown.contains(&key.fingerprint()));
-        } else {
-            assert!(shown.contains("No own public key configured"));
-        }
-        if replacement.is_none_or(|key| key.as_str() != first.as_str()) {
-            assert!(!shown.contains(&first.fingerprint()));
+        let description = |key: Option<&core::Recipient>| {
+            key.map(core::Recipient::fingerprint)
+                .unwrap_or_else(|| "No own public key configured".into())
+        };
+        assert!(shown.contains(&format!("Previously shown · {}", description(previous))));
+        assert!(shown.contains(&format!("Current setting · {}", description(replacement))));
+        if replacement.is_none() {
+            // A second external change during review cannot be approved by a
+            // control that was showing a different snapshot.
+            settings.set(&rotated).unwrap();
+            click(&mut rt, "approve-sender-change");
+            assert!(rt.state.sender_change.is_some());
+            settings.clear().unwrap();
+            click(&mut rt, "start");
         }
         assert!(!dir.path().join("plain.age").exists());
+        click(&mut rt, "approve-sender-change");
+        assert!(rt.state.sender_change.is_none());
+        previous = replacement;
     }
-    // After reviewing the latest state, a second click reaches worker dispatch.
-    // This detached runtime has no AppHandle, so it cannot produce a file.
-    rt.update(|s, _| s.phase = Phase::Idle);
-    rt.frame(0.02);
     click(&mut rt, "start");
     assert!(matches!(rt.state.phase, Phase::Idle));
+    settings.set(&rotated).unwrap();
+    click(&mut rt, "start");
+    click(&mut rt, "skip-sender-change");
+    click(&mut rt, "start");
+    assert!(!rt.state.include_sender);
+    assert!(matches!(rt.state.phase, Phase::Idle));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_keys_cover_retries_but_not_new_queue_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = dir.path().join("one");
+    let two = dir.path().join("two");
+    for path in [&one, &two] {
+        fs::write(path, b"fixture").unwrap();
+    }
+    let key = core::generate_identity(&dir.path().join("key"), KeyKind::Age).unwrap();
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    click(&mut rt, "key-mode");
+    click(&mut rt, "include-sender");
+    rt.update(|s, _| {
+        s.add_sources(&[one]);
+        s.keybook.open = true;
+        s.keybook.selection_review = Some(vec![key.clone()]);
+    });
+    rt.frame(0.02);
+    click(&mut rt, "book-use-selection");
+    rt.update(|s, _| s.queue[0].result = Some(Err(Failure::Exists)));
+    rt.frame(0.02);
+    assert!(rt.find("reconfirm-cached").is_none());
+    rt.update(|s, _| s.add_sources(&[two]));
+    rt.frame(0.02);
+    let tree = format!("{:?}", rt.accessibility_tree());
+    assert!(tree.contains(&key.fingerprint()));
+    click(&mut rt, "start");
+    assert!(matches!(rt.state.phase, Phase::Error(msg) if msg.contains("newly queued files")));
+    click(&mut rt, "reconfirm-cached");
+    click(&mut rt, "start");
+    assert!(matches!(rt.state.phase, Phase::Idle));
+}
+
+#[test]
+fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
+    use crate::keybook::{Choice, Tab};
+    for (width, scale) in [(390.0, 1.0), (600.0, 1.5)] {
+        let mut state = State::default();
+        state.keybook.open = true;
+        state.keybook.tab = Tab::Groups;
+        state
+            .keybook
+            .selected
+            .insert(Choice::Contact("alice".into()));
+        state
+            .keybook
+            .selected
+            .insert(Choice::Group("engineering".into()));
+        state.keybook.group_name = rune::TextEdit::new("team");
+        let mut rt = Runtime::new(state, render, (width, 844.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let within = |rt: &Runtime<State>, id: &str| {
+            assert!(rt.find(id).is_some(), "{id} must be visible");
+            let ([x, _, w, _], _) = rt.presented(id).expect("presented control");
+            assert!(
+                x >= 0.0 && x + w <= width,
+                "{id} must fit: {x} + {w} at {width}"
+            );
+        };
+        for id in [
+            "app-title",
+            "theme",
+            "keybook",
+            "book-groups",
+            "book-group-review",
+        ] {
+            within(&rt, id);
+        }
+        click(&mut rt, "book-group-review");
+        let tree = format!("{:?}", rt.accessibility_tree());
+        for name in [
+            "Review additions to team",
+            "Contact · alice",
+            "Nested group · engineering",
+        ] {
+            assert!(tree.contains(name));
+        }
+        within(&rt, "book-group-apply");
+        click(&mut rt, "book-group-cancel");
+        assert!(rt.find("book-group-apply").is_none());
+        rt.update(|s, _| {
+            s.keybook.tab = Tab::Import;
+            s.keybook.source = rune::TextEdit::new("gitlab:alice");
+            s.keybook.busy = true;
+            s.keybook.message = "Fetching public keys for review…";
+        });
+        rt.frame(0.02);
+        let tree = rt.accessibility_tree();
+        let source = &tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("book-source"))
+            .unwrap()
+            .1;
+        assert!(source.is_disabled());
+        assert_eq!(source.value(), Some("gitlab:alice"));
+        assert!(format!("{tree:?}").contains("Fetching public keys for review"));
+    }
 }
 
 #[test]

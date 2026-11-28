@@ -82,22 +82,27 @@ names, and groups, not private identities or passphrases.
    pins. Verify every proposed fingerprint with the account owner
    through a separate trusted channel, check **I verified the proposed
    fingerprints**, then choose **Trust and save these pins**. Close the
-   preview if any fingerprint is unexpected. Every saved key for that
-   account can decrypt future files sent to the contact.
+   preview if any fingerprint is unexpected. Every saved key can decrypt
+   future files sent to the contact, including through groups containing it.
+   Previously confirmed queue keys do not change.
 2. In **Browse cache**, search by contact or group name, key type, or
    fingerprint. If there are more than 40 matches, narrow the search.
    **Reload cache** reads local changes made by the CLI without contacting a
    forge. To build a group, check contacts or other groups in
-   **Browse cache**, then use **Manage groups** to create a group and choose
-   **Add checked members**. Use **Inspect members** to see the direct members.
+   **Browse cache**, then use **Manage groups** to create a group. Choose
+   **Review checked members** to see the target and every checked member,
+   including checks hidden by the search, then choose **Add these members**.
+   Use **Inspect members** to see the direct members.
    Groups cannot contain cycles, and an empty group cannot be used to encrypt.
 3. In **Encrypt → Age or SSH key**, choose **Choose cached…**. Check one or
    more contacts or groups, choose **Review selection**, then **Use these keys
    for queue**. Review shows the exact keys resolved offline, including nested
-   members. The confirmed keys stay fixed even if the keybook later changes.
-   **Clear cached** removes that selection; it does not delete keys from the
-   keybook. Pasted recipients and **Include my key** still apply, and you must
-   start the queue explicitly.
+   members. The queue shows the confirmed fingerprints, which stay fixed
+   even if the keybook changes. Retrying the same queue entries keeps that
+   approval. If you add files, confirm the displayed keys for the current
+   files, choose new keys, or choose **Clear cached** before starting. Clearing
+   the selection does not delete keys from the keybook. Pasted recipients and
+   **Include my key** still apply, and you must start the queue explicitly.
 
 To pin a manually supplied public key under a local name, use
 `vcrypt key add --name NAME "$PUBLIC_KEY"`. The desktop can create groups and
@@ -111,8 +116,10 @@ the keybook. To set it in Rune, generate an identity or find its public key on
 the **Keys** page, then select **Use as my key** below a single public key you
 control. **Include my key** is on by default for recipient encryption. The
 recipient form shows the sender fingerprint. If the setting changes before
-you start, review the updated form and choose **Encrypt queue** again; the
-first click processes no files. Uncheck **Include my key** to skip automatic
+you start, Rune shows the previous and current settings without processing
+files. Choose **Use updated sender setting** or **Continue without my key**
+before starting again. Viewing the key on the **Keys** page does not approve
+it for a queued batch. You can also uncheck **Include my key** to skip automatic
 inclusion for the current recipient form.
 
 The CLI accepts a public key, not a private identity or a key filename. In an

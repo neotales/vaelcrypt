@@ -15,6 +15,7 @@ binary="$target/debug/vaelcrypt-ui"
 printf 'headless fixture\n' > "$work/one.txt"
 printf 'existing output\n' > "$work/two.txt.age"
 printf 'second headless fixture\n' > "$work/two.txt"
+printf 'new headless fixture\n' > "$work/new.txt"
 age-keygen -o "$work/identity" 2>/dev/null
 age-keygen -o "$work/sender" 2>/dev/null
 age-keygen -o "$work/bob" 2>/dev/null
@@ -71,27 +72,40 @@ fixtures["decrypt-ssh"] = fixtures["decrypt"][:4] + [
     {"t": 2.1, "type": "tap", "key": "start"},
 ]
 fixtures["ssh-entry"] = fixtures["decrypt-ssh"][:7]
-fixtures["keybook"] = [
+keybook_open = [
     drop,
     {"t": 0.3, "type": "tap", "key": "key-mode"},
     {"t": 0.5, "type": "tap", "key": "include-sender"},
     {"t": 0.7, "type": "tap", "key": "choose-cached"},
+]
+group_draft = keybook_open + [
+    {"t": 1.1, "type": "tap", "key": "book-contact-bob"},
     {"t": 1.3, "type": "tap", "key": "book-search"},
     {"t": 1.5, "paste": "ALI"},
     {"t": 1.8, "type": "tap", "key": "book-contact-alice"},
     {"t": 2.0, "type": "tap", "key": "book-groups"},
     {"t": 2.2, "type": "tap", "key": "book-group-name"},
     {"t": 2.4, "paste": "team"},
-    {"t": 2.7, "type": "tap", "key": "book-group-create"},
-    {"t": 3.3, "type": "tap", "key": "book-group-add"},
-    {"t": 3.9, "type": "tap", "key": "book-group-inspect"},
 ]
-fixtures["keybook-run"] = fixtures["keybook"][:4] + [
+fixtures["keybook-preview"] = group_draft + [
+    {"t": 2.7, "type": "tap", "key": "book-group-create"},
+    {"t": 3.3, "type": "tap", "key": "book-group-review"},
+]
+fixtures["keybook"] = group_draft + [
+    {"t": 2.7, "type": "tap", "key": "book-group-review"},
+    {"t": 3.0, "type": "tap", "key": "book-group-apply"},
+    {"t": 3.5, "type": "tap", "key": "book-group-inspect"},
+]
+fixtures["keybook-run"] = keybook_open + [
     {"t": 1.3, "type": "tap", "key": "book-group-team"},
     {"t": 1.5, "type": "tap", "key": "book-contact-bob"},
     {"t": 1.7, "type": "tap", "key": "book-review-selection"},
     {"t": 2.3, "type": "tap", "key": "book-use-selection"},
     {"t": 2.6, "type": "tap", "key": "start"},
+]
+fixtures["keybook-new-file"] = fixtures["keybook-run"] + [
+    {"t": 3.2, "drop_files": {"paths": [str(work / "new.txt")], "key": "source-drop"}},
+    {"t": 3.6, "type": "tap", "key": "start"},
 ]
 for name, events in fixtures.items():
     (work / f"{name}.json").write_text(json.dumps(events))
@@ -127,10 +141,16 @@ if age --decrypt -i "$work/sender" "$work/one.txt.age" >/dev/null 2>&1; then
     exit 1
 fi
 rm "$work/one.txt.age"
+"$binary" --size 390x844 --scale 1 --script "$work/keybook-preview.json" \
+    --frames 230 --realtime --tree "$work/keybook-preview-tree.json"
+test -z "$("$target/debug/vcrypt" group show team)"
+grep -q 'Review additions to team' "$work/keybook-preview-tree.json"
+grep -q 'Contact · alice' "$work/keybook-preview-tree.json"
+grep -q 'Contact · bob' "$work/keybook-preview-tree.json"
 render --script "$work/keybook.json" --frames 270 --realtime --tree "$work/keybook-tree.json"
 test ! -e "$work/one.txt.age"
-"$target/debug/vcrypt" group show team | grep -qx 'alice'
-grep -q 'team.*1 direct members' "$work/keybook-tree.json"
+printf 'alice\nbob\n' | cmp - <("$target/debug/vcrypt" group show team)
+grep -q 'team.*2 direct members' "$work/keybook-tree.json"
 render --script "$work/keybook-run.json" --frames 216 --realtime --tree "$work/keybook-run-tree.json"
 grep -q '2 confirmed cached keys' "$work/keybook-run-tree.json"
 age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
@@ -139,6 +159,11 @@ if age --decrypt -i "$work/sender" "$work/one.txt.age" >/dev/null 2>&1; then
     echo "Cached recipient selection must preserve sender opt-out." >&2
     exit 1
 fi
+rm "$work/one.txt.age"
+render --script "$work/keybook-new-file.json" --frames 250 --realtime --tree "$work/keybook-new-file-tree.json"
+test -f "$work/one.txt.age"
+test ! -e "$work/new.txt.age"
+grep -q 'Review the cached keys before using them for newly queued files' "$work/keybook-new-file-tree.json"
 rm "$work/one.txt.age"
 render --script "$work/retry.json" --frames 258 --realtime --tree "$work/retry-tree.json"
 age --decrypt -i "$work/identity" "$work/renamed-two.age" | cmp "$work/two.txt" -

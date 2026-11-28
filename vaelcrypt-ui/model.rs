@@ -27,14 +27,27 @@ pub(crate) enum Credential {
     Identity,
 }
 
+#[derive(Default)]
 pub(crate) enum SenderStatus {
     Configured(Box<Recipient>),
+    #[default]
     Missing,
     Invalid,
     Unreadable,
 }
 
 impl SenderStatus {
+    fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Configured(left), Self::Configured(right)) => left.as_str() == right.as_str(),
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
+    pub(crate) fn usable(&self) -> bool {
+        matches!(self, Self::Configured(_) | Self::Missing)
+    }
+
     pub(crate) fn message(&self) -> &'static str {
         match self {
             Self::Configured(_) => "Your configured public key will be included.",
@@ -89,6 +102,7 @@ pub(crate) struct State {
     pub(crate) recipients: TextEdit,
     pub(crate) include_sender: bool,
     pub(crate) sender_status: SenderStatus,
+    pub(crate) sender_change: Option<SenderStatus>,
     pub(crate) sender_settings: vaelcrypt_core::Result<SenderSettings>,
     pub(crate) queue_notice: Option<String>,
     pub(crate) phase: Phase,
@@ -116,6 +130,7 @@ impl Default for State {
             recipients: TextEdit::new(""),
             include_sender: true,
             sender_status: SenderStatus::Missing,
+            sender_change: None,
             sender_settings: SenderSettings::for_user(),
             queue_notice: None,
             phase: Phase::Idle,
@@ -206,23 +221,23 @@ impl State {
         self.primary.clear();
         self.confirmation.clear();
         self.keybook.selected.clear();
-        self.keybook.for_queue.clear();
+        self.keybook.for_queue = None;
         self.recipients.clear();
         self.identity = None;
         self.include_sender = true;
-        if self.mode == Mode::Encrypt && self.credential == Credential::Identity {
-            self.refresh_sender();
+        self.sender_change = None;
+        if self.accepts_cached_recipients() {
+            self.sender_status = self.read_sender();
         }
         self.phase = Phase::Idle;
     }
 
     /// Toggle automatic sender access for recipient batches in the current form.
     pub(crate) fn toggle_sender(&mut self, _: &mut Tx) {
-        if self.editable() && self.mode == Mode::Encrypt && self.credential == Credential::Identity
-        {
+        if self.editable() && self.accepts_cached_recipients() {
             self.include_sender = !self.include_sender;
             if self.include_sender {
-                self.refresh_sender();
+                self.observe_sender();
             }
             if matches!(self.phase, Phase::Error(_)) {
                 self.phase = Phase::Idle;
@@ -231,7 +246,33 @@ impl State {
     }
 
     pub(crate) fn refresh_sender(&mut self) {
-        self.sender_status = self.read_sender();
+        self.keys.sender_status = self.read_sender();
+    }
+
+    fn observe_sender(&mut self) {
+        let actual = self.read_sender();
+        if self.sender_change.is_some() || !self.sender_status.same_as(&actual) {
+            self.sender_change = Some(actual);
+        }
+    }
+
+    /// Approve only the sender setting displayed in the pending review.
+    pub(crate) fn approve_sender_change(&mut self, _: &mut Tx) {
+        if !self.editable() || !self.accepts_cached_recipients() || !self.include_sender {
+            return;
+        }
+        let actual = self.read_sender();
+        if self
+            .sender_change
+            .as_ref()
+            .is_some_and(|shown| shown.usable() && shown.same_as(&actual))
+        {
+            self.sender_status = actual;
+            self.sender_change = None;
+            self.phase = Phase::Idle;
+        } else if self.sender_change.is_some() {
+            self.sender_change = Some(actual);
+        }
     }
 
     fn read_sender(&self) -> SenderStatus {
@@ -512,6 +553,12 @@ impl State {
                 Operation::DecryptPassphrase(self.primary.text.as_str().into())
             }
             (Mode::Encrypt, Credential::Identity) => {
+                if self.cached_selection_needs_confirmation() {
+                    self.phase = Phase::Error(
+                        "Review the cached keys before using them for newly queued files. No files were processed.",
+                    );
+                    return None;
+                }
                 let recipients = self
                     .recipients
                     .text
@@ -531,7 +578,9 @@ impl State {
                     self.phase = Phase::Error("Enter at most 128 public recipients.");
                     return None;
                 }
-                recipients.extend(self.keybook.for_queue.iter().cloned());
+                if let Some(selection) = &self.keybook.for_queue {
+                    recipients.extend(selection.keys.iter().cloned());
+                }
                 recipients.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
                 recipients.dedup_by(|left, right| left.as_str() == right.as_str());
                 if !(1..=128).contains(&recipients.len()) {
@@ -541,34 +590,29 @@ impl State {
                     return None;
                 }
                 if self.include_sender {
-                    let actual = self.read_sender();
-                    match (&self.sender_status, &actual) {
-                        (_, SenderStatus::Invalid | SenderStatus::Unreadable) => {
-                            self.phase = Phase::Error(actual.message());
-                            self.sender_status = actual;
-                            return None;
-                        }
-                        (SenderStatus::Missing, SenderStatus::Missing) => {}
-                        (SenderStatus::Configured(shown), SenderStatus::Configured(key))
-                            if shown.as_str() == key.as_str() =>
-                        {
-                            if !recipients.iter().any(|item| item.as_str() == key.as_str()) {
-                                if recipients.len() == 128 {
-                                    self.phase = Phase::Error(
-                                        "Including your key would exceed 128 recipients. Remove a recipient or turn off Include my key.",
-                                    );
-                                    return None;
-                                }
-                                recipients.push(key.as_ref().clone());
-                            }
-                        }
-                        _ => {
-                            self.sender_status = actual;
+                    self.observe_sender();
+                    if let Some(change) = &self.sender_change {
+                        self.phase = Phase::Error(if change.usable() {
+                            "Your sender setting changed. Choose whether to use it before encrypting. No files were processed."
+                        } else {
+                            change.message()
+                        });
+                        return None;
+                    }
+                    if !self.sender_status.usable() {
+                        self.phase = Phase::Error(self.sender_status.message());
+                        return None;
+                    }
+                    if let SenderStatus::Configured(key) = &self.sender_status
+                        && !recipients.iter().any(|item| item.as_str() == key.as_str())
+                    {
+                        if recipients.len() == 128 {
                             self.phase = Phase::Error(
-                                "Your sender setting changed. Review Include my key, then start again. No files were processed.",
+                                "Including your key would exceed 128 recipients. Remove a recipient or turn off Include my key.",
                             );
                             return None;
                         }
+                        recipients.push(key.as_ref().clone());
                     }
                 }
                 Operation::EncryptRecipients(recipients)

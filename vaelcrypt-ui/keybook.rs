@@ -112,7 +112,17 @@ pub(crate) enum Tab {
 pub(crate) enum GroupAction {
     Inspect,
     Create,
-    AddSelected,
+    ReviewSelected,
+}
+
+pub(crate) struct GroupReview {
+    pub(crate) name: String,
+    pub(crate) choices: Vec<Choice>,
+}
+
+pub(crate) struct CachedSelection {
+    pub(crate) keys: Vec<Recipient>,
+    entries: BTreeSet<u64>,
 }
 
 pub(crate) struct KeybookPage {
@@ -124,10 +134,11 @@ pub(crate) struct KeybookPage {
     pub(crate) source: TextEdit,
     pub(crate) group_name: TextEdit,
     pub(crate) group_detail: Option<(String, Vec<Member>)>,
+    pub(crate) group_review: Option<GroupReview>,
     pub(crate) selected: BTreeSet<Choice>,
     pub(crate) forge_review: Option<ForgeReview>,
     pub(crate) selection_review: Option<Vec<Recipient>>,
-    pub(crate) for_queue: Vec<Recipient>,
+    pub(crate) for_queue: Option<CachedSelection>,
     pub(crate) message: &'static str,
 }
 
@@ -142,10 +153,11 @@ impl Default for KeybookPage {
             source: TextEdit::new(""),
             group_name: TextEdit::new(""),
             group_detail: None,
+            group_review: None,
             selected: BTreeSet::new(),
             forge_review: None,
             selection_review: None,
-            for_queue: Vec::new(),
+            for_queue: None,
             message: "",
         }
     }
@@ -174,12 +186,16 @@ impl State {
         self.keybook.source.clear();
         self.keybook.group_name.clear();
         self.keybook.group_detail = None;
+        self.keybook.group_review = None;
+        self.keybook.selected.clear();
+        self.keybook.search.clear();
     }
 
     pub(crate) fn choose_keybook_tab(&mut self, tab: Tab) {
         if self.editable() && self.keybook.open {
             self.keybook.forge_review = None;
             self.keybook.selection_review = None;
+            self.keybook.group_review = None;
             self.keybook.message = "";
             self.keybook.tab = tab;
         }
@@ -240,7 +256,10 @@ impl State {
             && self.accepts_cached_recipients()
             && let Some(keys) = self.keybook.selection_review.take()
         {
-            self.keybook.for_queue = keys;
+            self.keybook.for_queue = Some(CachedSelection {
+                keys,
+                entries: self.pending_entry_ids().collect(),
+            });
             self.keys.open = false;
             self.close_keybook();
             if matches!(self.phase, Phase::Error(_)) {
@@ -251,7 +270,41 @@ impl State {
 
     pub(crate) fn clear_cached_recipients(&mut self, _: &mut Tx) {
         if self.editable() {
-            self.keybook.for_queue.clear();
+            self.keybook.for_queue = None;
+            if matches!(self.phase, Phase::Error(_)) {
+                self.phase = Phase::Idle;
+            }
+        }
+    }
+
+    fn pending_entry_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.queue
+            .iter()
+            .filter(|entry| entry.result != Some(Ok(())))
+            .map(|entry| entry.id)
+    }
+
+    /// Retries retain approval; a newly queued file has an ID not covered by it.
+    pub(crate) fn cached_selection_needs_confirmation(&self) -> bool {
+        self.keybook.for_queue.as_ref().is_some_and(|selection| {
+            self.pending_entry_ids()
+                .any(|id| !selection.entries.contains(&id))
+        })
+    }
+
+    /// Extend approval for the exact cached keys still displayed on the queue.
+    pub(crate) fn reconfirm_cached_recipients(&mut self, _: &mut Tx) {
+        if self.editable()
+            && self.accepts_cached_recipients()
+            && self.cached_selection_needs_confirmation()
+        {
+            let entries = self.pending_entry_ids().collect();
+            if let Some(selection) = &mut self.keybook.for_queue {
+                selection.entries = entries;
+                if matches!(self.phase, Phase::Error(_)) {
+                    self.phase = Phase::Idle;
+                }
+            }
         }
     }
 
@@ -292,6 +345,7 @@ impl State {
         if self.editable() {
             self.keybook.forge_review = None;
             self.keybook.selection_review = None;
+            self.keybook.group_review = None;
             self.keybook.message = "";
         }
     }
@@ -331,13 +385,29 @@ impl State {
             return;
         }
         let name = self.keybook.group_name.text.trim_ascii();
-        if name.is_empty() || name.len() > 64 {
+        let bytes = name.as_bytes();
+        if bytes.len() > 64
+            || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            || !bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(byte))
+        {
             self.keybook.message =
                 "Enter a group name (1–64 ASCII letters, digits, dots, hyphens or underscores).";
             return;
         }
         let name = name.to_owned();
-        let members = self.selected_members();
+        if matches!(action, GroupAction::ReviewSelected) {
+            if !self.keybook.selected.is_empty() {
+                self.keybook.group_review = Some(GroupReview {
+                    name,
+                    choices: self.keybook.selected.iter().cloned().collect(),
+                });
+                self.keybook.message = "";
+            }
+            return;
+        }
         let created = matches!(action, GroupAction::Create);
         self.keybook.group_detail = None;
         self.book_task(
@@ -350,30 +420,47 @@ impl State {
                         book.create_group(&name)?;
                         Vec::new()
                     }
-                    GroupAction::AddSelected => {
-                        book.add_members(&name, &members)?;
-                        // The write is complete; don't report it as failed if a separate
-                        // inspection were to fail. Use Inspect for the full member list.
-                        return Ok(None);
-                    }
+                    GroupAction::ReviewSelected => unreachable!("review staged without I/O"),
                 };
-                Ok(Some((name, detail)))
+                Ok((name, detail))
             },
             move |s, result| match result {
                 Ok(detail) => {
                     s.keybook.message = if created {
                         "Group created. Add checked contacts or other groups from Browse."
-                    } else if detail.is_none() {
-                        "Selected members added. Previously confirmed queue keys have not changed."
                     } else {
                         ""
                     };
-                    s.keybook.group_detail = detail;
+                    s.keybook.group_detail = Some(detail);
                     if created && !s.closing() {
                         s.reload_keybook();
                     }
                 }
                 Err(error) => s.keybook.message = book_error(&error),
+            },
+        );
+    }
+
+    /// Apply only the group name and members staged in the displayed review.
+    pub(crate) fn apply_group_review(&mut self, _: &mut Tx) {
+        if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Groups {
+            return;
+        }
+        let Some(review) = self.keybook.group_review.take() else {
+            return;
+        };
+        let members: Vec<_> = review.choices.iter().map(Choice::member).collect();
+        self.keybook.group_detail = None;
+        self.book_task(
+            "Adding reviewed group members…",
+            move || Keybook::for_user()?.add_members(&review.name, &members),
+            |s, result| {
+                s.keybook.message = match result {
+                    Ok(()) => {
+                        "Reviewed members added. Previously confirmed queue keys have not changed."
+                    }
+                    Err(error) => book_error(&error),
+                };
             },
         );
     }

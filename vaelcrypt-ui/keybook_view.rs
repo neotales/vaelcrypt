@@ -2,7 +2,7 @@
 
 use super::{BODY, LABEL, MICRO, Palette, button, button_node, field, ink};
 use crate::{
-    keybook::{Choice, Fingerprint, ForgeReview, GroupAction, Tab},
+    keybook::{Choice, Fingerprint, ForgeReview, GroupAction, GroupReview, Tab},
     model::State,
 };
 use rune::{El, ScrollSpec, col, row, tok::TextStyle};
@@ -28,7 +28,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
             )
             .wrap(),
         )
-        .child(row().gap(8.0).children(tabs.into_iter().map(|(tab, key, label)| {
+        .child(row().w_full().flex_wrap().gap(8.0).children(tabs.into_iter().map(|(tab, key, label)| {
             let node = button_node(p, key, label, book.tab == tab, enabled)
                 .role("radio")
                 .checked(book.tab == tab);
@@ -37,7 +37,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
             } else {
                 node
             }
-        })).role("radiogroup").label("Keybook section"))
+        })).focus_group().role("radiogroup").label("Keybook section"))
         .child(
             col().w_full().gap(10.0).padding(14.0).radius(13.0).fill(p.surface).border(1.0, p.border)
                 .child(match book.tab {
@@ -49,7 +49,10 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                         Some(review) => forge_review(s, p, review),
                         None => import(s, p),
                     },
-                    Tab::Groups => groups(s, p),
+                    Tab::Groups => match &book.group_review {
+                        Some(review) => group_review(s, p, review),
+                        None => groups(s, p),
+                    },
                 })
                 .children((!book.message.is_empty()).then(|| ink(book.message, BODY, p.quiet).wrap().role("status"))),
         )
@@ -94,6 +97,8 @@ fn browse(s: &State, p: &Palette) -> El {
         .gap(10.0)
         .child(
             row()
+                .w_full()
+                .flex_wrap()
                 .gap(10.0)
                 .items_center()
                 .child(field(
@@ -115,6 +120,8 @@ fn browse(s: &State, p: &Palette) -> El {
         )
         .child(
             row()
+                .w_full()
+                .flex_wrap()
                 .gap(10.0)
                 .items_center()
                 .child(
@@ -328,7 +335,7 @@ fn forge_review(s: &State, p: &Palette, review: &ForgeReview) -> El {
             p.ink,
         ).wrap_anywhere())
         .child(ink(if changed {
-            "Verify every proposed fingerprint with the account owner through a separate trusted channel. Every new or kept key can decrypt future files sent to this contact."
+            "Verify every proposed fingerprint through a separate trusted channel. The new pins apply the next time you select this contact or any group containing it. Already confirmed queue keys do not change."
         } else {
             "The forge keys match the trusted pins. Nothing to save."
         }, BODY, if changed { p.warning } else { p.quiet }).wrap())
@@ -339,6 +346,8 @@ fn forge_review(s: &State, p: &Palette, review: &ForgeReview) -> El {
         )))
         .child(
             row()
+                .w_full()
+                .flex_wrap()
                 .gap(8.0)
                 .child(button(p, "book-discard", "Close preview", false, enabled, State::discard_review))
                 .children(changed.then(|| button(
@@ -374,10 +383,10 @@ fn groups(s: &State, p: &Palette) -> El {
             enabled,
             |s| &mut s.keybook.group_name,
         ))
-        .child(row().gap(8.0).children([
+        .child(row().w_full().flex_wrap().gap(8.0).children([
             ("book-group-create", "Create group", GroupAction::Create, enabled),
             ("book-group-inspect", "Inspect members", GroupAction::Inspect, enabled),
-            ("book-group-add", "Add checked members", GroupAction::AddSelected, enabled && !book.selected.is_empty()),
+            ("book-group-review", "Review checked members", GroupAction::ReviewSelected, enabled && !book.selected.is_empty()),
         ].into_iter().map(|(id, label, action, enabled)| {
             let node = button_node(p, id, label, false, enabled);
             if enabled {
@@ -392,6 +401,11 @@ fn groups(s: &State, p: &Palette) -> El {
                 col()
                     .gap(5.0)
                     .child(ink(format!("{name} · {} direct members", members.len()), LABEL, p.ink).wrap_anywhere())
+                    .children(members.is_empty().then(|| ink(
+                        "No members yet. Check contacts or groups in Browse, then review and add them here. This group cannot encrypt files while empty.",
+                        BODY,
+                        p.quiet,
+                    ).wrap()))
                     .children(members.iter().map(|member| match member {
                         Member::Contact(name) => ink(format!("Contact · {name}"), BODY, p.ink).wrap_anywhere(),
                         Member::Group(name) => ink(format!("Group · {name}"), BODY, p.ink).wrap_anywhere(),
@@ -399,6 +413,30 @@ fn groups(s: &State, p: &Palette) -> El {
                     })),
             )
         }))
+}
+
+fn group_review(s: &State, p: &Palette, review: &GroupReview) -> El {
+    col()
+        .gap(10.0)
+        .child(ink(format!("Review additions to {}", review.name), LABEL, p.ink).wrap_anywhere())
+        .child(ink(
+            "This is the complete list, even if some checks were hidden by the search. These recipients will be available in future uses of the group.",
+            BODY,
+            p.quiet,
+        ).wrap())
+        .child(scroll(
+            "book-group-review-list",
+            col().gap(6.0).children(review.choices.iter().map(|choice| {
+                let (kind, name) = match choice {
+                    Choice::Contact(name) => ("Contact", name),
+                    Choice::Group(name) => ("Nested group", name),
+                };
+                ink(format!("{kind} · {name}"), BODY, p.ink).wrap_anywhere()
+            })),
+        ))
+        .child(row().w_full().flex_wrap().gap(8.0)
+            .child(button(p, "book-group-cancel", "Cancel", false, s.editable(), State::discard_review))
+            .child(button(p, "book-group-apply", "Add these members", true, s.editable(), State::apply_group_review)))
 }
 
 fn scroll(id: &'static str, content: El) -> El {

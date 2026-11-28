@@ -81,22 +81,34 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
     };
     let header = row()
         .w_full()
+        .flex_wrap()
         .items_center()
         .gap(14.0)
         .child(
-            el().size(45.0, 45.0)
-                .radius(14.0)
-                .center()
-                .fill(p.accent)
-                .child(ink("V", TextStyle::new(24.0, 700.0), p.on_accent)),
-        )
-        .child(
-            col()
+            row()
                 .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(ink("Vaelcrypt", TextStyle::new(31.0, 650.0), p.ink))
-                .child(ink("LOCAL FILE ENCRYPTION  /  AGE FORMAT", MICRO, p.quiet).truncate()),
+                .min_w(220.0)
+                .items_center()
+                .gap(14.0)
+                .child(
+                    el().size(45.0, 45.0)
+                        .radius(14.0)
+                        .center()
+                        .fill(p.accent)
+                        .child(ink("V", TextStyle::new(24.0, 700.0), p.on_accent)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            ink("Vaelcrypt", TextStyle::new(31.0, 650.0), p.ink).key("app-title"),
+                        )
+                        .child(
+                            ink("LOCAL FILE ENCRYPTION  /  AGE FORMAT", MICRO, p.quiet).truncate(),
+                        ),
+                ),
         )
         .child(button(
             p,
@@ -476,17 +488,17 @@ fn key_tools(s: &State, p: &Palette) -> El {
         .child(col().w_full().padding(14.0).gap(8.0).radius(13.0).fill(p.surface).border(1.0, p.border)
             .child(ink("03  /  CREDENTIAL STORAGE", MICRO, p.accent))
             .child(ink("Passphrases are not saved. Identity files stay where you save them. There is no vault, OS keyring or ssh-agent integration.", BODY, p.quiet).wrap())
-            .child(ink(match s.sender_status {
+            .child(ink(match s.keys.sender_status {
                 SenderStatus::Configured(_) => "Own public key configured. The desktop and CLI use it for recipient encryption.",
                 SenderStatus::Missing => "No own public key configured. Use a public key above only if you control its private identity.",
                 SenderStatus::Invalid => "Own public key settings are invalid. Set a new key or clear the setting.",
                 SenderStatus::Unreadable => "Couldn’t read own public key settings.",
             }, BODY, p.quiet).wrap().role("status"))
-            .children(match &s.sender_status {
+            .children(match &s.keys.sender_status {
                 SenderStatus::Configured(key) => Some(ink(key.fingerprint(), MICRO, p.ink).wrap_anywhere()),
                 _ => None,
             })
-            .child(row().child(button(p, "clear-sender", "Clear my key", false, enabled && !matches!(s.sender_status, SenderStatus::Missing), State::clear_sender))))
+            .child(row().child(button(p, "clear-sender", "Clear my key", false, enabled && !matches!(s.keys.sender_status, SenderStatus::Missing), State::clear_sender))))
 }
 
 fn queue(s: &State, p: &Palette) -> El {
@@ -709,27 +721,48 @@ fn credentials(s: &State, p: &Palette) -> El {
                 |s| &mut s.recipients,
             ))
             .child(
-                row().items_center().gap(8.0).child(
-                    button(
-                        p,
-                        "include-sender",
-                        "Include my key",
-                        s.include_sender,
-                        enabled,
-                        State::toggle_sender,
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        button(
+                            p,
+                            "include-sender",
+                            "Include my key",
+                            s.include_sender,
+                            enabled,
+                            State::toggle_sender,
+                        )
+                        .role("checkbox")
+                        .checked(s.include_sender),
                     )
-                    .role("checkbox")
-                    .checked(s.include_sender),
-                ).child(button(p, "choose-cached", "Choose cached…", false, enabled, State::toggle_keybook))
-                    .children((!s.keybook.for_queue.is_empty()).then(|| button(
-                        p, "clear-cached", "Clear cached", false, enabled, State::clear_cached_recipients,
-                    ))),
+                    .child(button(
+                        p,
+                        "choose-cached",
+                        "Choose cached…",
+                        false,
+                        enabled,
+                        State::toggle_keybook,
+                    ))
+                    .children(s.keybook.for_queue.is_some().then(|| {
+                        button(
+                            p,
+                            "clear-cached",
+                            "Clear cached",
+                            false,
+                            enabled,
+                            State::clear_cached_recipients,
+                        )
+                    })),
             )
-        .children((!s.keybook.for_queue.is_empty()).then(|| ink(
-            format!("{} confirmed cached keys for this batch. They won’t change until you choose again.", s.keybook.for_queue.len()),
-            BODY,
-            p.quiet,
-        ).wrap())),
+            .children(
+                s.keybook
+                    .for_queue
+                    .as_ref()
+                    .map(|selection| cached_recipients(s, p, &selection.keys)),
+            ),
         (Mode::Decrypt, Credential::Identity) => col()
             .gap(12.0)
             .child(
@@ -774,7 +807,7 @@ fn credentials(s: &State, p: &Palette) -> El {
         (Mode::Decrypt, Credential::Passphrase) => {
             "Enter the passphrase used to encrypt this file."
         }
-        (Mode::Encrypt, Credential::Identity) if s.include_sender => s.sender_status.message(),
+        (Mode::Encrypt, Credential::Identity) if s.include_sender => "",
         (Mode::Encrypt, Credential::Identity) => {
             "Automatic inclusion is off. Only explicitly chosen recipients can decrypt."
         }
@@ -791,18 +824,105 @@ fn credentials(s: &State, p: &Palette) -> El {
         .gap(12.0)
         .child(switch)
         .child(form)
-        .child(ink(detail, BODY, p.quiet).wrap())
+        .children((!detail.is_empty()).then(|| ink(detail, BODY, p.quiet).wrap()))
         .children(
-            match (
-                s.accepts_cached_recipients() && s.include_sender,
-                &s.sender_status,
-            ) {
-                (true, SenderStatus::Configured(key)) => Some(
-                    ink(format!("Your key · {}", key.fingerprint()), MICRO, p.ink).wrap_anywhere(),
-                ),
-                _ => None,
-            },
+            (s.accepts_cached_recipients() && s.include_sender).then(|| sender_feedback(s, p)),
         )
+}
+
+fn cached_recipients(s: &State, p: &Palette, keys: &[vaelcrypt_core::Recipient]) -> El {
+    let stale = s.cached_selection_needs_confirmation();
+    let label = if stale {
+        "cached keys need review for new files"
+    } else {
+        "confirmed cached keys"
+    };
+    col().w_full().gap(6.0)
+        .child(ink(format!("{} {label}", keys.len()), LABEL, if stale { p.warning } else { p.ink }).wrap())
+        .child(col().key("queue-cached-fingerprints").w_full().max_h(72.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children(keys.iter().map(|key| {
+                ink(format!("{} {}", key.kind(), key.fingerprint()), MICRO, p.quiet)
+                    .wrap_anywhere().selectable(true)
+            })))
+        .children(stale.then(|| col().gap(6.0)
+            .child(ink("New files weren’t covered by the prior confirmation. Use these exact keys for the current queue, choose others, or clear them.", BODY, p.quiet).wrap())
+            .child(row().child(button(p, "reconfirm-cached", "Use these keys for current files", true, s.editable(), State::reconfirm_cached_recipients)))))
+}
+
+fn sender_feedback(s: &State, p: &Palette) -> El {
+    let description = |status: &SenderStatus| match status {
+        SenderStatus::Configured(key) => key.fingerprint(),
+        SenderStatus::Missing => "No own public key configured".into(),
+        SenderStatus::Invalid => "Invalid sender setting".into(),
+        SenderStatus::Unreadable => "Unreadable sender setting".into(),
+    };
+    let mut body = col().gap(6.0);
+    if let Some(change) = &s.sender_change {
+        body = body
+            .child(
+                ink(
+                    "Sender setting changed. Review before encrypting.",
+                    LABEL,
+                    p.warning,
+                )
+                .wrap(),
+            )
+            .child(
+                ink(
+                    format!("Previously shown · {}", description(&s.sender_status)),
+                    MICRO,
+                    p.quiet,
+                )
+                .wrap_anywhere(),
+            )
+            .child(
+                ink(
+                    format!("Current setting · {}", description(change)),
+                    MICRO,
+                    p.ink,
+                )
+                .wrap_anywhere(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .children(change.usable().then(|| {
+                        button(
+                            p,
+                            "approve-sender-change",
+                            "Use updated sender setting",
+                            true,
+                            s.editable(),
+                            State::approve_sender_change,
+                        )
+                    }))
+                    .child(button(
+                        p,
+                        "skip-sender-change",
+                        "Continue without my key",
+                        false,
+                        s.editable(),
+                        State::toggle_sender,
+                    )),
+            );
+    } else {
+        body = body
+            .child(ink(s.sender_status.message(), BODY, p.quiet).wrap())
+            .children(
+                matches!(s.sender_status, SenderStatus::Configured(_)).then(|| {
+                    ink(
+                        format!("Your key · {}", description(&s.sender_status)),
+                        MICRO,
+                        p.ink,
+                    )
+                    .wrap_anywhere()
+                }),
+            );
+    }
+    body
 }
 
 fn field(
@@ -814,29 +934,29 @@ fn field(
     bind: fn(&mut State) -> &mut TextEdit,
 ) -> El {
     let multiline = key == "recipient";
-    let input = if enabled {
-        let input = text_input(model, BODY);
-        let input = if multiline {
-            input
-        } else {
-            input.single_line()
-        };
+    let input = text_input(model, BODY);
+    let input = if multiline {
         input
-            .reveal_caret_on_focus(true)
-            .focus_ring(2.0, 2.0, p.accent)
-            .caret(p.accent, p.accent.alpha(0.35))
-            .px(11.0)
-            .py(10.0)
-            .color(p.ink)
-            .on_edit(bind)
     } else {
-        el()
+        input.single_line()
+    };
+    let input = input
+        .reveal_caret_on_focus(true)
+        .focus_ring(2.0, 2.0, p.accent)
+        .caret(p.accent, p.accent.alpha(0.35))
+        .px(11.0)
+        .py(10.0)
+        .color(p.ink);
+    let input = if enabled {
+        input.on_edit(bind)
+    } else {
+        input.read_only(true)
     };
     col()
         .gap(4.0)
         .grow(1.0)
         .min_w(0.0)
-        .child(ink(label, LABEL, p.quiet))
+        .child(ink(label, LABEL, p.quiet).wrap())
         .child(
             input
                 .key(key)
