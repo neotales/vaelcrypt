@@ -457,13 +457,33 @@ fn check_passphrase(value: &SecretString) -> Result<()> {
 /// publishes it without replacing any existing entry. On other platforms returns
 /// [`Error::PrivateOutputUnsupported`] without opening a file or invoking `write`.
 /// Use a trusted, stable destination directory: a crash can leave the temporary
-/// file behind, and directory metadata is not synced.
+/// file behind, and directory metadata is not synced. To require unnamed staging
+/// instead, use [`write_new_unnamed_file`].
 pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     #[cfg(unix)]
     {
         publish_file(path, write)
     }
     #[cfg(not(unix))]
+    {
+        let _ = (path, write);
+        Err(Error::PrivateOutputUnsupported)
+    }
+}
+
+/// Stages sensitive data in an unnamed mode-0600 inode, then syncs and publishes
+/// without replacement. Requires Linux, `O_TMPFILE` support in the destination
+/// filesystem and procfs for publication. Never falls back to a named temporary
+/// file. Use a trusted, stable destination directory; directory metadata is not synced.
+pub fn write_new_unnamed_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        publish_unnamed(path, write)
+    }
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (path, write);
         Err(Error::PrivateOutputUnsupported)
@@ -483,6 +503,17 @@ pub fn write_new_ciphertext_file(
 }
 
 fn publish_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let parent = vacant_parent(path)?;
+    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+    write(pending.as_file_mut())?;
+    pending.as_file().sync_all()?;
+    pending
+        .persist_noclobber(path)
+        .map_err(|err| publication_error(err.error))?;
+    Ok(())
+}
+
+fn vacant_parent(path: &Path) -> Result<&Path> {
     let Some(parent) = path.parent().filter(|_| path.file_name().is_some()) else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
     };
@@ -492,19 +523,58 @@ fn publish_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Res
         parent
     };
     match path.symlink_metadata() {
-        Ok(_) => return Err(Error::OutputExists),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Ok(_) => Err(Error::OutputExists),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(parent),
+        Err(error) => Err(error.into()),
     }
-    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
-    write(pending.as_file_mut())?;
-    pending.as_file().sync_all()?;
-    pending.persist_noclobber(path).map_err(|err| {
-        if err.error.kind() == io::ErrorKind::AlreadyExists {
-            Error::OutputExists
-        } else {
-            err.error.into()
-        }
-    })?;
+}
+
+fn publication_error(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        Error::OutputExists
+    } else {
+        error.into()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, open, openat};
+    use rustix::io::Errno;
+    use std::os::fd::AsRawFd;
+
+    let parent = vacant_parent(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let directory = open(
+        parent,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let mut pending = File::from(
+        openat(
+            &directory,
+            ".",
+            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|err| match err {
+            Errno::OPNOTSUPP | Errno::ISDIR | Errno::INVAL => Error::PrivateOutputUnsupported,
+            other => io::Error::from(other).into(),
+        })?,
+    );
+    write(&mut pending)?;
+    pending.sync_all()?;
+    // Unlike AT_EMPTY_PATH, linking through procfs does not need a capability.
+    linkat(
+        CWD,
+        format!("/proc/self/fd/{}", pending.as_raw_fd()).as_str(),
+        &directory,
+        name,
+        AtFlags::SYMLINK_FOLLOW,
+    )
+    .map_err(|err| publication_error(err.into()))?;
     Ok(())
 }

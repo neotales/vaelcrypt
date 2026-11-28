@@ -1,0 +1,25 @@
+[package]
+name = "vaelcrypt"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "vcrypt"
+path = "main.rs"
+
+[dependencies]
+age = { version = "0.12.1", default-features = false }
+directories = "6"
+docopt = "1"
+rpassword = "7.5"
+serde = { version = "1", features = ["derive"] }
+vaelcrypt-core = { path = "../vaelcrypt-core" }
+
+[dev-dependencies]
+age-core = "0.12"
+base64 = "0.22"
+bech32 = "0.11"
+curve25519-dalek = "4"
+rusqlite = { version = "0.39", features = ["bundled"] }
+tempfile = "3.27"

@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+cargo build --locked -j 2 -p vaelcrypt-ui
+target="$(cargo metadata --offline --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+work="$(mktemp -d "$target/desktop-smoke.XXXXXXXX")"
+trap 'rm -rf "$work"' EXIT
+mkdir -m 700 "$work/runtime"
+mkdir "$work/decrypted"
+export XDG_RUNTIME_DIR="$work/runtime"
+binary="$target/debug/vaelcrypt-ui"
+printf 'headless fixture\n' > "$work/one.txt"
+printf 'existing output\n' > "$work/two.txt.age"
+printf 'second headless fixture\n' > "$work/two.txt"
+age-keygen -o "$work/identity" 2>/dev/null
+ssh-keygen -q -t ed25519 -a 4 -N synthetic-ssh-fixture -C smoke-fixture -f "$work/ssh-identity"
+python3 - "$work" "$(age-keygen -y "$work/identity")" <<'PY'
+import json, pathlib, sys
+work = pathlib.Path(sys.argv[1])
+drop = {"t": 0.1, "drop_files": {"paths": [str(work / "one.txt"), str(work / "two.txt")], "key": "source-drop"}}
+fixtures = {
+    "drop": [drop],
+    "run": [
+        drop,
+        {"t": 0.3, "type": "tap", "key": "key-mode"},
+        {"t": 0.5, "type": "tap", "key": "recipient"},
+        {"t": 0.7, "paste": sys.argv[2] + "\n" + (work / "ssh-identity.pub").read_text().strip()},
+        {"t": 1.4, "type": "tap", "key": "start"},
+    ],
+    "key": [
+        {"t": 0.1, "type": "tap", "key": "keys"},
+        {"t": 0.3, "type": "tap", "key": "generate-age"},
+        {"t": 0.5, "type": "file-dialog", "path": str(work / "generated.identity")},
+    ],
+    "decrypt": [
+        {"t": 0.1, "drop_files": {"paths": [str(work / "one.txt.age")], "key": "source-drop"}},
+        {"t": 0.3, "type": "tap", "key": "decrypt-mode"},
+        {"t": 0.5, "type": "tap", "key": "key-mode"},
+        {"t": 0.7, "type": "tap", "key": "identity"},
+        {"t": 0.9, "type": "file-dialog", "path": str(work / "identity")},
+        {"t": 1.1, "type": "tap", "key": "destination"},
+        {"t": 1.3, "type": "file-dialog", "path": str(work / "decrypted")},
+        {"t": 1.5, "type": "tap", "key": "start"},
+    ],
+}
+fixtures["retry"] = fixtures["run"] + [
+    {"t": 1.8, "type": "scroll", "key": "queue-scroll", "dy": -100, "dur": 0.25},
+    {"t": 2.2, "type": "tap", "key": "output-1"},
+    {"t": 2.4, "type": "file-dialog", "path": str(work / "renamed-two.age")},
+    {"t": 2.8, "type": "tap", "key": "start"},
+]
+fixtures["decrypt-ssh"] = fixtures["decrypt"][:4] + [
+    {"t": 0.9, "type": "file-dialog", "path": str(work / "ssh-identity")},
+    {"t": 1.1, "type": "tap", "key": "ssh-passphrase"},
+    {"t": 1.3, "type": "type", "text": "synthetic-ssh-fixture", "every": 0.008},
+    {"t": 1.7, "type": "tap", "key": "destination"},
+    {"t": 1.9, "type": "file-dialog", "path": str(work / "decrypted")},
+    {"t": 2.1, "type": "tap", "key": "start"},
+]
+fixtures["ssh-entry"] = fixtures["decrypt-ssh"][:7]
+for name, events in fixtures.items():
+    (work / f"{name}.json").write_text(json.dumps(events))
+PY
+render() { "$binary" --size 700x1000 --scale 1 "$@"; }
+render --script "$work/drop.json" --frames 36 --tree "$work/drop-tree.json"
+test ! -e "$work/one.txt.age"
+grep -q 'FILE QUEUE.*2' "$work/drop-tree.json"
+render --script "$work/run.json" --frames 120 --realtime --tree "$work/run-tree.json"
+test -f "$work/one.txt.age" || { echo "Explicit start did not save the first fixture." >&2; exit 1; }
+age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
+printf 'existing output\n' | cmp "$work/two.txt.age" -
+grep -q '1 saved, 1 failed' "$work/run-tree.json"
+grep -q 'FILE QUEUE.*2' "$work/run-tree.json"
+render --script "$work/decrypt.json" --frames 126 --realtime --tree "$work/decrypt-tree.json"
+cmp "$work/one.txt" "$work/decrypted/one.txt"
+grep -q 'MODE  /  DECRYPT' "$work/decrypt-tree.json"
+rm "$work/decrypted/one.txt"
+render --script "$work/decrypt-ssh.json" --frames 168 --realtime --tree "$work/decrypt-ssh-tree.json"
+cmp "$work/one.txt" "$work/decrypted/one.txt"
+render --script "$work/ssh-entry.json" --frames 94 --tree "$work/ssh-entry-tree.json"
+grep -q 'SSH identity passphrase' "$work/ssh-entry-tree.json"
+if grep -q 'synthetic-ssh-fixture' "$work/ssh-entry-tree.json"; then
+    echo "The headless tree must not contain a passphrase." >&2
+    exit 1
+fi
+rm "$work/one.txt.age"
+render --script "$work/retry.json" --frames 258 --realtime --tree "$work/retry-tree.json"
+age --decrypt -i "$work/identity" "$work/renamed-two.age" | cmp "$work/two.txt" -
+printf 'existing output\n' | cmp "$work/two.txt.age" -
+grep -q '1 saved. Originals unchanged.' "$work/retry-tree.json"
+render --script "$work/key.json" --frames 72 --realtime --tree "$work/key-tree.json"
+test "$(stat -c '%a' "$work/generated.identity")" = 600
+grep -Fq "$(age-keygen -y "$work/generated.identity")" "$work/key-tree.json"
+if grep -q 'AGE-SECRET-KEY-' "$work/key-tree.json"; then
+    echo "The headless tree must not contain a private key." >&2
+    exit 1
+fi
+printf 'Headless smoke: drop-only, explicit start, mixed age/SSH recipients, age CLI interoperability, locked SSH unlock, conflict recovery, and key generation passed.\n'

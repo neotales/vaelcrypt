@@ -1,0 +1,837 @@
+//! The Rune view and its two local palettes.
+
+use crate::{
+    adapter::Progress,
+    model::{Credential, Mode, Phase, State, display_name},
+};
+use rune::{
+    Color, Cursor, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input, tok::TextStyle,
+};
+use std::path::Path;
+
+const MICRO: TextStyle = TextStyle::new(11.0, 600.0).mono().tracking(0.9);
+const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
+const BODY: TextStyle = TextStyle::new(14.0, 400.0);
+
+struct Palette {
+    bg: Color,
+    glow: Color,
+    surface: Color,
+    field: Color,
+    border: Color,
+    ink: Color,
+    quiet: Color,
+    accent: Color,
+    on_accent: Color,
+    warning: Color,
+}
+
+impl Palette {
+    fn new(light: bool) -> Self {
+        let [
+            bg,
+            glow,
+            surface,
+            field,
+            border,
+            ink,
+            quiet,
+            accent,
+            on_accent,
+            warning,
+        ] = if light {
+            [
+                "#e8eee6", "#f8f7ea", "#fbfdf9", "#edf3ed", "#b5c7bc", "#142c25", "#455e54",
+                "#1a634d", "#ffffff", "#903448",
+            ]
+        } else {
+            [
+                "#0b1413", "#213629", "#172623", "#101e1d", "#3b5449", "#edf8ef", "#adc3b7",
+                "#b4ec9c", "#122c21", "#ffb4b5",
+            ]
+        }
+        .map(|hex| rune::color::hex(hex).expect("valid fixture color"));
+        Self {
+            bg,
+            glow,
+            surface,
+            field,
+            border,
+            ink,
+            quiet,
+            accent,
+            on_accent,
+            warning,
+        }
+    }
+}
+
+/// Lay out the queue or key tools without turning credentials into ordinary text nodes.
+pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
+    let p = &Palette::new(s.light);
+    let enabled = s.editable();
+    let is_encrypt = s.mode == Mode::Encrypt;
+    let action = if is_encrypt {
+        "Encrypt queue"
+    } else {
+        "Decrypt queue"
+    };
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(14.0)
+        .child(
+            el().size(45.0, 45.0)
+                .radius(14.0)
+                .center()
+                .fill(p.accent)
+                .child(ink("V", TextStyle::new(24.0, 700.0), p.on_accent)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(ink("Vaelcrypt", TextStyle::new(31.0, 650.0), p.ink))
+                .child(ink("LOCAL FILE ENCRYPTION  /  AGE FORMAT", MICRO, p.quiet).truncate()),
+        )
+        .child(button(
+            p,
+            "keys",
+            if s.keys.open { "Back to queue" } else { "Keys" },
+            s.keys.open,
+            enabled,
+            State::toggle_keys,
+        ))
+        .child(button(
+            p,
+            "theme",
+            if s.light { "Dark theme" } else { "Light theme" },
+            false,
+            true,
+            |s, _| s.light = !s.light,
+        ));
+
+    let page = col()
+        .key("vaelcrypt")
+        .w_full()
+        .h_full()
+        .items_center()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .fill(p.bg)
+        .linear_gradient(130.0, [(0.0, p.glow), (0.68, p.bg)]);
+    let content = col().w_full().max_w(700.0).padding(28.0).gap(13.0).child(header)
+        .children(s.closing().then(|| {
+            ink(
+                if s.keys.busy { "Closing after the key operation finishes." }
+                else { "Closing after the current file. Remaining files won’t run; saved outputs will remain." },
+                BODY, p.warning
+            ).role("status").wrap()
+        }));
+    if s.keys.open {
+        return page.child(content.child(key_tools(s, p)));
+    }
+
+    let mode = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            row()
+                .key("operation-group")
+                .focus_group()
+                .role("radiogroup")
+                .label("Operation")
+                .gap(4.0)
+                .padding(4.0)
+                .radius(11.0)
+                .fill(p.field)
+                .border(1.0, p.border)
+                .child(choice(
+                    p,
+                    "encrypt-mode",
+                    "Encrypt",
+                    is_encrypt,
+                    enabled,
+                    |s, _| s.set_mode(Mode::Encrypt),
+                ))
+                .child(choice(
+                    p,
+                    "decrypt-mode",
+                    "Decrypt",
+                    !is_encrypt,
+                    enabled,
+                    |s, _| s.set_mode(Mode::Decrypt),
+                )),
+        )
+        .child(ink(
+            if is_encrypt {
+                "MODE  /  ENCRYPT"
+            } else {
+                "MODE  /  DECRYPT"
+            },
+            MICRO,
+            p.accent,
+        ));
+    let source = queue(s, p);
+    let credential = credentials(s, p);
+    let destination = row()
+        .w_full()
+        .padding(15.0)
+        .items_center()
+        .gap(14.0)
+        .radius(13.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(ink("03  /  OUTPUT FOLDER", MICRO, p.accent))
+                .child(
+                    ink(
+                        s.output_dir
+                            .as_deref()
+                            .map(path_label)
+                            .unwrap_or_else(|| "Beside each source file".into()),
+                        BODY,
+                        p.ink,
+                    )
+                    .wrap_anywhere(),
+                ),
+        )
+        .children(s.output_dir.is_some().then(|| {
+            button(
+                p,
+                "reset-output",
+                "Reset",
+                false,
+                enabled,
+                State::reset_output_dir,
+            )
+        }))
+        .child(button(
+            p,
+            "destination",
+            "Choose folder…",
+            false,
+            enabled,
+            State::pick_output_dir,
+        ));
+
+    let controls = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            ink(
+                format!(
+                    "{} pending or failed. Saved entries are skipped.",
+                    s.pending()
+                ),
+                BODY,
+                p.quiet,
+            )
+            .wrap(),
+        )
+        .child(button(
+            p,
+            "start",
+            action,
+            true,
+            enabled && s.pending() > 0 && (is_encrypt || cfg!(target_os = "linux")),
+            State::start,
+        ));
+
+    page.child(
+        content
+            .child(mode)
+            .children(s.queue.iter().any(|entry| entry.result.is_some() || entry.destination_override.is_some()).then(|| {
+                ink("Switching Encrypt or Decrypt clears file results and custom output paths, but leaves saved files in place.", BODY, p.quiet).wrap()
+            }))
+            .child(source)
+            .child(credential)
+            .child(destination)
+            .children((!is_encrypt).then(|| ink(
+                if cfg!(target_os = "linux") {
+                    "Decryption saves unencrypted files at the shown output paths. Use a trusted, private folder on a filesystem that supports unnamed staging."
+                } else {
+                    "Decryption to a file requires Linux in this build."
+                },
+                BODY, p.warning,
+            ).wrap()))
+            .child(controls)
+            .child(status(s, p)),
+    )
+}
+
+fn key_tools(s: &State, p: &Palette) -> El {
+    let enabled = s.editable();
+    let generate = button(
+        p,
+        "generate-age",
+        "Generate age key…",
+        true,
+        enabled && cfg!(target_os = "linux"),
+        |s, tx| s.generate_key(vaelcrypt_core::KeyKind::Age, tx),
+    );
+
+    let public = s.keys.public.as_deref();
+    let output = col()
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .child(ink("02  /  PUBLIC RECIPIENT", MICRO, p.accent))
+        .child(
+            ink(
+                s.keys
+                    .message
+                    .unwrap_or("Generate an identity or find its public recipient."),
+                BODY,
+                p.quiet,
+            )
+            .wrap()
+            .role("status"),
+        );
+    let output = if let Some(public) = public {
+        output
+            .child(
+                col()
+                    .w_full()
+                    .max_h(180.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        ink(public.trim_end(), TextStyle::new(12.0, 500.0).mono(), p.ink)
+                            .w_full()
+                            .wrap_anywhere()
+                            .selectable(true),
+                    ),
+            )
+            .child(row().child(button(
+                p,
+                "copy-public",
+                "Copy public key",
+                true,
+                enabled,
+                State::copy_public,
+            )))
+    } else {
+        output
+    };
+
+    col().w_full().gap(13.0)
+        .child(ink("Key management", TextStyle::new(22.0, 650.0), p.ink))
+        .child(col().w_full().padding(14.0).gap(10.0).radius(13.0).fill(p.surface).border(1.0, p.border)
+            .child(ink("01  /  IDENTITY FILES", MICRO, p.accent))
+            .child(ink(if cfg!(target_os = "linux") {
+                "Private identities are saved unencrypted. Choose a trusted, private folder. Share only public keys."
+            } else {
+                "Key generation requires Linux in this build. You can still derive public keys from an identity file."
+            }, BODY, p.warning).wrap())
+            .child(row().gap(8.0).child(generate)
+                .child(button(p, "generate-ssh", "Generate SSH Ed25519…", false, enabled && cfg!(target_os = "linux"),
+                    |s, tx| s.generate_key(vaelcrypt_core::KeyKind::SshEd25519, tx)))
+                .child(button(p, "find-public", "Find public key…", false, enabled, State::find_public))))
+        .child(output.radius(13.0).fill(p.surface).border(1.0, p.border))
+        .child(col().w_full().padding(14.0).gap(8.0).radius(13.0).fill(p.surface).border(1.0, p.border)
+            .child(ink("03  /  CREDENTIAL STORAGE", MICRO, p.accent))
+            .child(ink("Passphrases are not saved. Identity files stay where you save them. There is no vault, OS keyring or ssh-agent integration.", BODY, p.quiet).wrap()))
+}
+
+fn queue(s: &State, p: &Palette) -> El {
+    let enabled = s.editable();
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(7.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(ink(
+                    format!("01  /  FILE QUEUE  ·  {}", s.queue.len()),
+                    MICRO,
+                    p.accent,
+                ))
+                .child(ink(
+                    if s.over {
+                        "Release to add files"
+                    } else {
+                        "Drop files here to add them"
+                    },
+                    BODY,
+                    p.quiet,
+                )),
+        )
+        .child(button(
+            p,
+            "clear",
+            "Clear",
+            false,
+            enabled && !s.queue.is_empty(),
+            State::clear_queue,
+        ))
+        .child(button(
+            p,
+            "browse",
+            "Add files…",
+            false,
+            enabled,
+            State::pick_sources,
+        ));
+    let list = if s.queue.is_empty() {
+        el().w_full()
+            .h(150.0)
+            .radius(8.0)
+            .center()
+            .fill(p.field)
+            .child(ink("Your queue is empty", BODY, p.quiet))
+    } else {
+        let mut rows = col().w_full().gap(4.0);
+        for (index, entry) in s.queue.iter().enumerate() {
+            let id = entry.id;
+            let name = name_or(Some(&entry.source), "Selected file");
+            let (detail, color) = match &entry.result {
+                _ if matches!(s.phase, Phase::Working { index: active, .. } if active == index) => {
+                    ("Working…", p.accent)
+                }
+                None => ("Queued", p.quiet),
+                Some(Ok(())) => ("Saved", p.accent),
+                Some(Err(error)) => (error.message(), p.warning),
+            };
+            let remove = button_node(p, format!("remove-{id}"), "Remove", false, enabled)
+                .label(format!("Remove {name}"));
+            let remove = if enabled {
+                remove.on_press(move |s: &mut State| s.remove(id))
+            } else {
+                remove
+            };
+            let rename = button_node(
+                p,
+                format!("output-{id}"),
+                "Output…",
+                false,
+                enabled && entry.result != Some(Ok(())),
+            )
+            .label(format!("Choose output for {name}"));
+            let rename = if enabled && entry.result != Some(Ok(())) {
+                rename.on_press_tx(move |s: &mut State, tx| s.pick_entry_output(id, tx))
+            } else {
+                rename
+            };
+            rows = rows.child(
+                row()
+                    .key(format!("entry-{id}"))
+                    .w_full()
+                    .min_h(47.0)
+                    .px(9.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(p.field)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(ink(name, LABEL, p.ink).wrap_anywhere())
+                            .child(
+                                ink(
+                                    path_label(&entry.source),
+                                    TextStyle::new(11.0, 400.0),
+                                    p.quiet,
+                                )
+                                .wrap_anywhere(),
+                            )
+                            .child(
+                                ink(
+                                    format!("Output: {}", path_label(&s.destination(entry))),
+                                    TextStyle::new(11.0, 400.0),
+                                    p.quiet,
+                                )
+                                .wrap_anywhere(),
+                            )
+                            .child(ink(detail, TextStyle::new(12.0, 400.0), color).wrap()),
+                    )
+                    .child(rename)
+                    .child(remove),
+            );
+        }
+        col()
+            .key("queue-scroll")
+            .w_full()
+            .h(150.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rows)
+    };
+    col()
+        .key("source-drop")
+        .w_full()
+        .gap(11.0)
+        .radius(13.0)
+        .padding(15.0)
+        .fill(if s.over {
+            p.accent.alpha(0.13)
+        } else {
+            p.surface
+        })
+        .border(1.0, if s.over { p.accent } else { p.border })
+        .on_drop_hover(|s: &mut State, over, _| s.over = over && s.editable())
+        .on_drop_files(State::drop_sources)
+        .child(header)
+        .children(
+            s.queue_notice
+                .as_deref()
+                .map(|notice| ink(notice, BODY, p.quiet).wrap().role("status")),
+        )
+        .child(list)
+}
+
+fn credentials(s: &State, p: &Palette) -> El {
+    let enabled = s.editable();
+    let is_passphrase = s.credential == Credential::Passphrase;
+    let switch = row()
+        .items_center()
+        .justify_between()
+        .child(ink("02  /  CREDENTIAL", MICRO, p.accent))
+        .child(
+            row()
+                .key("credential-group")
+                .focus_group()
+                .role("radiogroup")
+                .label("Credential method")
+                .gap(6.0)
+                .child(choice(
+                    p,
+                    "passphrase-mode",
+                    "Passphrase",
+                    is_passphrase,
+                    enabled,
+                    |s, _| s.set_credential(Credential::Passphrase),
+                ))
+                .child(choice(
+                    p,
+                    "key-mode",
+                    "Age or SSH key",
+                    !is_passphrase,
+                    enabled,
+                    |s, _| s.set_credential(Credential::Identity),
+                )),
+        );
+    let form = match (s.mode, s.credential) {
+        (Mode::Encrypt, Credential::Passphrase) => row()
+            .w_full()
+            .gap(12.0)
+            .child(field(
+                p,
+                "passphrase",
+                "Passphrase",
+                &s.primary,
+                enabled,
+                |s| &mut s.primary,
+            ))
+            .child(field(
+                p,
+                "confirm",
+                "Confirm passphrase",
+                &s.confirmation,
+                enabled,
+                |s| &mut s.confirmation,
+            )),
+        (Mode::Decrypt, Credential::Passphrase) => {
+            field(p, "passphrase", "Passphrase", &s.primary, enabled, |s| {
+                &mut s.primary
+            })
+        }
+        (Mode::Encrypt, Credential::Identity) => field(
+            p,
+            "recipient",
+            "Public recipients (one key per line)",
+            &s.recipients,
+            enabled,
+            |s| &mut s.recipients,
+        ),
+        (Mode::Decrypt, Credential::Identity) => col()
+            .gap(12.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .child(
+                        ink(
+                            s.identity
+                                .as_deref()
+                                .map(path_label)
+                                .unwrap_or_else(|| "No identity file selected".into()),
+                            BODY,
+                            p.quiet,
+                        )
+                        .wrap_anywhere()
+                        .min_w(0.0)
+                        .grow(1.0),
+                    )
+                    .child(button(
+                        p,
+                        "identity",
+                        "Choose identity…",
+                        false,
+                        enabled,
+                        State::pick_identity,
+                    )),
+            )
+            .child(field(
+                p,
+                "ssh-passphrase",
+                "SSH identity passphrase (if encrypted)",
+                &s.primary,
+                enabled,
+                |s| &mut s.primary,
+            )),
+    };
+    let detail = match (s.mode, s.credential) {
+        (Mode::Encrypt, Credential::Passphrase) => {
+            "Use a strong passphrase you can securely share with the recipient."
+        }
+        (Mode::Decrypt, Credential::Passphrase) => {
+            "Enter the passphrase used to encrypt this file."
+        }
+        (Mode::Encrypt, Credential::Identity) => {
+            "Paste only public age or SSH keys. Your own public key is not added automatically. Include it or you may not be able to decrypt."
+        }
+        (Mode::Decrypt, Credential::Identity) => {
+            "Use an age or OpenSSH identity. Leave the passphrase blank for an unencrypted identity."
+        }
+    };
+    col()
+        .w_full()
+        .padding(15.0)
+        .radius(13.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .gap(12.0)
+        .child(switch)
+        .child(form)
+        .child(ink(detail, BODY, p.quiet).wrap())
+}
+
+fn field(
+    p: &Palette,
+    key: &'static str,
+    label: &'static str,
+    model: &TextEdit,
+    enabled: bool,
+    bind: fn(&mut State) -> &mut TextEdit,
+) -> El {
+    let multiline = key == "recipient";
+    let input = if enabled {
+        let input = text_input(model, BODY);
+        let input = if multiline {
+            input
+        } else {
+            input.single_line()
+        };
+        input
+            .reveal_caret_on_focus(true)
+            .focus_ring(2.0, 2.0, p.accent)
+            .caret(p.accent, p.accent.alpha(0.35))
+            .px(11.0)
+            .py(10.0)
+            .color(p.ink)
+            .on_edit(bind)
+    } else {
+        el()
+    };
+    col()
+        .gap(4.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .child(ink(label, LABEL, p.quiet))
+        .child(
+            input
+                .key(key)
+                .label(label)
+                .disabled(!enabled)
+                .w_full()
+                .h(if multiline { 68.0 } else { 40.0 })
+                .radius(8.0)
+                .fill(p.field)
+                .border(1.0, p.border),
+        )
+}
+
+fn status(s: &State, p: &Palette) -> El {
+    let (badge, detail, color, fraction) = match s.phase {
+        Phase::Idle => (
+            "READY".into(),
+            "Files are processed on this device.".into(),
+            p.quiet,
+            None,
+        ),
+        Phase::Working {
+            position,
+            total,
+            progress,
+            ..
+        } => {
+            let operation = if s.mode == Mode::Encrypt {
+                "ENCRYPTING"
+            } else {
+                "DECRYPTING"
+            };
+            let badge = format!("{operation}  ·  {position}/{total}");
+            let (detail, fraction) = match progress {
+                Progress::Preparing => ("Preparing the age stream…".into(), None),
+                Progress::Saving => ("Finalizing the output…".into(), Some(0.99)),
+                Progress::Streaming { read, total } if read >= total => {
+                    ("Finishing the age stream…".into(), Some(0.99))
+                }
+                Progress::Streaming { read, total } => {
+                    let fraction = (read as f32 / total as f32).min(0.99);
+                    (
+                        format!("{}% of source read", (fraction * 100.0) as u8),
+                        Some(fraction),
+                    )
+                }
+            };
+            (badge, detail, p.accent, fraction)
+        }
+        Phase::Done { saved, failed: 0 } => (
+            "COMPLETE".into(),
+            format!("{saved} saved. Originals unchanged."),
+            p.accent,
+            Some(1.0),
+        ),
+        Phase::Done { saved, failed } => (
+            "NEEDS ATTENTION".into(),
+            format!("{saved} saved, {failed} failed. Review the queue."),
+            p.warning,
+            None,
+        ),
+        Phase::Error(message) => ("NEEDS ATTENTION".into(), message.into(), p.warning, None),
+    };
+    let track = el().w_full().h(5.0).radius(2.5).fill(p.border);
+    let track = if let Some(fraction) = fraction {
+        track.child(el().w_frac(fraction).h_full().radius(2.5).fill(p.accent))
+    } else {
+        track
+    };
+    col()
+        .key("status")
+        .role("status")
+        .label(format!("{badge}. {detail}"))
+        .w_full()
+        .gap(7.0)
+        .child(
+            row()
+                .gap(10.0)
+                .items_center()
+                .justify_between()
+                .child(ink(badge, MICRO, color))
+                .child(ink(detail, BODY, p.quiet)),
+        )
+        .child(track)
+}
+
+fn button(
+    p: &Palette,
+    key: &'static str,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+    on_press: fn(&mut State, &mut Tx),
+) -> El {
+    let node = button_node(p, key, label, selected, enabled);
+    if enabled {
+        node.on_press_tx(on_press)
+    } else {
+        node
+    }
+}
+
+fn choice(
+    p: &Palette,
+    key: &'static str,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+    on_press: fn(&mut State, &mut Tx),
+) -> El {
+    button(p, key, label, selected, enabled, on_press)
+        .role("radio")
+        .checked(selected)
+        .focus_selected(selected)
+}
+
+fn button_node(
+    p: &Palette,
+    key: impl Into<String>,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+) -> El {
+    let fill = if selected {
+        if enabled { p.accent } else { p.surface }
+    } else {
+        p.field
+    };
+    let fg = if selected {
+        if enabled { p.on_accent } else { p.accent }
+    } else if enabled {
+        p.ink
+    } else {
+        p.quiet.alpha(0.66)
+    };
+    let node = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .disabled(!enabled)
+        .h(33.0)
+        .px(13.0)
+        .radius(8.0)
+        .center()
+        .fill(fill)
+        .border(1.0, if selected { p.accent } else { p.border })
+        .child(ink(label, LABEL, fg));
+    if enabled {
+        node.focusable(true)
+            .cursor(Cursor::Pointer)
+            .focus_ring(2.0, 2.0, p.accent)
+            .hover(if selected {
+                p.accent.alpha(0.85)
+            } else {
+                p.border
+            })
+    } else {
+        node
+    }
+}
+
+fn ink(value: impl Into<String>, style: TextStyle, color: Color) -> El {
+    text(value.into()).font(style).color(color)
+}
+
+fn name_or(path: Option<&Path>, fallback: &str) -> String {
+    path.map(display_name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback.into())
+}
+
+fn path_label(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}

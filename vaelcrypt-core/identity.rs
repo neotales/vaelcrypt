@@ -18,12 +18,23 @@ pub enum KeyKind {
 /// Requires a trusted destination directory; files are mode 0600 on Unix.
 /// This operation fails without writing on non-Unix platforms.
 pub fn generate_identity(path: &Path, kind: KeyKind) -> Result<Recipient> {
+    generate_with(path, kind, false)
+}
+
+/// Generates an unencrypted identity like [`generate_identity`], but requires
+/// unnamed staging on Linux. See [`crate::write_new_unnamed_file`] for the
+/// filesystem and publication requirements. No named temporary file is created.
+pub fn generate_identity_unnamed(path: &Path, kind: KeyKind) -> Result<Recipient> {
+    generate_with(path, kind, true)
+}
+
+fn generate_with(path: &Path, kind: KeyKind, require_unnamed: bool) -> Result<Recipient> {
     #[cfg(unix)]
     {
-        use std::io::Write;
+        use std::{fs::File, io::Write};
 
         let mut recipient = None;
-        crate::write_new_file(path, |output| {
+        let write = |output: &mut File| {
             recipient = Some(match kind {
                 KeyKind::Age => {
                     use age::secrecy::ExposeSecret;
@@ -51,12 +62,17 @@ pub fn generate_identity(path: &Path, kind: KeyKind) -> Result<Recipient> {
                 }
             });
             Ok(())
-        })?;
+        };
+        if require_unnamed {
+            crate::write_new_unnamed_file(path, write)?;
+        } else {
+            crate::write_new_file(path, write)?;
+        }
         recipient.ok_or(Error::KeyGeneration)
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, kind);
+        let _ = (path, kind, require_unnamed);
         Err(Error::KeyGenerationUnsupported)
     }
 }

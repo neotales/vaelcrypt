@@ -1,0 +1,529 @@
+//! Queue and worker dispatch. All feedback crosses to Rune as safe text or byte counts.
+
+use crate::adapter::{self, Job, Operation, Progress};
+use rune::{AppHandle, CloseResponse, FileDialogOptions, TextEdit, Tx};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Mode {
+    #[default]
+    Encrypt,
+    Decrypt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Credential {
+    #[default]
+    Passphrase,
+    Identity,
+}
+
+#[derive(Default)]
+pub(crate) enum Phase {
+    #[default]
+    Idle,
+    Working {
+        index: usize,
+        position: usize,
+        total: usize,
+        progress: Progress,
+    },
+    Done {
+        saved: usize,
+        failed: usize,
+    },
+    Error(&'static str),
+}
+
+/// A queue entry stays visible after processing so the user can inspect or remove it.
+pub(crate) struct Entry {
+    pub(crate) id: u64,
+    pub(crate) source: PathBuf,
+    pub(crate) result: Option<Result<(), adapter::Failure>>,
+    pub(crate) destination_override: Option<PathBuf>,
+    pub(crate) saved_to: Option<PathBuf>,
+}
+
+pub(crate) struct State {
+    pub(crate) handle: Option<AppHandle<Self>>,
+    pub(crate) mode: Mode,
+    pub(crate) credential: Credential,
+    pub(crate) queue: Vec<Entry>,
+    pub(crate) output_dir: Option<PathBuf>,
+    pub(crate) identity: Option<PathBuf>,
+    pub(crate) primary: TextEdit,
+    pub(crate) confirmation: TextEdit,
+    pub(crate) recipients: TextEdit,
+    pub(crate) queue_notice: Option<String>,
+    pub(crate) phase: Phase,
+    pub(crate) over: bool,
+    pub(crate) dialog: bool,
+    pub(crate) light: bool,
+    pub(crate) next_id: u64,
+    pub(crate) keys: crate::keys::Keys,
+    pub(crate) close_requested: Arc<AtomicBool>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            handle: None,
+            mode: Mode::default(),
+            credential: Credential::default(),
+            queue: Vec::new(),
+            output_dir: None,
+            identity: None,
+            primary: TextEdit::new("").secure(),
+            confirmation: TextEdit::new("").secure(),
+            recipients: TextEdit::new(""),
+            queue_notice: None,
+            phase: Phase::Idle,
+            over: false,
+            dialog: false,
+            light: false,
+            next_id: 0,
+            keys: crate::keys::Keys::default(),
+            close_requested: Arc::default(),
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn working(&self) -> bool {
+        self.keys.busy || matches!(self.phase, Phase::Working { .. })
+    }
+
+    pub(crate) fn editable(&self) -> bool {
+        !self.working() && !self.dialog
+    }
+
+    /// Finish the current file before closing; the worker will not start another entry.
+    pub(crate) fn request_close(&mut self, _: &mut Tx) -> CloseResponse {
+        if self.working() {
+            self.close_requested.store(true, Ordering::Relaxed);
+            CloseResponse::Defer
+        } else {
+            CloseResponse::Close
+        }
+    }
+
+    pub(crate) fn closing(&self) -> bool {
+        self.close_requested.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn finish_closing(&self, tx: &mut Tx) {
+        if self.closing() {
+            tx.close_window();
+        }
+    }
+
+    pub(crate) fn pending(&self) -> usize {
+        self.queue
+            .iter()
+            .filter(|entry| entry.result != Some(Ok(())))
+            .count()
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: Mode) {
+        if self.editable() && self.mode != mode {
+            self.mode = mode;
+            for entry in &mut self.queue {
+                entry.result = None;
+                entry.destination_override = None;
+                entry.saved_to = None;
+            }
+            self.reset_credential();
+        }
+    }
+
+    pub(crate) fn set_credential(&mut self, credential: Credential) {
+        if self.editable() && self.credential != credential {
+            self.credential = credential;
+            self.reset_credential();
+        }
+    }
+
+    fn reset_credential(&mut self) {
+        self.primary.clear();
+        self.confirmation.clear();
+        self.recipients.clear();
+        self.identity = None;
+        self.phase = Phase::Idle;
+    }
+
+    pub(crate) fn drop_sources(&mut self, paths: &[PathBuf], _: &mut Tx) {
+        self.over = false;
+        if self.editable() {
+            self.add_sources(paths);
+        }
+    }
+
+    /// Add only new paths. No queue editing action calls the worker.
+    pub(crate) fn add_sources(&mut self, paths: &[PathBuf]) {
+        let mut added = 0;
+        let mut duplicate = 0;
+        let mut invalid = 0;
+        for source in paths {
+            if self.queue.iter().any(|entry| entry.source == *source) {
+                duplicate += 1;
+                continue;
+            }
+            if !source.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                invalid += 1;
+                continue;
+            }
+            added += 1;
+            let id = self.next_id;
+            self.next_id += 1;
+            self.queue.push(Entry {
+                id,
+                source: source.clone(),
+                result: None,
+                destination_override: None,
+                saved_to: None,
+            });
+        }
+        self.queue_notice = Some(format!(
+            "{added} added, {duplicate} duplicate, {invalid} unreadable or not a regular file."
+        ));
+        self.summarize_queue();
+    }
+
+    pub(crate) fn remove(&mut self, id: u64) {
+        if self.editable() {
+            self.queue.retain(|entry| entry.id != id);
+            self.queue_notice = None;
+            self.summarize_queue();
+        }
+    }
+
+    pub(crate) fn clear_queue(&mut self, _: &mut Tx) {
+        if self.editable() {
+            self.queue.clear();
+            self.queue_notice = None;
+            self.reset_credential();
+        }
+    }
+
+    pub(crate) fn pick_sources(&mut self, tx: &mut Tx) {
+        if !self.editable() {
+            return;
+        }
+        self.dialog = true;
+        tx.open_files(dialog("Add source files"), |s: &mut Self, result, _| {
+            s.dialog = false;
+            match result {
+                Ok(Some(paths)) => s.add_sources(&paths),
+                Ok(None) => {}
+                Err(_) => {
+                    s.phase = Phase::Error("File chooser unavailable. Try dropping source files.")
+                }
+            }
+        });
+    }
+
+    pub(crate) fn pick_identity(&mut self, tx: &mut Tx) {
+        if !self.editable() {
+            return;
+        }
+        self.dialog = true;
+        tx.open_file(
+            dialog("Choose age or OpenSSH identity file"),
+            |s: &mut Self, result, _| {
+                s.dialog = false;
+                match result {
+                    Ok(Some(path)) => {
+                        s.identity = Some(path);
+                        s.primary.clear();
+                        s.phase = Phase::Idle;
+                    }
+                    Ok(None) => {}
+                    Err(_) => s.phase = Phase::Error("The identity file chooser is unavailable."),
+                }
+            },
+        );
+    }
+
+    pub(crate) fn pick_output_dir(&mut self, tx: &mut Tx) {
+        if !self.editable() {
+            return;
+        }
+        self.dialog = true;
+        tx.open_folder(dialog("Choose output folder"), |s: &mut Self, result, _| {
+            s.dialog = false;
+            match result {
+                Ok(Some(path)) => {
+                    s.output_dir = Some(path);
+                    s.phase = Phase::Idle;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    s.phase =
+                        Phase::Error("Folder chooser unavailable. Use output beside the originals.")
+                }
+            }
+        });
+    }
+
+    pub(crate) fn reset_output_dir(&mut self, _: &mut Tx) {
+        if self.editable() {
+            self.output_dir = None;
+            self.phase = Phase::Idle;
+        }
+    }
+
+    pub(crate) fn destination(&self, entry: &Entry) -> PathBuf {
+        entry
+            .saved_to
+            .as_ref()
+            .or(entry.destination_override.as_ref())
+            .cloned()
+            .unwrap_or_else(|| output_path(&entry.source, self.output_dir.as_deref(), self.mode))
+    }
+
+    /// Choose an exact no-overwrite output path for one pending entry.
+    pub(crate) fn pick_entry_output(&mut self, id: u64, tx: &mut Tx) {
+        if !self.editable() {
+            return;
+        }
+        let Some(entry) = self
+            .queue
+            .iter()
+            .find(|e| e.id == id && e.result != Some(Ok(())))
+        else {
+            return;
+        };
+        let proposed = self.destination(entry);
+        let name = display_name(&proposed);
+        self.dialog = true;
+        tx.save_file(FileDialogOptions {
+            file_name: Some(name),
+            directory: proposed.parent().filter(|p| p.is_absolute()).map(Path::to_path_buf),
+            ..dialog("Choose a new output filename")
+        }, move |s: &mut Self, result, _| {
+            s.dialog = false;
+            match result {
+                Ok(Some(path)) => {
+                    if let Some(entry) = s.queue.iter_mut().find(|e| e.id == id) {
+                        entry.destination_override = Some(path);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => s.phase = Phase::Error("The save dialog is unavailable. Choose a different output folder or remove the conflicting entry."),
+            }
+        });
+    }
+
+    pub(crate) fn start(&mut self, _: &mut Tx) {
+        if !self.editable() || self.pending() == 0 {
+            return;
+        }
+        let Some(operation) = self.prepare_operation() else {
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.primary.clear();
+        self.confirmation.clear();
+        self.over = false;
+        let jobs: Vec<_> = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.result != Some(Ok(())))
+            .map(|(index, entry)| (index, entry.source.clone(), self.destination(entry)))
+            .collect();
+        let total = jobs.len();
+        let close_requested = self.close_requested.clone();
+        self.phase = Phase::Working {
+            index: jobs[0].0,
+            position: 1,
+            total,
+            progress: Progress::Preparing,
+        };
+        if std::thread::Builder::new()
+            .name("age-files".into())
+            .spawn(move || {
+                let mut saved = 0;
+                let mut failed = 0;
+                for (offset, (index, source, destination)) in jobs.into_iter().enumerate() {
+                    if close_requested.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let position = offset + 1;
+                    let mut last = None;
+                    let job = Job {
+                        source,
+                        destination: destination.clone(),
+                        operation: operation.clone(),
+                    };
+                    let result = adapter::run(job, |progress| {
+                        let now = Instant::now();
+                        if matches!(progress, Progress::Streaming { read, total } if read < total)
+                            && last.is_some_and(|then| {
+                                now.duration_since(then) < Duration::from_millis(80)
+                            })
+                        {
+                            return;
+                        }
+                        last = Some(now);
+                        handle.update(move |s, _| {
+                            s.phase = Phase::Working {
+                                index,
+                                position,
+                                total,
+                                progress,
+                            }
+                        });
+                    });
+                    saved += usize::from(result.is_ok());
+                    failed += usize::from(result.is_err());
+                    handle.update(move |s, _| {
+                        if result.is_ok() {
+                            s.queue[index].saved_to = Some(destination);
+                        }
+                        s.queue[index].result = Some(result);
+                    });
+                }
+                handle.update(move |s, tx| {
+                    s.phase = Phase::Done { saved, failed };
+                    s.finish_closing(tx);
+                });
+            })
+            .is_err()
+        {
+            self.phase = Phase::Error("Couldn’t start the file worker.");
+        }
+    }
+
+    fn prepare_operation(&mut self) -> Option<Operation> {
+        let op = match (self.mode, self.credential) {
+            (_, Credential::Passphrase) if self.primary.text.is_empty() => {
+                self.phase = Phase::Error("Enter a passphrase.");
+                return None;
+            }
+            (Mode::Encrypt, Credential::Passphrase) => {
+                if self.primary.text != self.confirmation.text {
+                    self.phase = Phase::Error("Passphrases don’t match.");
+                    self.confirmation.clear();
+                    return None;
+                }
+                Operation::EncryptPassphrase(self.primary.text.as_str().into())
+            }
+            (Mode::Decrypt, Credential::Passphrase) => {
+                Operation::DecryptPassphrase(self.primary.text.as_str().into())
+            }
+            (Mode::Encrypt, Credential::Identity) => {
+                let recipients = self
+                    .recipients
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .take(129)
+                    .map(str::parse)
+                    .collect::<Result<Vec<_>, _>>();
+                let Ok(recipients) = recipients else {
+                    self.phase = Phase::Error(
+                        "Enter an age X25519, SSH Ed25519 or SSH RSA ≥ 2048-bit public key on each line.",
+                    );
+                    return None;
+                };
+                if !(1..=128).contains(&recipients.len()) {
+                    self.phase = Phase::Error("Enter 1–128 public recipients.");
+                    return None;
+                }
+                Operation::EncryptRecipients(recipients)
+            }
+            (Mode::Decrypt, Credential::Identity) => match self.identity.clone() {
+                Some(path) => Operation::DecryptIdentity {
+                    path,
+                    ssh_passphrase: (!self.primary.text.is_empty())
+                        .then(|| self.primary.text.as_str().into()),
+                },
+                None => {
+                    self.phase = Phase::Error("Choose an age or OpenSSH private identity file.");
+                    return None;
+                }
+            },
+        };
+        Some(op)
+    }
+
+    fn summarize_queue(&mut self) {
+        let saved = self
+            .queue
+            .iter()
+            .filter(|entry| entry.result == Some(Ok(())))
+            .count();
+        let failed = self
+            .queue
+            .iter()
+            .filter(|entry| matches!(entry.result, Some(Err(_))))
+            .count();
+        self.phase = if saved + failed > 0 {
+            Phase::Done { saved, failed }
+        } else {
+            Phase::Idle
+        };
+    }
+}
+
+fn dialog(title: &str) -> FileDialogOptions {
+    FileDialogOptions {
+        title: title.into(),
+        ..FileDialogOptions::default()
+    }
+}
+
+fn output_path(source: &Path, folder: Option<&Path>, mode: Mode) -> PathBuf {
+    let name = source.file_name().unwrap_or_else(|| OsStr::new("output"));
+    let name = match mode {
+        Mode::Decrypt
+            if source.extension() == Some(OsStr::new("age"))
+                && source
+                    .file_stem()
+                    .is_some_and(|stem| stem != "." && stem != "..") =>
+        {
+            source.file_stem().expect("checked stem").to_owned()
+        }
+        mode => {
+            let mut name = name.to_owned();
+            name.push(if mode == Mode::Encrypt {
+                ".age"
+            } else {
+                ".decrypted"
+            });
+            name
+        }
+    };
+    folder
+        .or_else(|| source.parent())
+        .unwrap_or_else(|| Path::new("."))
+        .join(name)
+}
+
+/// Show just the basename, stripping characters that can spoof filename layout.
+pub(crate) fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "Selected location".into(),
+        |name| {
+            name.to_string_lossy()
+                .chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+                .collect()
+        },
+    )
+}

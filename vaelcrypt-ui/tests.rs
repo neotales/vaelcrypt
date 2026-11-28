@@ -1,0 +1,332 @@
+use crate::{
+    adapter::{Failure, Progress},
+    model::{Mode, Phase, State},
+    view::render,
+};
+use rune::{
+    CloseResponse, Env, FileDialogKind, Key, KeyEvent, Mods, Runtime,
+    accesskit::{Role, Toggled},
+};
+use std::{fs, path::Path};
+#[cfg(target_os = "linux")]
+use {
+    crate::adapter::{self, Job, Operation},
+    vaelcrypt_core::{self as core, KeyKind},
+};
+
+const TEST_SIZE: (f32, f32) = (700.0, 1000.0);
+
+fn click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).expect("visible control");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.02);
+}
+
+#[test]
+fn drops_and_browse_only_edit_a_visible_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = dir.path().join("one.txt");
+    let two = dir.path().join("two.txt");
+    let three = dir.path().join("three.txt");
+    for path in [&one, &two, &three] {
+        fs::write(path, b"fixture").unwrap();
+    }
+    let mut rt = Runtime::new(
+        State::default(),
+        render,
+        TEST_SIZE,
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    let target = rt.find("source-drop");
+    rt.drop_files(vec![one, two.clone(), dir.path().into()], target);
+    rt.frame(0.02);
+    assert!(matches!(rt.state.phase, Phase::Idle));
+    assert_eq!(rt.state.queue.len(), 2);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    assert!(
+        rt.state
+            .queue_notice
+            .as_deref()
+            .unwrap()
+            .contains("1 unreadable")
+    );
+    assert!(rt.find("entry-0").is_some());
+
+    click(&mut rt, "browse");
+    assert_eq!(
+        rt.file_dialog().map(|(kind, _)| kind),
+        Some(FileDialogKind::Open)
+    );
+    assert!(rt.file_dialog_multiple());
+    rt.resolve_file_dialog_files(Some(vec![two.clone(), three]))
+        .unwrap();
+    rt.frame(0.02);
+    assert_eq!(rt.state.queue.len(), 3);
+    assert!(matches!(rt.state.phase, Phase::Idle));
+
+    click(&mut rt, "remove-0");
+    assert_eq!(rt.state.queue[0].source, two);
+    click(&mut rt, "decrypt-mode");
+    assert!(rt.state.mode == Mode::Decrypt);
+    assert_eq!(rt.state.queue.len(), 2);
+    #[cfg(target_os = "linux")]
+    {
+        click(&mut rt, "start");
+        assert!(matches!(
+            rt.state.phase,
+            Phase::Error("Enter a passphrase.")
+        ));
+    }
+    assert_eq!(rt.state.queue.len(), 2);
+}
+
+#[test]
+fn keyboard_mode_selection_is_exposed_and_close_request_explains_the_wait() {
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    click(&mut rt, "encrypt-mode");
+    rt.key(KeyEvent {
+        key: Key::Right,
+        mods: Mods::default(),
+    });
+    rt.frame(0.02);
+    assert!(rt.state.mode == Mode::Decrypt);
+    let tree = rt.accessibility_tree();
+    let radio = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("decrypt-mode"))
+        .unwrap();
+    assert_eq!(radio.1.role(), Role::RadioButton);
+    assert_eq!(radio.1.toggled(), Some(Toggled::True));
+
+    rt.update(|s, tx| {
+        s.phase = Phase::Working {
+            index: 0,
+            position: 1,
+            total: 2,
+            progress: Progress::Preparing,
+        };
+        assert_eq!(s.request_close(tx), CloseResponse::Defer);
+    });
+    rt.frame(0.02);
+    assert!(rt.state.closing());
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.contains("Remaining files won’t run"))
+    }));
+}
+
+#[test]
+fn pending_output_can_be_renamed_without_removing_a_conflicted_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = dir.path().join("one/report.txt");
+    let two = dir.path().join("two/report.txt");
+    for path in [&one, &two] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fixture").unwrap();
+    }
+    let mut initial = State::default();
+    initial.add_sources(&[one, two]);
+    initial.output_dir = Some("out".into());
+    initial.queue[0].result = Some(Err(Failure::Exists));
+    let mut rt = Runtime::new(initial, render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    click(&mut rt, "output-0");
+    let (kind, options) = rt.file_dialog().expect("per-file Save dialog");
+    assert_eq!(kind, FileDialogKind::Save);
+    assert_eq!(options.file_name.as_deref(), Some("report.txt.age"));
+    rt.resolve_file_dialog(Some("out/report-from-one.age".into()))
+        .unwrap();
+    rt.frame(0.02);
+    assert_eq!(rt.state.queue.len(), 2);
+    assert_eq!(
+        rt.state.destination(&rt.state.queue[0]),
+        Path::new("out/report-from-one.age")
+    );
+    assert_eq!(
+        rt.state.destination(&rt.state.queue[1]),
+        Path::new("out/report.txt.age")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn passphrase_round_trip_and_wrong_credential_leave_originals_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("original.txt");
+    let encrypted = dir.path().join("ciphertext.age");
+    let restored = dir.path().join("restored.txt");
+    let body = vec![b'x'; 144_000];
+    fs::write(&source, &body).unwrap();
+    let phrase = || {
+        format!(
+            "synthetic fixture {}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        )
+        .into()
+    };
+    let mut streamed = false;
+    adapter::run(Job {
+        source: source.clone(), destination: encrypted.clone(), operation: Operation::EncryptPassphrase(phrase()),
+    }, |progress| {
+        streamed |= matches!(progress, Progress::Streaming { read, total } if read == total && total == body.len() as u64);
+    }).unwrap();
+    assert!(streamed);
+    let unlock = |operation| {
+        adapter::run(
+            Job {
+                source: encrypted.clone(),
+                destination: restored.clone(),
+                operation,
+            },
+            |_| {},
+        )
+    };
+    assert_eq!(
+        unlock(Operation::DecryptPassphrase("wrong fixture".into())),
+        Err(Failure::Unlock)
+    );
+    assert!(!restored.exists());
+    unlock(Operation::DecryptPassphrase(phrase())).unwrap();
+    assert_eq!(fs::read(&restored).unwrap(), body);
+    assert_eq!(fs::read(&source).unwrap(), body);
+    assert_eq!(
+        unlock(Operation::DecryptPassphrase(phrase())),
+        Err(Failure::Exists)
+    );
+    assert_eq!(fs::read(&restored).unwrap(), body);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn age_identity_stays_private_and_corrupt_stream_is_never_published() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let identity = dir.path().join("identity.txt");
+    let recipient = adapter::generate_identity(&identity, KeyKind::Age).unwrap();
+    assert_eq!(
+        fs::metadata(&identity).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(recipient.starts_with("age1"));
+    assert_eq!(
+        adapter::public_recipients(&identity).unwrap().trim(),
+        recipient
+    );
+    assert_eq!(
+        adapter::generate_identity(&identity, KeyKind::Age),
+        Err(Failure::Exists)
+    );
+    let source = dir.path().join("message");
+    let encrypted = dir.path().join("message.age");
+    let restored = dir.path().join("restored");
+    let body = vec![b'y'; 144_000];
+    fs::write(&source, &body).unwrap();
+    adapter::run(
+        Job {
+            source,
+            destination: encrypted.clone(),
+            operation: Operation::EncryptRecipients(vec![recipient.parse().unwrap()]),
+        },
+        |_| {},
+    )
+    .unwrap();
+    let decrypt = |destination: &Path| {
+        adapter::run(
+            Job {
+                source: encrypted.clone(),
+                destination: destination.into(),
+                operation: Operation::DecryptIdentity {
+                    path: identity.clone(),
+                    ssh_passphrase: None,
+                },
+            },
+            |_| {},
+        )
+    };
+    decrypt(&restored).unwrap();
+    assert_eq!(fs::read(&restored).unwrap(), body);
+
+    let mut corrupt = fs::read(&encrypted).unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&encrypted, corrupt).unwrap();
+    let corrupt_output = dir.path().join("must-not-exist");
+    assert_eq!(decrypt(&corrupt_output), Err(Failure::Stream));
+    assert!(!corrupt_output.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_decrypts_core_armored_ciphertext_with_locked_ssh_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    let status = std::process::Command::new("ssh-keygen")
+        .arg("-q")
+        .args([
+            "-t",
+            "ed25519",
+            "-a",
+            "4",
+            "-N",
+            "synthetic-test-only",
+            "-f",
+        ])
+        .arg(&locked)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let recipient = adapter::public_recipients(&locked)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let own_key = dir.path().join("own");
+    let own_recipient = core::generate_identity(&own_key, KeyKind::Age).unwrap();
+    let body = b"core armored, desktop unlock";
+    let mut bytes = Vec::new();
+    core::encrypt(
+        &body[..],
+        &mut bytes,
+        core::Encryption::Recipients(&[recipient, own_recipient]),
+        true,
+    )
+    .unwrap();
+    let source = dir.path().join("armored.age");
+    let destination = dir.path().join("restored");
+    fs::write(&source, &bytes).unwrap();
+    let decrypt = |identity, passphrase: Option<&str>, notify: &mut dyn FnMut(Progress)| {
+        adapter::run(
+            Job {
+                source: source.clone(),
+                destination: destination.clone(),
+                operation: Operation::DecryptIdentity {
+                    path: identity,
+                    ssh_passphrase: passphrase.map(Into::into),
+                },
+            },
+            notify,
+        )
+    };
+    assert_eq!(
+        decrypt(locked.clone(), None, &mut |_| {}),
+        Err(Failure::Unlock)
+    );
+    assert!(!destination.exists());
+    let mut final_read = false;
+    decrypt(locked, Some("synthetic-test-only"), &mut |p| {
+        final_read |= matches!(p, Progress::Streaming { read, total } if read == bytes.len() as u64 && read == total);
+    }).unwrap();
+    assert!(final_read);
+    assert_eq!(fs::read(&destination).unwrap(), body);
+    fs::remove_file(&destination).unwrap();
+    decrypt(own_key, None, &mut |_| {}).unwrap();
+    assert_eq!(fs::read(&destination).unwrap(), body);
+}

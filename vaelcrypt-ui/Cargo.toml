@@ -1,0 +1,19 @@
+[package]
+name = "vaelcrypt-ui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "vaelcrypt-ui"
+path = "main.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be", default-features = false, features = ["accessibility", "embedded-fonts", "native-file-dialog", "metal-backend"] }
+vaelcrypt-core = { path = "../vaelcrypt-core" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27"

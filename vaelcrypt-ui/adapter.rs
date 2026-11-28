@@ -1,0 +1,247 @@
+//! Desktop operations delegate crypto, key handling and publication to the core.
+
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+use vaelcrypt_core::{
+    self as core, Callbacks, Credentials, Encryption, Error, Identity, KeyKind, Recipient,
+    SecretString,
+};
+
+/// One file's credential. Intentionally not `Debug`.
+#[derive(Clone)]
+pub(crate) enum Operation {
+    EncryptPassphrase(SecretString),
+    EncryptRecipients(Vec<Recipient>),
+    DecryptPassphrase(SecretString),
+    DecryptIdentity {
+        path: PathBuf,
+        ssh_passphrase: Option<SecretString>,
+    },
+}
+
+/// A single-file job. The destination is explicit and must not exist.
+pub(crate) struct Job {
+    pub(crate) source: PathBuf,
+    pub(crate) destination: PathBuf,
+    pub(crate) operation: Operation,
+}
+
+/// Progress measures source bytes (encoded bytes on decryption).
+#[derive(Clone, Copy)]
+pub(crate) enum Progress {
+    Preparing,
+    Streaming { read: u64, total: u64 },
+    Saving,
+}
+
+/// Non-sensitive errors shown by the desktop instead of underlying diagnostic chains.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Source,
+    Destination,
+    Exists,
+    Identity,
+    SshWorkFactor,
+    WrongMode,
+    Unlock,
+    Stream,
+    PrivateOutputUnsupported,
+    KeyGeneration,
+}
+
+impl Failure {
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Self::Source => "Couldn’t open the source as a regular file.",
+            Self::Destination => "Couldn’t save the output. Check the destination and permissions.",
+            Self::Exists => "Output already exists. Choose a new path with Output… and retry.",
+            Self::Identity => "Choose a supported age or OpenSSH private identity file.",
+            Self::SshWorkFactor => "This OpenSSH key exceeds the 64 bcrypt round limit.",
+            Self::WrongMode => "This age file uses the other unlock method.",
+            Self::Unlock => "Couldn’t unlock the age file. Check the credentials and ciphertext.",
+            Self::Stream => "Couldn’t finish processing the file. No output was saved.",
+            Self::PrivateOutputUnsupported => {
+                "Private output requires Linux and a destination filesystem that supports unnamed temporary files."
+            }
+            Self::KeyGeneration => "Couldn’t generate a private identity. No output was saved.",
+        }
+    }
+}
+
+/// Run on a worker. No destination is published for an incomplete or invalid stream.
+pub(crate) fn run(job: Job, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
+    notify(Progress::Preparing);
+    let file = open_regular(&job.source).map_err(|_| Failure::Source)?;
+    let total = file.metadata().map_err(|_| Failure::Source)?.len();
+    let mut input = Counted {
+        inner: file,
+        read: 0,
+        total,
+        notify: &mut notify,
+    };
+    let identities;
+    let result = match job.operation {
+        Operation::EncryptPassphrase(passphrase) => {
+            core::write_new_ciphertext_file(&job.destination, |output| {
+                core::encrypt(
+                    &mut input,
+                    output,
+                    Encryption::Passphrase(passphrase),
+                    false,
+                )?;
+                (input.notify)(Progress::Saving);
+                Ok(())
+            })
+        }
+        Operation::EncryptRecipients(recipients) => {
+            core::write_new_ciphertext_file(&job.destination, |output| {
+                core::encrypt(
+                    &mut input,
+                    output,
+                    Encryption::Recipients(&recipients),
+                    false,
+                )?;
+                (input.notify)(Progress::Saving);
+                Ok(())
+            })
+        }
+        operation => {
+            if !cfg!(target_os = "linux") {
+                return Err(Failure::PrivateOutputUnsupported);
+            }
+            let mode = match operation {
+                Operation::DecryptPassphrase(passphrase) => Credentials::Passphrase(passphrase),
+                Operation::DecryptIdentity {
+                    path,
+                    ssh_passphrase,
+                } => {
+                    let file = open_regular(&path).map_err(|_| Failure::Identity)?;
+                    identities = Identity::read(file, SshPassphrase(ssh_passphrase))
+                        .map_err(identity_error)?;
+                    Credentials::Identities(&identities)
+                }
+                _ => unreachable!("encryption is handled above"),
+            };
+            core::write_new_unnamed_file(&job.destination, |output| {
+                core::decrypt(&mut input, output, mode)?;
+                (input.notify)(Progress::Saving);
+                Ok(())
+            })
+        }
+    };
+    result.map_err(|error| match error {
+        Error::CredentialMode => Failure::WrongMode,
+        Error::Decrypt(_) => Failure::Unlock,
+        Error::Io(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Failure::Stream
+        }
+        Error::Encrypt(_) => Failure::Stream,
+        other => output_error(other),
+    })
+}
+
+fn output_error(error: Error) -> Failure {
+    match error {
+        Error::OutputExists => Failure::Exists,
+        Error::PrivateOutputUnsupported | Error::KeyGenerationUnsupported => {
+            Failure::PrivateOutputUnsupported
+        }
+        Error::KeyGeneration => Failure::KeyGeneration,
+        _ => Failure::Destination,
+    }
+}
+
+fn identity_error(error: Error) -> Failure {
+    match error {
+        Error::SshWorkFactor => Failure::SshWorkFactor,
+        _ => Failure::Identity,
+    }
+}
+
+/// Reads only the public recipients out of the selected private identity.
+pub(crate) fn public_recipients(path: &Path) -> Result<String, Failure> {
+    let file = open_regular(path).map_err(|_| Failure::Identity)?;
+    let recipients = core::identity_recipients(file).map_err(identity_error)?;
+    if recipients.is_empty() {
+        return Err(Failure::Identity);
+    }
+    Ok(recipients
+        .iter()
+        .map(Recipient::as_str)
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Saves an unencrypted private identity only via unnamed Linux staging.
+pub(crate) fn generate_identity(path: &Path, kind: KeyKind) -> Result<String, Failure> {
+    if !cfg!(target_os = "linux") {
+        return Err(Failure::PrivateOutputUnsupported);
+    }
+    core::generate_identity_unnamed(path, kind)
+        .map(|key| key.as_str().to_owned())
+        .map_err(output_error)
+}
+
+#[derive(Clone)]
+struct SshPassphrase(Option<SecretString>);
+
+impl Callbacks for SshPassphrase {
+    fn display_message(&self, _: &str) {}
+
+    fn confirm(&self, _: &str, _: &str, _: Option<&str>) -> Option<bool> {
+        None
+    }
+
+    fn request_public_string(&self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn request_passphrase(&self, _: &str) -> Option<SecretString> {
+        self.0.clone()
+    }
+}
+
+fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // A path can change after queue intake. Never block opening a FIFO.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+struct Counted<'a, F> {
+    inner: File,
+    read: u64,
+    total: u64,
+    notify: &'a mut F,
+}
+
+impl<F: FnMut(Progress)> Read for Counted<'_, F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        if n != 0 {
+            self.read = self.read.saturating_add(n as u64);
+            (self.notify)(Progress::Streaming {
+                read: self.read,
+                total: self.total,
+            });
+        }
+        Ok(n)
+    }
+}

@@ -37,9 +37,9 @@ pub use age::{Callbacks, NoCallbacks, secrecy::SecretString};
 pub use archive::encrypt_bundle;
 pub use crypto::{
     Credentials, Encryption, Identity, Recipient, RecipientKind, decrypt, encrypt,
-    write_new_ciphertext_file, write_new_file,
+    write_new_ciphertext_file, write_new_file, write_new_unnamed_file,
 };
-pub use identity::{KeyKind, generate_identity, identity_recipients};
+pub use identity::{KeyKind, generate_identity, generate_identity_unnamed, identity_recipients};
 pub use keybook::{Contact, Keybook, Member, PinUpdate};
 pub use remote::{FetchedKeys, RemoteSource, fetch_keys};
 
@@ -53,7 +53,7 @@ pub enum Error {
     /// The requested output already exists, including a symlink.
     #[error("output already exists; nothing was replaced")]
     OutputExists,
-    /// Private filesystem staging is unavailable on this platform.
+    /// The requested private filesystem staging is unavailable.
     #[error("private file output is not available on this platform")]
     PrivateOutputUnsupported,
     /// The input was not a supported public key.
