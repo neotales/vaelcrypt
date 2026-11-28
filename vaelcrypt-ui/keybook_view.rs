@@ -1,0 +1,423 @@
+//! Keybook page in the desktop palette. Only public metadata enters result rows.
+
+use super::{BODY, LABEL, MICRO, Palette, button, button_node, field, ink};
+use crate::{
+    keybook::{Choice, Fingerprint, ForgeReview, GroupAction, Tab},
+    model::State,
+};
+use rune::{El, ScrollSpec, col, row, tok::TextStyle};
+use vaelcrypt_core::{Member, Recipient};
+
+pub(super) fn render(s: &State, p: &Palette) -> El {
+    let book = &s.keybook;
+    let enabled = s.editable();
+    let tabs = [
+        (Tab::Browse, "book-browse", "Browse cache"),
+        (Tab::Import, "book-import", "Import / refresh"),
+        (Tab::Groups, "book-groups", "Manage groups"),
+    ];
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(ink("Public keybook", TextStyle::new(22.0, 650.0), p.ink))
+        .child(
+            ink(
+                "Shared with the CLI. Searching, groups and encryption work offline. Only Fetch preview contacts a forge.",
+                BODY,
+                p.quiet,
+            )
+            .wrap(),
+        )
+        .child(row().gap(8.0).children(tabs.into_iter().map(|(tab, key, label)| {
+            let node = button_node(p, key, label, book.tab == tab, enabled)
+                .role("radio")
+                .checked(book.tab == tab);
+            if enabled {
+                node.on_press(move |s: &mut State| s.choose_keybook_tab(tab))
+            } else {
+                node
+            }
+        })).role("radiogroup").label("Keybook section"))
+        .child(
+            col().w_full().gap(10.0).padding(14.0).radius(13.0).fill(p.surface).border(1.0, p.border)
+                .child(match book.tab {
+                    Tab::Browse => match book.selection_review.as_deref() {
+                        Some(keys) => selection_review(s, p, keys),
+                        None => browse(s, p),
+                    },
+                    Tab::Import => match &book.forge_review {
+                        Some(review) => forge_review(s, p, review),
+                        None => import(s, p),
+                    },
+                    Tab::Groups => groups(s, p),
+                })
+                .children((!book.message.is_empty()).then(|| ink(book.message, BODY, p.quiet).wrap().role("status"))),
+        )
+}
+
+fn browse(s: &State, p: &Palette) -> El {
+    const DISPLAY_LIMIT: usize = 40;
+    let book = &s.keybook;
+    let enabled = s.editable();
+    let search = book.search.text.trim();
+    let insensitive = search.to_ascii_lowercase();
+    let mut results = book
+        .catalog
+        .groups
+        .iter()
+        .filter(|name| name.to_ascii_lowercase().contains(&insensitive))
+        .map(|name| (Choice::Group(name.clone()), &[][..]))
+        .chain(
+            book.catalog
+                .contacts
+                .iter()
+                .filter(|contact| {
+                    contact.name.to_ascii_lowercase().contains(&insensitive)
+                        || contact.fingerprints.iter().any(|key| {
+                            key.kind.contains(&insensitive) || key.digest.contains(search)
+                        })
+                })
+                .map(|contact| {
+                    (
+                        Choice::Contact(contact.name.clone()),
+                        contact.fingerprints.as_slice(),
+                    )
+                }),
+        );
+    let rows: Vec<_> = results
+        .by_ref()
+        .take(DISPLAY_LIMIT)
+        .map(|(choice, fingerprints)| choice_row(s, p, choice, fingerprints))
+        .collect();
+    let empty = rows.is_empty();
+    col()
+        .gap(10.0)
+        .child(
+            row()
+                .gap(10.0)
+                .items_center()
+                .child(field(
+                    p,
+                    "book-search",
+                    "Search names, key types or fingerprints",
+                    &book.search,
+                    enabled,
+                    |s| &mut s.keybook.search,
+                ))
+                .child({
+                    let node = button_node(p, "book-reload", "Reload cache", false, enabled);
+                    if enabled {
+                        node.on_press(State::reload_keybook)
+                    } else {
+                        node
+                    }
+                }),
+        )
+        .child(
+            row()
+                .gap(10.0)
+                .items_center()
+                .child(
+                    ink(
+                        format!("{} checked · includes hidden matches", book.selected.len()),
+                        BODY,
+                        p.quiet,
+                    )
+                    .grow(1.0),
+                )
+                .child(button(
+                    p,
+                    "book-clear",
+                    "Clear checks",
+                    false,
+                    enabled && !book.selected.is_empty(),
+                    |s, _| s.keybook.selected.clear(),
+                ))
+                .children(s.accepts_cached_recipients().then(|| {
+                    button(
+                        p,
+                        "book-review-selection",
+                        "Review selection",
+                        true,
+                        enabled && !book.selected.is_empty(),
+                        State::review_selection,
+                    )
+                })),
+        )
+        .children((!s.accepts_cached_recipients()).then(|| {
+            ink(
+                "To use checked recipients for files, choose Encrypt and Age or SSH key on the queue.",
+                BODY,
+                p.quiet,
+            )
+            .wrap()
+        }))
+        .children(
+            (empty && !book.busy)
+                .then(|| ink("No matching cached contacts or groups.", BODY, p.quiet)),
+        )
+        .children((!empty).then(|| scroll("book-results", col().gap(6.0).children(rows))))
+        .children(results.next().map(|_| {
+            ink(
+                "Showing the first 40 matches. Narrow the search to find more.",
+                BODY,
+                p.quiet,
+            )
+            .wrap()
+        }))
+}
+
+fn choice_row(s: &State, p: &Palette, choice: Choice, fingerprints: &[Fingerprint]) -> El {
+    let (kind, name, detail) = match &choice {
+        Choice::Contact(name) => (
+            "contact",
+            name,
+            format!("{} pinned keys", fingerprints.len()),
+        ),
+        Choice::Group(name) => ("group", name, "Recipient group".into()),
+    };
+    let checked = s.keybook.selected.contains(&choice);
+    let display_name = name.clone();
+    let enabled = s.editable();
+    let toggle = button_node(
+        p,
+        format!("book-{kind}-{name}"),
+        if checked { "Checked" } else { "Check" },
+        checked,
+        enabled,
+    )
+    .role("checkbox")
+    .label(format!("Select {kind} {name}"))
+    .checked(checked);
+    let toggle = if enabled {
+        toggle.on_press(move |s: &mut State| s.toggle_choice(choice.clone()))
+    } else {
+        toggle
+    };
+    row()
+        .w_full()
+        .gap(8.0)
+        .padding(8.0)
+        .radius(8.0)
+        .fill(p.field)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(ink(display_name, LABEL, p.ink).wrap_anywhere())
+                .child(ink(detail, BODY, p.quiet))
+                .children(
+                    fingerprints
+                        .iter()
+                        .take(3)
+                        .map(|key| fingerprint(p, "", key)),
+                )
+                .children((fingerprints.len() > 3).then(|| {
+                    ink("Review selection to see all fingerprints.", BODY, p.quiet).wrap()
+                })),
+        )
+        .child(toggle)
+}
+
+fn selection_review(s: &State, p: &Palette, keys: &[Recipient]) -> El {
+    col()
+        .gap(10.0)
+        .child(ink("REVIEW OFFLINE SELECTION", MICRO, p.accent))
+        .child(
+            ink(
+                format!(
+                    "{} distinct cached public keys. These exact keys will be added alongside any pasted recipients. Your Include my key setting is unchanged.",
+                    keys.len()
+                ),
+                BODY,
+                p.quiet,
+            )
+            .wrap(),
+        )
+        .child(scroll(
+            "book-selection-list",
+            col()
+                .gap(5.0)
+                .children(keys.iter().map(|key| fingerprint(p, "", &key.into()))),
+        ))
+        .child(
+            row()
+                .gap(8.0)
+                .child(button(p, "book-back", "Back", false, s.editable(), State::discard_review))
+                .child(button(
+                    p,
+                    "book-use-selection",
+                    "Use these keys for queue",
+                    true,
+                    s.editable(),
+                    State::use_selection,
+                )),
+        )
+}
+
+fn import(s: &State, p: &Palette) -> El {
+    col()
+        .gap(10.0)
+        .child(ink("FORGE ACCOUNT", MICRO, p.accent))
+        .child(
+            ink(
+                "Use github:name, gitlab:name, codeberg:name or srht:name. Fetch a first import or preview changes to an account already pinned.",
+                BODY,
+                p.quiet,
+            )
+            .wrap(),
+        )
+        .child(field(
+            p,
+            "book-source",
+            "Forge and account name (no URLs or credentials)",
+            &s.keybook.source,
+            s.editable(),
+            |s| &mut s.keybook.source,
+        ))
+        .child(row().child(button(
+            p,
+            "book-fetch",
+            "Fetch preview",
+            true,
+            s.editable(),
+            State::fetch_preview,
+        )))
+}
+
+fn forge_review(s: &State, p: &Palette, review: &ForgeReview) -> El {
+    let update = &review.update;
+    let fetched = update.fetched();
+    let changed = update.changed();
+    let enabled = s.editable();
+    let rows = col()
+        .gap(6.0)
+        .children(fetched.keys().iter().map(|key| {
+            let mark = if update
+                .added()
+                .iter()
+                .any(|added| added.as_str() == key.as_str())
+            {
+                "New · "
+            } else {
+                "Kept · "
+            };
+            fingerprint(p, mark, &key.into())
+        }))
+        .children(
+            update
+                .removed()
+                .iter()
+                .map(|key| fingerprint(p, "Removed · ", &key.into())),
+        )
+        .children(fetched.skipped().iter().map(|(kind, count)| {
+            ink(
+                format!("Skipped {count} unsupported {kind} key(s)."),
+                BODY,
+                p.quiet,
+            )
+            .wrap()
+        }));
+    col()
+        .gap(10.0)
+        .child(ink(
+            format!("Review {}", fetched.source()),
+            LABEL,
+            p.ink,
+        ).wrap_anywhere())
+        .child(ink(if changed {
+            "Verify every proposed fingerprint with the account owner through a separate trusted channel. Every new or kept key can decrypt future files sent to this contact."
+        } else {
+            "The forge keys match the trusted pins. Nothing to save."
+        }, BODY, if changed { p.warning } else { p.quiet }).wrap())
+        .child(scroll("book-forge-preview", rows))
+        .children(changed.then(|| row().child(
+            button(p, "book-verify", "I verified the proposed fingerprints", review.verified, enabled, State::verify_forge_preview)
+                .role("checkbox").checked(review.verified),
+        )))
+        .child(
+            row()
+                .gap(8.0)
+                .child(button(p, "book-discard", "Close preview", false, enabled, State::discard_review))
+                .children(changed.then(|| button(
+                    p,
+                    "book-trust",
+                    "Trust and save these pins",
+                    true,
+                    enabled && review.verified,
+                    State::trust_preview,
+                ))),
+        )
+}
+
+fn groups(s: &State, p: &Palette) -> El {
+    let book = &s.keybook;
+    let enabled = s.editable();
+    col()
+        .gap(10.0)
+        .child(ink("LOCAL RECIPIENT GROUPS", MICRO, p.accent))
+        .child(ink(
+            format!(
+                "{} contacts or groups checked in Browse. Add those members to an existing group, or create a new empty group first.",
+                book.selected.len()
+            ),
+            BODY,
+            p.quiet,
+        ).wrap())
+        .child(field(
+            p,
+            "book-group-name",
+            "Group name",
+            &book.group_name,
+            enabled,
+            |s| &mut s.keybook.group_name,
+        ))
+        .child(row().gap(8.0).children([
+            ("book-group-create", "Create group", GroupAction::Create, enabled),
+            ("book-group-inspect", "Inspect members", GroupAction::Inspect, enabled),
+            ("book-group-add", "Add checked members", GroupAction::AddSelected, enabled && !book.selected.is_empty()),
+        ].into_iter().map(|(id, label, action, enabled)| {
+            let node = button_node(p, id, label, false, enabled);
+            if enabled {
+                node.on_press(move |s: &mut State| s.group_action(action))
+            } else {
+                node
+            }
+        })))
+        .children(book.group_detail.as_ref().map(|(name, members)| {
+            scroll(
+                "book-group-members",
+                col()
+                    .gap(5.0)
+                    .child(ink(format!("{name} · {} direct members", members.len()), LABEL, p.ink).wrap_anywhere())
+                    .children(members.iter().map(|member| match member {
+                        Member::Contact(name) => ink(format!("Contact · {name}"), BODY, p.ink).wrap_anywhere(),
+                        Member::Group(name) => ink(format!("Group · {name}"), BODY, p.ink).wrap_anywhere(),
+                        Member::Key(key) => fingerprint(p, "Key · ", &key.into()),
+                    })),
+            )
+        }))
+}
+
+fn scroll(id: &'static str, content: El) -> El {
+    col()
+        .key(id)
+        .w_full()
+        .max_h(270.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content.w_full())
+}
+
+fn fingerprint(p: &Palette, prefix: &str, key: &Fingerprint) -> El {
+    ink(
+        format!("{prefix}{} {}", key.kind, key.digest),
+        TextStyle::new(12.0, 500.0).mono(),
+        p.ink,
+    )
+    .wrap_anywhere()
+    .selectable(true)
+}

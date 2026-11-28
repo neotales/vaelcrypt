@@ -97,6 +97,7 @@ pub(crate) struct State {
     pub(crate) dialog: bool,
     pub(crate) light: bool,
     pub(crate) next_id: u64,
+    pub(crate) keybook: crate::keybook::KeybookPage,
     pub(crate) keys: crate::keys::Keys,
     pub(crate) close_requested: Arc<AtomicBool>,
     pub(crate) close_prompt: bool,
@@ -123,6 +124,7 @@ impl Default for State {
             dialog: false,
             light: false,
             next_id: 0,
+            keybook: crate::keybook::KeybookPage::default(),
             keys: crate::keys::Keys::default(),
             close_requested: Arc::default(),
             close_prompt: false,
@@ -132,7 +134,7 @@ impl Default for State {
 
 impl State {
     pub(crate) fn working(&self) -> bool {
-        self.keys.busy || matches!(self.phase, Phase::Working { .. })
+        self.keys.busy || self.keybook.busy || matches!(self.phase, Phase::Working { .. })
     }
 
     pub(crate) fn editable(&self) -> bool {
@@ -204,6 +206,8 @@ impl State {
     fn reset_credential(&mut self) {
         self.primary.clear();
         self.confirmation.clear();
+        self.keybook.selected.clear();
+        self.keybook.for_queue.clear();
         self.recipients.clear();
         self.identity = None;
         self.include_sender = true;
@@ -524,12 +528,19 @@ impl State {
                     );
                     return None;
                 };
-                if !(1..=128).contains(&recipients.len()) {
-                    self.phase = Phase::Error("Enter 1–128 public recipients.");
+                if recipients.len() > 128 {
+                    self.phase = Phase::Error("Enter at most 128 public recipients.");
                     return None;
                 }
+                recipients.extend(self.keybook.for_queue.iter().cloned());
                 recipients.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
                 recipients.dedup_by(|left, right| left.as_str() == right.as_str());
+                if !(1..=128).contains(&recipients.len()) {
+                    self.phase = Phase::Error(
+                        "Choose 1–128 distinct public recipients, including pasted and cached keys.",
+                    );
+                    return None;
+                }
                 if self.include_sender {
                     let result = self
                         .sender_settings

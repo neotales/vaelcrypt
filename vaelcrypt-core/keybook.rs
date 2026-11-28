@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, io, path::Path};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -76,6 +76,16 @@ pub struct Keybook {
 }
 
 impl Keybook {
+    /// Opens the shared CLI/desktop keybook in the native per-user data
+    /// directory. Creates a missing directory and database, but performs
+    /// no network access. The data directory must be under the user's control.
+    pub fn for_user() -> Result<Self> {
+        let dirs = directories::ProjectDirs::from("", "", "vaelcrypt")
+            .ok_or_else(|| Error::Io(io::ErrorKind::NotFound.into()))?;
+        fs::create_dir_all(dirs.data_local_dir())?;
+        Self::open(&dirs.data_local_dir().join("keybook.sqlite3"))
+    }
+
     /// Opens or initializes a keybook at `path` (parent directory must exist).
     /// Refuses an existing unrecognized schema without rewriting it.
     /// SQLite waits at most five seconds for a busy database.

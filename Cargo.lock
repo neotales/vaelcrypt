@@ -5267,7 +5267,6 @@ dependencies = [
  "base64 0.22.1",
  "bech32",
  "curve25519-dalek",
- "directories",
  "docopt",
  "rpassword",
  "rusqlite",

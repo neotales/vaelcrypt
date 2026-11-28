@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -323,10 +323,7 @@ fn open_keybook(selected: Option<&Path>) -> Result<Keybook> {
     if let Some(path) = selected {
         return Keybook::open(path);
     }
-    let dirs = directories::ProjectDirs::from("", "", "vaelcrypt")
-        .ok_or_else(|| Error::Io(io::ErrorKind::NotFound.into()))?;
-    fs::create_dir_all(dirs.data_local_dir())?;
-    Keybook::open(&dirs.data_local_dir().join("keybook.sqlite3"))
+    Keybook::for_user()
 }
 
 fn parse_member(value: &str, allow_group: bool) -> Result<Member> {

@@ -25,6 +25,81 @@ fn click(rt: &mut Runtime<State>, key: &str) {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn forge_preview_displays_exact_pin_changes_and_requires_verification() {
+    use crate::keybook::{ForgeReview, Tab};
+    use vaelcrypt_core::{FetchedKeys, Keybook};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("book.sqlite3");
+    let old_key = core::generate_identity(&dir.path().join("old"), KeyKind::SshEd25519).unwrap();
+    let new_key = core::generate_identity(&dir.path().join("new"), KeyKind::SshEd25519).unwrap();
+    let proposal = |key: &core::Recipient| {
+        let fetched =
+            FetchedKeys::parse("gitlab:alice".parse().unwrap(), key.as_str().as_bytes()).unwrap();
+        ForgeReview::prepare(Keybook::open(&db).unwrap(), fetched).unwrap()
+    };
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+    rt.update(|s, _| {
+        s.keybook.open = true;
+        s.keybook.tab = Tab::Import;
+        s.keybook.forge_review = Some(proposal(&old_key));
+    });
+    rt.frame(0.0);
+    let reader = Keybook::open(&db).unwrap();
+    assert!(reader.contacts(None).unwrap().is_empty());
+    assert!(
+        rt.state
+            .keybook
+            .forge_review
+            .take()
+            .unwrap()
+            .apply()
+            .is_err()
+    );
+    assert!(reader.contacts(None).unwrap().is_empty());
+    rt.update(|s, _| s.keybook.forge_review = Some(proposal(&old_key)));
+    rt.frame(0.02);
+    let disabled = |rt: &Runtime<State>| {
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("book-trust"))
+            .unwrap()
+            .1
+            .is_disabled()
+    };
+    assert!(disabled(&rt));
+    click(&mut rt, "book-verify");
+    assert!(!disabled(&rt));
+    assert!(reader.contacts(None).unwrap().is_empty());
+    // A detached Rune runtime has no AppHandle. Deliver the exact staged
+    // command here; the application runs the same command on its worker.
+    rt.state
+        .keybook
+        .forge_review
+        .take()
+        .unwrap()
+        .apply()
+        .unwrap();
+    assert_eq!(
+        reader.contacts(None).unwrap()[0].keys[0].as_str(),
+        old_key.as_str()
+    );
+    rt.update(|s, _| s.keybook.forge_review = Some(proposal(&new_key)));
+    rt.frame(0.02);
+    let tree = format!("{:?}", rt.accessibility_tree());
+    assert!(tree.contains(&format!("Removed · ssh-ed25519 {}", old_key.fingerprint())));
+    assert!(tree.contains(&format!("New · ssh-ed25519 {}", new_key.fingerprint())));
+    assert!(disabled(&rt));
+    click(&mut rt, "book-discard");
+    assert_eq!(
+        reader.contacts(None).unwrap()[0].keys[0].as_str(),
+        old_key.as_str()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn sender_control_reports_missing_or_broken_settings_without_affecting_other_modes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings");

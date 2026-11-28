@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo build --locked -j 2 -p vaelcrypt-ui
+cargo build --locked -j 2 -p vaelcrypt-ui -p vaelcrypt
 target="$(cargo metadata --offline --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 work="$(mktemp -d "$target/desktop-smoke.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -9,6 +9,7 @@ mkdir -m 700 "$work/runtime"
 mkdir "$work/decrypted"
 export XDG_RUNTIME_DIR="$work/runtime"
 export XDG_CONFIG_HOME="$work/config"
+export XDG_DATA_HOME="$work/data"
 mkdir -p "$XDG_CONFIG_HOME/vaelcrypt"
 binary="$target/debug/vaelcrypt-ui"
 printf 'headless fixture\n' > "$work/one.txt"
@@ -16,8 +17,11 @@ printf 'existing output\n' > "$work/two.txt.age"
 printf 'second headless fixture\n' > "$work/two.txt"
 age-keygen -o "$work/identity" 2>/dev/null
 age-keygen -o "$work/sender" 2>/dev/null
+age-keygen -o "$work/bob" 2>/dev/null
 age-keygen -y "$work/sender" > "$XDG_CONFIG_HOME/vaelcrypt/sender-recipient"
 ssh-keygen -q -t ed25519 -a 4 -N synthetic-ssh-fixture -C smoke-fixture -f "$work/ssh-identity"
+"$target/debug/vcrypt" key add --name alice "$(age-keygen -y "$work/identity")"
+"$target/debug/vcrypt" key add --name bob "$(age-keygen -y "$work/bob")"
 python3 - "$work" "$(age-keygen -y "$work/identity")" <<'PY'
 import json, pathlib, sys
 work = pathlib.Path(sys.argv[1])
@@ -67,6 +71,28 @@ fixtures["decrypt-ssh"] = fixtures["decrypt"][:4] + [
     {"t": 2.1, "type": "tap", "key": "start"},
 ]
 fixtures["ssh-entry"] = fixtures["decrypt-ssh"][:7]
+fixtures["keybook"] = [
+    drop,
+    {"t": 0.3, "type": "tap", "key": "key-mode"},
+    {"t": 0.5, "type": "tap", "key": "include-sender"},
+    {"t": 0.7, "type": "tap", "key": "choose-cached"},
+    {"t": 1.3, "type": "tap", "key": "book-search"},
+    {"t": 1.5, "paste": "ALI"},
+    {"t": 1.8, "type": "tap", "key": "book-contact-alice"},
+    {"t": 2.0, "type": "tap", "key": "book-groups"},
+    {"t": 2.2, "type": "tap", "key": "book-group-name"},
+    {"t": 2.4, "paste": "team"},
+    {"t": 2.7, "type": "tap", "key": "book-group-create"},
+    {"t": 3.3, "type": "tap", "key": "book-group-add"},
+    {"t": 3.9, "type": "tap", "key": "book-group-inspect"},
+]
+fixtures["keybook-run"] = fixtures["keybook"][:4] + [
+    {"t": 1.3, "type": "tap", "key": "book-group-team"},
+    {"t": 1.5, "type": "tap", "key": "book-contact-bob"},
+    {"t": 1.7, "type": "tap", "key": "book-review-selection"},
+    {"t": 2.3, "type": "tap", "key": "book-use-selection"},
+    {"t": 2.6, "type": "tap", "key": "start"},
+]
 for name, events in fixtures.items():
     (work / f"{name}.json").write_text(json.dumps(events))
 PY
@@ -101,6 +127,19 @@ if age --decrypt -i "$work/sender" "$work/one.txt.age" >/dev/null 2>&1; then
     exit 1
 fi
 rm "$work/one.txt.age"
+render --script "$work/keybook.json" --frames 270 --realtime --tree "$work/keybook-tree.json"
+test ! -e "$work/one.txt.age"
+"$target/debug/vcrypt" group show team | grep -qx 'alice'
+grep -q 'team.*1 direct members' "$work/keybook-tree.json"
+render --script "$work/keybook-run.json" --frames 216 --realtime --tree "$work/keybook-run-tree.json"
+grep -q '2 confirmed cached keys' "$work/keybook-run-tree.json"
+age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
+age --decrypt -i "$work/bob" "$work/one.txt.age" | cmp "$work/one.txt" -
+if age --decrypt -i "$work/sender" "$work/one.txt.age" >/dev/null 2>&1; then
+    echo "Cached recipient selection must preserve sender opt-out." >&2
+    exit 1
+fi
+rm "$work/one.txt.age"
 render --script "$work/retry.json" --frames 258 --realtime --tree "$work/retry-tree.json"
 age --decrypt -i "$work/identity" "$work/renamed-two.age" | cmp "$work/two.txt" -
 printf 'existing output\n' | cmp "$work/two.txt.age" -
@@ -113,4 +152,4 @@ if grep -q 'AGE-SECRET-KEY-' "$work/key-tree.json"; then
     echo "The headless tree must not contain a private key." >&2
     exit 1
 fi
-printf 'Headless smoke: queue, mixed recipients, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, and key configuration passed.\n'
+printf 'Headless smoke: queue, mixed recipients, offline keybook and groups, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, and key configuration passed.\n'

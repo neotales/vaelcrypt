@@ -10,7 +10,6 @@ path = "main.rs"
 
 [dependencies]
 age = { version = "0.12.1", default-features = false }
-directories = "6"
 docopt = "1"
 rpassword = "7.5"
 serde = { version = "1", features = ["derive"] }

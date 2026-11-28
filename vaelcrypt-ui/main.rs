@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod adapter;
+mod keybook;
 mod keys;
 mod model;
 #[cfg(test)]

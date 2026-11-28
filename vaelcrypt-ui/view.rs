@@ -9,6 +9,9 @@ use rune::{
 };
 use std::path::Path;
 
+#[path = "keybook_view.rs"]
+mod keybook_view;
+
 const MICRO: TextStyle = TextStyle::new(11.0, 600.0).mono().tracking(0.9);
 const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
 const BODY: TextStyle = TextStyle::new(14.0, 400.0);
@@ -100,8 +103,20 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             "keys",
             if s.keys.open { "Back to queue" } else { "Keys" },
             s.keys.open,
-            enabled,
+            enabled && !s.keybook.open,
             State::toggle_keys,
+        ))
+        .child(button(
+            p,
+            "keybook",
+            if s.keybook.open {
+                "Close keybook"
+            } else {
+                "Keybook"
+            },
+            s.keybook.open,
+            enabled,
+            State::toggle_keybook,
         ))
         .child(button(
             p,
@@ -129,6 +144,9 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
         .padding(28.0)
         .gap(13.0)
         .child(header);
+    if s.keybook.open {
+        return window(s, p, page.child(content.child(keybook_view::render(s, p))));
+    }
     if s.keys.open {
         return window(s, p, page.child(content.child(key_tools(s, p))));
     }
@@ -308,19 +326,27 @@ fn window(s: &State, p: &Palette, page: El) -> El {
 }
 
 fn exit_dialog(s: &State, p: &Palette) -> El {
-    let wait = if s.keys.busy {
+    let wait = if s.keybook.busy {
+        "The app will close when the keybook operation finishes."
+    } else if s.keys.busy {
         "The app will close when the key operation finishes."
     } else {
         "The app will close when the current file finishes. Remaining files won’t run."
     };
-    let staging = if s.keys.busy {
+    let staging = if s.keybook.busy {
+        "Force quitting cannot undo any completed keybook change. Read the local keybook after restarting."
+    } else if s.keys.busy {
         "Unpublished private keys have no temporary filename. If a private key was already saved, it remains unencrypted."
     } else if s.mode == Mode::Encrypt {
         "Force quitting may leave a ciphertext temporary file, which may be incomplete. It does not undo saved outputs."
     } else {
         "Unpublished plaintext has no temporary filename. If a decrypted file was already saved, it remains unencrypted."
     };
-    let after = "Check the destination after restarting. Originals are not modified.";
+    let after = if s.keybook.busy {
+        "Queued files won’t run."
+    } else {
+        "Check the destination after restarting. Originals are not modified."
+    };
     el().key("exit-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::BLACK.alpha(0.55))
@@ -679,7 +705,7 @@ fn credentials(s: &State, p: &Palette) -> El {
                 |s| &mut s.recipients,
             ))
             .child(
-                row().child(
+                row().items_center().gap(8.0).child(
                     button(
                         p,
                         "include-sender",
@@ -690,8 +716,16 @@ fn credentials(s: &State, p: &Palette) -> El {
                     )
                     .role("checkbox")
                     .checked(s.include_sender),
-                ),
-            ),
+                ).child(button(p, "choose-cached", "Choose cached…", false, enabled, State::toggle_keybook))
+                    .children((!s.keybook.for_queue.is_empty()).then(|| button(
+                        p, "clear-cached", "Clear cached", false, enabled, State::clear_cached_recipients,
+                    ))),
+            )
+        .children((!s.keybook.for_queue.is_empty()).then(|| ink(
+            format!("{} confirmed cached keys for this batch. They won’t change until you choose again.", s.keybook.for_queue.len()),
+            BODY,
+            p.quiet,
+        ).wrap())),
         (Mode::Decrypt, Credential::Identity) => col()
             .gap(12.0)
             .child(
@@ -738,7 +772,7 @@ fn credentials(s: &State, p: &Palette) -> El {
         }
         (Mode::Encrypt, Credential::Identity) if s.include_sender => s.sender_status.message(),
         (Mode::Encrypt, Credential::Identity) => {
-            "Automatic inclusion is off. Only explicitly entered recipients can decrypt."
+            "Automatic inclusion is off. Only explicitly chosen recipients can decrypt."
         }
         (Mode::Decrypt, Credential::Identity) => {
             "Use an age or OpenSSH identity. Leave the passphrase blank for an unencrypted identity."
