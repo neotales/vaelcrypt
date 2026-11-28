@@ -1,12 +1,11 @@
-use std::io::Read;
-use std::path::Path;
-
-use super::error::ArchiveError;
+#[cfg(test)]
+use {super::error::ArchiveError, std::io::Read, std::path::Path};
 
 #[path = "extract_linux.rs"]
 mod linux;
+pub(super) use linux::Destination;
 
-/// Options for [`extract`].
+/// Options for [`Destination::extract`].
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     /// Maximum number of explicit file and directory entries.
@@ -54,36 +53,13 @@ pub struct ExtractSummary {
     pub bytes: u64,
 }
 
-/// Extract a zstd-compressed tar archive into a **new** destination directory.
-///
-/// This is intentionally a staging operation, not an in-place unpack:
-///
-/// - `dest` must satisfy the ancestor and private-parent guard in [`crate::extract_archive`].
-/// - Entries are written beneath an owner-only staging directory using `openat`/`mkdirat`
-///   with `O_NOFOLLOW`. Files are `0600`, directories `0700`; archive-selected permissions,
-///   ownership, mtime, ACLs, and xattrs are not applied.
-/// - The zstd frame, tar terminator, trailing zero padding, and the underlying reader are all
-///   consumed and checked before the staging directory is published. For an age stream, that
-///   final read is what makes age authenticate its last chunk. No destination is published on
-///   any late failure.
-/// - Publication is `renameat2(RENAME_NOREPLACE)`; an existing destination is never replaced.
-///
-/// The destination filesystem must support `renameat2` with `RENAME_NOREPLACE`.
-///
-/// # Errors
-///
-/// Returns [`ArchiveError::UnsafePath`] for traversal or non-portable names,
-/// [`ArchiveError::UnsupportedEntry`] for links and special files,
-/// [`ArchiveError::OutputExists`] when the destination already exists,
-/// [`ArchiveError::UnsafeDestination`] for a non-private or symlinked destination parent,
-/// [`ArchiveError::LimitExceeded`] when metadata, path, entry, directory, window, trailer, or
-/// payload budgets are exceeded, [`ArchiveError::Malformed`] for tar/zstd truncation or
-/// terminator violations, and [`ArchiveError::Io`] for filesystem or stream failures.
-pub fn extract<R: Read>(
+/// Exercise the raw compressed TAR decoder without going through age.
+#[cfg(test)]
+pub(super) fn extract<R: Read>(
     reader: R,
     dest: &Path,
     options: &ExtractOptions,
     check_deadline: impl Fn() -> Result<(), ArchiveError>,
 ) -> Result<ExtractSummary, ArchiveError> {
-    linux::extract(reader, dest, options, check_deadline)
+    Destination::open(dest)?.extract(reader, options, check_deadline)
 }

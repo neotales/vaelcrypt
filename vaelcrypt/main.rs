@@ -54,10 +54,16 @@ Options:
   Default output adds '.age' on encryption or removes it on decryption.
   'bundle' seals regular files as a flat TAR+Zstandard archive; conventionally
   use an output name ending in '.tar.zst.age'. Decrypt recovers the TAR.ZST.
-  'archive' seals files and folders together as binary .tar.zst.age.
+  'archive' seals files and folders together as binary .tar.zst.age. Save
+  outside selected trees, including paths that alias them through mounts.
   'extract' authenticates and extracts into a new directory (Linux only).
   The destination's parent must be owner-only (mode 0700), with no symlinks
   or group/other-writable ancestors. Shared temporary directories are refused.
+  Extraction writes named plaintext staging. An interruption or cleanup error
+  can leave owner-only .vaelcrypt-stage-* directories containing plaintext.
+  Check the output's parent for leftovers once no extraction is running.
+  The umask must allow mode 0700. Passphrase unlock can use about 512 MiB;
+  the extraction deadline cannot interrupt it.
   Use trusted source and destination directories, and keep bundle inputs
   unchanged during sealing. Age detects ciphertext changes, not who sent it.
   Group members are pinned names, quoted keys, or @group for nested groups.
@@ -140,8 +146,39 @@ fn main() {
             }
             error.exit()
         });
+    let extracting = arguments.cmd_extract;
+    let packing = arguments.cmd_archive;
     if let Err(error) = run(arguments) {
         eprintln!("vcrypt: {error}");
+        let primary = match &error {
+            Error::ArchiveCleanup { primary, .. } => primary.as_ref(),
+            other => other,
+        };
+        if extracting && cfg!(target_os = "linux") {
+            match primary {
+                Error::ArchiveDestinationIo(err) => match err.kind() {
+                    io::ErrorKind::NotFound => eprintln!(
+                        "vcrypt: choose a new output directory name under an existing private parent (mode 0700) with -o."
+                    ),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => eprintln!(
+                        "vcrypt: free space or quota, or choose another private parent with -o."
+                    ),
+                    _ => eprintln!(
+                        "vcrypt: check parent permissions and free space, or choose another private parent with -o."
+                    ),
+                },
+                Error::ArchiveDestination(_) => {
+                    eprintln!("vcrypt: choose a stable private parent with -o; see --help.")
+                }
+                Error::OutputExists => eprintln!("vcrypt: choose an unused output path with -o."),
+                _ => {}
+            }
+            eprintln!(
+                "vcrypt: once no extraction is running, check the requested output's parent for owner-only .vaelcrypt-stage-* leftovers."
+            );
+        } else if packing && matches!(primary, Error::OutputExists) {
+            eprintln!("vcrypt: choose an unused archive output path with -o.");
+        }
         std::process::exit(1);
     }
 }

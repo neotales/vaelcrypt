@@ -104,16 +104,31 @@ pub enum Error {
     /// Archive extraction requires a private local parent under stable ancestors.
     #[error("unsafe archive destination: {0}")]
     ArchiveDestination(&'static str),
+    /// Opening the destination, staging its contents, or publishing it failed.
+    #[error("archive destination or staging I/O failed ({})", .0.kind())]
+    ArchiveDestinationIo(#[source] std::io::Error),
+    /// A new staging directory did not grant full access to its owner.
+    #[error(
+        "staging directory needs owner read, write, and search access; check the umask or creation policy"
+    )]
+    ArchiveDirectoryPermissions,
+    /// Rollback also failed; private plaintext staging may remain.
+    #[error("{primary}; staging cleanup also failed ({})", cleanup.kind())]
+    ArchiveCleanup {
+        /// The error that prevented publication.
+        #[source]
+        primary: Box<Error>,
+        /// The first error during best-effort cleanup.
+        cleanup: std::io::Error,
+    },
     /// The platform or destination does not support atomic archive extraction.
     #[error("archive extraction unavailable: {0}")]
     ArchiveUnsupported(&'static str),
     /// An archive crossed a resource budget.
     #[error("archive limit exceeded: {0}")]
     ArchiveLimit(&'static str),
-    /// Extraction could not finish due to invalid data, late authentication, or I/O.
-    #[error(
-        "could not verify or extract the archive (invalid or incomplete stream, or I/O failure)"
-    )]
+    /// Extraction could not finish due to invalid data, late authentication, or input I/O.
+    #[error("could not verify the archive (invalid or incomplete stream, or input I/O failure)")]
     ArchiveStream,
     /// A trust mutation was requested without a terminal to present the diff.
     #[error("forge import and refresh require an interactive terminal")]

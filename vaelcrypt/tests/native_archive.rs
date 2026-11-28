@@ -30,6 +30,15 @@ fn vcrypt(dir: &Path) -> Command {
 }
 
 #[test]
+fn extract_help_warns_about_named_plaintext_and_safe_recovery() {
+    let help = ok(Command::new(env!("CARGO_BIN_EXE_vcrypt")).arg("--help"));
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("named plaintext staging"));
+    assert!(help.contains("owner-only .vaelcrypt-stage-*"));
+    assert!(help.contains("Check the output's parent for leftovers once no extraction is running"));
+}
+
+#[test]
 fn native_cli_roundtrip_with_age_and_gnu_tar_in_both_directions() {
     let temp = private_dir();
     let dir = temp.path();
@@ -56,8 +65,62 @@ fn native_cli_roundtrip_with_age_and_gnu_tar_in_both_directions() {
     };
     ok(&mut make());
     let native = fs::read(dir.join("native.tar.zst.age")).unwrap();
-    assert!(!make().output().unwrap().status.success());
+    let conflict = make().output().unwrap();
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("unused archive output path with -o")
+    );
     assert_eq!(fs::read(dir.join("native.tar.zst.age")).unwrap(), native);
+
+    let bad_parent = vcrypt(dir)
+        .args([
+            "extract",
+            "--identity",
+            "identity",
+            "-o",
+            "missing/out",
+            "native.tar.zst.age",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_parent.status.success());
+    let message = String::from_utf8_lossy(&bad_parent.stderr);
+    assert!(message.contains("destination or staging I/O failed"));
+    assert!(message.contains("under an existing private parent (mode 0700)"));
+    assert!(!message.contains("could not verify"));
+    assert!(!dir.join("missing").exists());
+
+    let restricted = Command::new("sh")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "umask 0777; exec \"$@\"",
+            "sh",
+            env!("CARGO_BIN_EXE_vcrypt"),
+        ])
+        .args([
+            "extract",
+            "--identity",
+            "identity",
+            "-o",
+            "restricted",
+            "native.tar.zst.age",
+        ])
+        .output()
+        .unwrap();
+    assert!(!restricted.status.success());
+    let message = String::from_utf8_lossy(&restricted.stderr);
+    assert!(message.contains("check the umask or creation policy"));
+    assert!(!message.contains("cleanup also failed"));
+    assert!(message.contains("once no extraction is running"));
+    assert!(!dir.join("restricted").exists());
+    assert!(!fs::read_dir(dir).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".vaelcrypt-stage-")
+    }));
 
     ok(vcrypt(dir).args([
         "extract",

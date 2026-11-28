@@ -134,6 +134,11 @@ fixtures["archive-create"] = fixtures["archive-drop"] + [
     {"t": 1.0, "paste": sys.argv[2]},
     {"t": 1.4, "type": "tap", "key": "start"},
 ]
+fixtures["archive-retry"] = fixtures["archive-create"] + [
+    {"t": 1.9, "type": "tap", "key": "destination"},
+    {"t": 2.2, "type": "file-dialog", "path": str(archive / "retried.tar.zst.age")},
+    {"t": 2.6, "type": "tap", "key": "start"},
+]
 fixtures["archive-extract"] = [
     {"t": 0.1, "type": "tap", "key": "decrypt-mode"},
     {"t": 0.3, "type": "tap", "key": "archive-mode"},
@@ -142,6 +147,12 @@ fixtures["archive-extract"] = [
     {"t": 0.9, "type": "tap", "key": "identity"},
     {"t": 1.1, "type": "file-dialog", "path": str(work / "identity")},
     {"t": 1.5, "type": "tap", "key": "start"},
+]
+fixtures["archive-extract-review"] = fixtures["archive-extract"][:-1]
+fixtures["archive-extract-missing"] = fixtures["archive-extract"][:-1] + [
+    {"t": 1.5, "type": "tap", "key": "output-0"},
+    {"t": 1.8, "type": "file-dialog", "path": str(archive / "missing" / "out")},
+    {"t": 2.1, "type": "tap", "key": "start"},
 ]
 for name, events in fixtures.items():
     (work / f"{name}.json").write_text(json.dumps(events))
@@ -227,6 +238,27 @@ test ! -e "$archive_work/archive.tar.zst.age"
 render --script "$work/archive-create.json" --frames 126 --realtime --tree "$work/archive-create-tree.json"
 test -f "$archive_work/archive.tar.zst.age"
 grep -q '1 saved. Originals unchanged.' "$work/archive-create-tree.json"
+cp "$archive_work/archive.tar.zst.age" "$work/first-archive.age"
+render --script "$work/archive-create.json" --frames 126 --realtime --tree "$work/archive-conflict-tree.json"
+grep -Fq 'Choose a new path with Archive output… and retry.' "$work/archive-conflict-tree.json"
+render --script "$work/archive-retry.json" --frames 210 --realtime --tree "$work/archive-retry-tree.json"
+grep -q '1 saved. Originals unchanged.' "$work/archive-retry-tree.json"
+cmp "$work/first-archive.age" "$archive_work/archive.tar.zst.age"
+"$target/debug/vcrypt" extract -i "$work/identity" -o "$archive_work/retried" "$archive_work/retried.tar.zst.age"
+cmp "$archive_work/extra.txt" "$archive_work/retried/extra.txt"
+render --script "$work/archive-extract-missing.json" --frames 165 --realtime --tree "$work/archive-extract-missing-tree.json"
+grep -Fq 'existing private parent (mode 0700)' "$work/archive-extract-missing-tree.json"
+grep -Fq 'Once no extraction is running, check the shown output' "$work/archive-extract-missing-tree.json"
+if grep -Fq 'Staging cleanup also failed' "$work/archive-extract-missing-tree.json"; then
+    echo 'The missing-parent error falsely claimed rollback failed.' >&2
+    exit 1
+fi
+test ! -e "$archive_work/missing"
+render --script "$work/archive-extract-review.json" --frames 90 --realtime --tree "$work/archive-extract-review-tree.json"
+grep -Fq 'Extract queue' "$work/archive-extract-review-tree.json"
+grep -Fq 'Extraction writes named plaintext staging' "$work/archive-extract-review-tree.json"
+grep -Fq 'An interruption or cleanup error can leave plaintext behind.' "$work/archive-extract-review-tree.json"
+test ! -e "$archive_work/archive-extracted"
 render --script "$work/archive-extract.json" --frames 126 --realtime --tree "$work/archive-extract-tree.json"
 cmp "$archive_work/extra.txt" "$archive_work/archive-extracted/extra.txt"
 cmp "$archive_work/tree/nested/payload" "$archive_work/archive-extracted/tree/nested/payload"

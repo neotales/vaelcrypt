@@ -43,6 +43,7 @@ pub(crate) enum Failure {
     Source,
     Destination,
     Exists,
+    ArchiveExists,
     Identity,
     SshWorkFactor,
     WrongMode,
@@ -53,6 +54,9 @@ pub(crate) enum Failure {
     UnnamedOutputProcfs,
     KeyGeneration,
     ArchiveDestination,
+    ArchiveDestinationIo(io::ErrorKind),
+    ArchiveDirectoryPermissions,
+    ArchiveCleanup(&'static str),
     ArchiveUnsupported,
     ArchiveEntry,
     ArchiveLimit,
@@ -65,6 +69,9 @@ impl Failure {
             Self::Source => "Couldn’t open the source as a regular file.",
             Self::Destination => "Couldn’t save the output. Check the destination and permissions.",
             Self::Exists => "Output already exists. Choose a new path with Output… and retry.",
+            Self::ArchiveExists => {
+                "Output already exists. Choose a new path with Archive output… and retry."
+            }
             Self::Identity => "Choose a supported age or OpenSSH private identity file.",
             Self::SshWorkFactor => "This OpenSSH key exceeds the 64 bcrypt round limit.",
             Self::WrongMode => "This age file uses the other unlock method.",
@@ -83,6 +90,24 @@ impl Failure {
             Self::ArchiveDestination => {
                 "Choose a private, stable extraction parent (mode 0700) or place the archive output outside the selected folders."
             }
+            Self::ArchiveDestinationIo(io::ErrorKind::NotFound) => {
+                "The extraction destination could not be reached. Use Output… to choose a new directory name under an existing private parent (mode 0700)."
+            }
+            Self::ArchiveDestinationIo(io::ErrorKind::PermissionDenied) => {
+                "Permission denied while saving the extraction. Check access to the private parent or use Output… to choose another."
+            }
+            Self::ArchiveDestinationIo(
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded,
+            ) => {
+                "Not enough space or quota to stage the extraction. Free space or use Output… to choose another parent."
+            }
+            Self::ArchiveDestinationIo(_) => {
+                "Couldn’t stage or publish the extraction. Check free space and permissions, or use Output… to choose another private parent."
+            }
+            Self::ArchiveDirectoryPermissions => {
+                "New staging directories need owner read, write, and search access. Restart with an umask that allows mode 0700, or choose another private parent if creation policy differs."
+            }
+            Self::ArchiveCleanup(primary) => primary,
             Self::ArchiveUnsupported => {
                 "Archive extraction requires Linux and a supported local filesystem."
             }
@@ -122,7 +147,10 @@ pub(crate) fn pack(
         Operation::EncryptRecipients(recipients) => Encryption::Recipients(recipients),
         _ => unreachable!("packing requires encryption credentials"),
     };
-    core::create_archive(inputs, destination, mode).map_err(output_error)
+    core::create_archive(inputs, destination, mode).map_err(|error| match error {
+        Error::OutputExists => Failure::ArchiveExists,
+        other => output_error(other),
+    })
 }
 
 fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
@@ -163,7 +191,11 @@ fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<
         }
         operation => {
             if !cfg!(target_os = "linux") {
-                return Err(Failure::PrivateOutputUnsupported);
+                return Err(if unpack {
+                    Failure::ArchiveUnsupported
+                } else {
+                    Failure::PrivateOutputUnsupported
+                });
             }
             let mode = match operation {
                 Operation::DecryptPassphrase(passphrase) => Credentials::Passphrase(passphrase),
@@ -215,6 +247,11 @@ fn output_error(error: Error) -> Failure {
         Error::UnnamedOutputProcfs => Failure::UnnamedOutputProcfs,
         Error::KeyGeneration => Failure::KeyGeneration,
         Error::ArchiveDestination(_) => Failure::ArchiveDestination,
+        Error::ArchiveDestinationIo(error) => Failure::ArchiveDestinationIo(error.kind()),
+        Error::ArchiveDirectoryPermissions => Failure::ArchiveDirectoryPermissions,
+        Error::ArchiveCleanup { primary, .. } => {
+            Failure::ArchiveCleanup(output_error(*primary).message())
+        }
         Error::ArchiveUnsupported(_) => Failure::ArchiveUnsupported,
         Error::ArchiveEntry => Failure::ArchiveEntry,
         Error::ArchiveLimit(_) => Failure::ArchiveLimit,

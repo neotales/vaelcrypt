@@ -49,7 +49,13 @@ pub struct PackSummary {
 /// for symlinks, special files, non-UTF-8 names, or names that are not portable to Windows,
 /// [`ArchiveError::PathConflict`] if two inputs would collide (including case-only collisions),
 /// and [`ArchiveError::Io`] for stream or filesystem failures.
-pub fn pack<W: Write>(writer: W, inputs: &[PathBuf]) -> Result<PackSummary, ArchiveError> {
+/// If `staging` identifies the open ciphertext staging file, reject reading
+/// that inode through a selected input (Unix).
+pub fn pack<W: Write>(
+    writer: W,
+    inputs: &[PathBuf],
+    staging: Option<&fs::Metadata>,
+) -> Result<PackSummary, ArchiveError> {
     if inputs.is_empty() {
         return Err(ArchiveError::NoInputs);
     }
@@ -77,7 +83,7 @@ pub fn pack<W: Write>(writer: W, inputs: &[PathBuf]) -> Result<PackSummary, Arch
                 EntryKind::File,
             )?;
             let file = open_input_file(input)?;
-            append_file(&mut archive, file, &name, &mut summary)?;
+            append_file(&mut archive, file, &name, &mut summary, staging)?;
         } else if metadata.is_dir() {
             #[cfg(unix)]
             let root_fd = open_input_dir(input)?;
@@ -131,7 +137,7 @@ pub fn pack<W: Write>(writer: W, inputs: &[PathBuf]) -> Result<PackSummary, Arch
                     let file = open_tree_file(&root_fd, relative, entry.path())?;
                     #[cfg(not(unix))]
                     let file = open_path_file(entry.path())?;
-                    append_file(&mut archive, file, &archive_name, &mut summary)?;
+                    append_file(&mut archive, file, &archive_name, &mut summary, staging)?;
                 } else {
                     return Err(ArchiveError::UnsupportedInput {
                         path: entry.path().to_path_buf(),
@@ -231,8 +237,16 @@ fn append_file<W: Write>(
     file: File,
     archive_name: &str,
     summary: &mut PackSummary,
+    _staging: Option<&fs::Metadata>,
 ) -> Result<(), ArchiveError> {
     let metadata = file.metadata()?;
+    #[cfg(unix)]
+    if let Some(staging) = _staging {
+        use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) == (staging.dev(), staging.ino()) {
+            return Err(ArchiveError::StagingInInput);
+        }
+    }
     if !metadata.is_file() {
         return Err(ArchiveError::UnsupportedInput {
             path: PathBuf::from(archive_name),

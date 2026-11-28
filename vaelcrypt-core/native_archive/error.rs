@@ -8,6 +8,26 @@ pub enum ArchiveError {
     Io(#[from] io::Error),
 
     #[cfg(target_os = "linux")]
+    #[error("destination I/O error: {0}")]
+    DestinationIo(#[source] io::Error),
+
+    #[cfg(target_os = "linux")]
+    #[error("creation policy denied owner access to staging directory")]
+    DirectoryPermissions,
+
+    #[cfg(target_os = "linux")]
+    #[error("{primary}; staging cleanup failed ({})", cleanup.kind())]
+    Cleanup {
+        #[source]
+        primary: Box<Self>,
+        cleanup: io::Error,
+    },
+
+    #[cfg(unix)]
+    #[error("ciphertext staging file is reachable from an input tree")]
+    StagingInInput,
+
+    #[cfg(target_os = "linux")]
     #[error("unsafe archive path `{path}`: {reason}")]
     UnsafePath { path: String, reason: &'static str },
 
@@ -51,6 +71,10 @@ impl ArchiveError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Io(_) => "io",
+            Self::DestinationIo(_) => "destination_io",
+            Self::DirectoryPermissions => "directory_permissions",
+            Self::Cleanup { .. } => "cleanup",
+            Self::StagingInInput => "staging_in_input",
             Self::UnsafePath { .. } => "unsafe_path",
             Self::UnsupportedInput { .. } => "unsupported_input",
             Self::PathConflict { .. } => "path_conflict",

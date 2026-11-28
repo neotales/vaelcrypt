@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use super::error::ArchiveError;
 use super::extract::{self, ExtractOptions, ExtractSummary};
-use super::pack::pack;
 use tempfile::TempDir;
 
 fn tempdir() -> std::io::Result<TempDir> {
@@ -36,6 +35,28 @@ fn pack_vec(inputs: &[PathBuf]) -> Vec<u8> {
     let mut out = Vec::new();
     pack(&mut out, inputs).unwrap();
     out
+}
+
+fn pack(writer: impl Write, inputs: &[PathBuf]) -> Result<super::pack::PackSummary, ArchiveError> {
+    super::pack::pack(writer, inputs, None)
+}
+
+// Bind mounting is not available to an unprivileged test runner. A hard-link
+// alias exercises the same open-file identity check without modifying mounts.
+#[test]
+fn pack_rejects_an_input_alias_of_the_open_staging_file() {
+    let temp = tempdir().unwrap();
+    let stage = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
+    let source = temp.path().join("tree");
+    fs::create_dir(&source).unwrap();
+    fs::hard_link(stage.path(), source.join("alias")).unwrap();
+    let err = super::pack::pack(
+        std::io::sink(),
+        &[source],
+        Some(&stage.as_file().metadata().unwrap()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ArchiveError::StagingInInput));
 }
 
 fn zstd(bytes: &[u8]) -> Vec<u8> {
@@ -896,6 +917,26 @@ fn public_archive_requires_late_authentication_and_refuses_last_moment_clobber()
     assert!(ciphertext.len() > 512 * 1024);
     let destination = temp.path().join("out");
 
+    struct NoRead;
+    impl Read for NoRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("an invalid destination must be rejected before reading ciphertext")
+        }
+    }
+    let result = extract_archive(
+        NoRead,
+        &temp.path().join("missing/out"),
+        Credentials::Identities(&secrets),
+    );
+    assert!(matches!(result, Err(Error::ArchiveDestinationIo(err))
+        if err.kind() == std::io::ErrorKind::NotFound));
+    fs::write(&destination, b"occupied").unwrap();
+    let result = extract_archive(NoRead, &destination, Credentials::Identities(&secrets));
+    assert!(matches!(result, Err(Error::OutputExists)));
+    assert_eq!(fs::read(&destination).unwrap(), b"occupied");
+    fs::remove_file(&destination).unwrap();
+    assert_eq!(stages(temp.path()).count(), 0);
+
     struct ObserveEof<'a, F>(&'a [u8], Option<F>);
     impl<F: FnOnce()> Read for ObserveEof<'_, F> {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -925,6 +966,29 @@ fn public_archive_requires_late_authentication_and_refuses_last_moment_clobber()
     assert!(matches!(result, Err(Error::ArchiveStream)));
     assert!(!destination.exists());
     assert_eq!(stages(temp.path()).count(), 0);
+
+    // Deliberately move the staging directory as the owning user. Cleanup
+    // must report failure to remove the original name without losing the
+    // authentication failure; no elevated permissions or timing race needed.
+    let moved = temp.path().join("moved-stage");
+    let result = extract_archive(
+        ObserveEof(
+            &corrupt,
+            Some(|| {
+                observe_stage();
+                fs::rename(stages(temp.path()).next().unwrap(), &moved).unwrap();
+            }),
+        ),
+        &destination,
+        Credentials::Identities(&secrets),
+    );
+    assert!(
+        matches!(result, Err(Error::ArchiveCleanup { primary, cleanup })
+        if matches!(*primary, Error::ArchiveStream)
+            && cleanup.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert!(!destination.exists());
+    assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
 
     let result = extract_archive(
         ObserveEof(

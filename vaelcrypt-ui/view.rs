@@ -324,7 +324,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 if s.packing() {
                     "Packs pending files and folders into one binary age archive. Keep sources unchanged and save outside the selected folders."
                 } else if s.archive && cfg!(target_os = "linux") {
-                    "Each archive extracts into a new directory. Choose a private parent (mode 0700) with no symlinks or group/other-writable ancestors. Shared temporary folders are refused."
+                    "Extraction writes named plaintext staging in the shown output’s parent. Use a private parent (mode 0700) with no symlinks or group/other-writable ancestors. An interruption or cleanup error can leave plaintext behind. Check that parent for owner-only .vaelcrypt-stage-* leftovers once no extraction is running."
                 } else if s.archive {
                     "Archive extraction requires Linux."
                 } else if cfg!(target_os = "linux") {
@@ -612,10 +612,9 @@ fn queue(s: &State, p: &Palette) -> El {
         for (index, entry) in s.queue.iter().enumerate() {
             let id = entry.id;
             let name = name_or(Some(&entry.source), "Selected file");
+            let working = matches!(s.phase, Phase::Working { index: active, .. } if active == index || (s.packing() && entry.result != Some(Ok(()))));
             let (detail, color) = match &entry.result {
-                _ if matches!(s.phase, Phase::Working { index: active, .. } if active == index || (s.packing() && entry.result != Some(Ok(())))) => {
-                    ("Working…", p.accent)
-                }
+                _ if working => ("Working…", p.accent),
                 None => ("Queued", p.quiet),
                 Some(Ok(())) => ("Saved", p.accent),
                 Some(Err(error)) => (error.message(), p.warning),
@@ -673,7 +672,16 @@ fn queue(s: &State, p: &Palette) -> El {
                                 )
                                 .wrap_anywhere(),
                             )
-                            .child(ink(detail, TextStyle::new(12.0, 400.0), color).wrap()),
+                            .child(ink(detail, TextStyle::new(12.0, 400.0), color).wrap())
+                            .children((s.archive && !s.packing() && !working
+                                && entry.result.is_some_and(|result| result.is_err())).then(|| {
+                                let text = if matches!(entry.result, Some(Err(crate::adapter::Failure::ArchiveCleanup(_)))) {
+                                    "Staging cleanup also failed. Once no extraction is running, check the shown output’s parent for owner-only .vaelcrypt-stage-* leftovers."
+                                } else {
+                                    "Once no extraction is running, check the shown output’s parent for owner-only .vaelcrypt-stage-* leftovers."
+                                };
+                                ink(text, TextStyle::new(12.0, 400.0), p.warning).wrap()
+                            })),
                     )
                     .children((!s.packing()).then_some(rename))
                     .child(remove),
