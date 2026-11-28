@@ -1,6 +1,6 @@
 //! Desktop theme selection, validation and persistence.
 
-use rune::{Color, TextEdit, Tx};
+use rune::{Color, SelectionStyle, TextEdit, Tx};
 use vaelcrypt_core::appearance::{AppearanceFile, Rgb};
 
 use crate::model::State;
@@ -90,8 +90,8 @@ impl Palette {
                 "Text and accent each need at least 4.5:1 contrast against the background.",
             );
         }
-        // Mix only as far as text/focus colors remain readable. Selection and
-        // hover get the strongest allowed tint; cards and fields use less.
+        // Mix only as far as text/focus colors remain readable. Hover gets
+        // the strongest allowed tint; cards and fields use less.
         let tint = |amount| {
             (1..=amount)
                 .rev()
@@ -133,6 +133,13 @@ impl Palette {
             on_accent,
             warning,
         })
+    }
+
+    /// Use a distinct fill/ink pair even when the hover tint equals the field.
+    pub(crate) fn selection(&self) -> SelectionStyle {
+        SelectionStyle::new(self.accent)
+            .ink(self.on_accent)
+            .inactive(self.accent, Some(self.on_accent))
     }
 }
 

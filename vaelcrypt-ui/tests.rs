@@ -80,6 +80,98 @@ fn appearance_applies_and_restores_only_readable_saved_colors() {
     assert_eq!(state().appearance.palette.bg.hex(), "#0b1413ff");
 }
 
+#[test]
+fn appearance_button_exposes_expansion_and_keyboard_selection_is_painted() {
+    use crate::appearance::Appearance;
+    use rune::accesskit::Action;
+    use rune::render::{KIND_GLYPH, KIND_RECT};
+    use vaelcrypt_core::appearance::{AppearanceFile, Rgb};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop-theme");
+    fs::write(&path, b"custom #000000 #757575 #757575\n").unwrap();
+    let state = State {
+        appearance: Appearance::load(Some(AppearanceFile::at(path))),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    let assert_disclosure = |rt: &Runtime<State>, expanded| {
+        let tree = rt.accessibility_tree();
+        let (_, button) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("theme"))
+            .unwrap();
+        assert_eq!(button.role(), Role::Button);
+        assert_eq!(button.is_expanded(), Some(expanded));
+        assert_eq!(button.toggled(), None);
+        let panel = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("appearance-panel"));
+        if expanded {
+            assert_eq!(button.controls(), &[panel.unwrap().0]);
+        } else {
+            assert!(panel.is_none());
+        }
+    };
+    assert_disclosure(&rt, false);
+    assert!(rt.accessibility_action("theme", Action::Click, None));
+    rt.frame(0.02);
+    assert_disclosure(&rt, true);
+    assert_eq!(rt.state.appearance.palette.field.hex(), "#000000ff");
+    assert_eq!(rt.state.appearance.palette.hover.hex(), "#000000ff");
+    click(&mut rt, "theme-text");
+    let [left, top, width, height] = rt.presented("theme-text").unwrap().0;
+    let in_field = |rect: [f32; 4]| {
+        rect[0] > left + 3.0
+            && rect[0] + rect[2] < left + width
+            && rect[1] > top
+            && rect[1] + rect[3] < top + height
+    };
+    let painted_selection = |rt: &Runtime<State>| {
+        let accent = rt.state.appearance.palette.accent;
+        rt.instances
+            .iter()
+            .find(|quad| {
+                quad.params[1] == KIND_RECT
+                    && in_field(quad.rect)
+                    && quad.rect[2] > 25.0
+                    && [accent.premul(1.0), accent.premul_srgb(1.0)].contains(&quad.fill)
+            })
+            .map(|quad| quad.rect)
+    };
+    assert!(painted_selection(&rt).is_none());
+    rt.key(KeyEvent {
+        key: Key::Command('a'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(0.02);
+    let selection = painted_selection(&rt).expect("Ctrl+A paints a separate highlight");
+    assert_eq!(
+        rt.state
+            .appearance
+            .text
+            .anchor
+            .abs_diff(rt.state.appearance.text.focus),
+        7
+    );
+    assert!(rt.instances.iter().any(|quad| quad.params[1] == KIND_GLYPH
+        && in_field(quad.rect)
+        && quad.rect[0] >= selection[0] - 2.0
+        && quad.rect[0] + quad.rect[2] <= selection[0] + selection[2] + 2.0
+        && quad.fill == [1.0; 4]));
+    assert!(Rgb([117; 3]).contrast(Rgb([0; 3])) >= 4.5);
+    assert!(Rgb([255; 3]).contrast(Rgb([117; 3])) >= 4.5);
+    assert!(rt.accessibility_action("theme", Action::Click, None));
+    rt.frame(0.02);
+    assert_disclosure(&rt, false);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn forge_preview_displays_exact_pin_changes_and_requires_verification() {

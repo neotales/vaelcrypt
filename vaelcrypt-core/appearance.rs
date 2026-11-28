@@ -3,7 +3,7 @@
 use std::{
     fmt, fs,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
@@ -85,11 +85,13 @@ impl AppearanceFile {
     }
 
     /// Selects an explicit preference file; the caller must control its parent.
+    /// Bare filenames use the working directory at the time of load or save.
     pub fn at(path: PathBuf) -> Self {
         Self(path)
     }
 
-    /// Reads at most 128 bytes of text; a missing file returns `None`.
+    /// Reads at most 128 bytes of UTF-8, preserving any trailing LF;
+    /// a missing file returns `None`.
     /// Rejects symlinks and non-regular entries. The caller validates the palette syntax.
     pub fn load(&self) -> io::Result<Option<String>> {
         let file = match crate::config_file::open_setting(&self.0) {
@@ -107,16 +109,27 @@ impl AppearanceFile {
     }
 
     /// Atomically replaces this preference only. Creates a missing parent directory.
-    /// Takes a canonical single line without a newline; failures leave the old file intact.
+    /// Accepts up to 127 UTF-8 bytes with no Unicode control characters, appends
+    /// one LF, and leaves the old file intact on failure.
+    ///
+    /// ```
+    /// use vaelcrypt_core::appearance::AppearanceFile;
+    /// let config = tempfile::tempdir()?;
+    /// let preference = AppearanceFile::at(config.path().join("desktop-theme"));
+    /// preference.save("dark")?;
+    /// assert_eq!(preference.load()?.as_deref(), Some("dark\n"));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     pub fn save(&self, value: &str) -> io::Result<()> {
         if value.len() >= MAX_BYTES || value.chars().any(char::is_control) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let parent = self
-            .0
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = self.0.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]

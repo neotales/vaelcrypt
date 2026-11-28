@@ -92,8 +92,8 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 enabled,
                 State::toggle_appearance,
             )
-            .role("checkbox")
-            .checked(s.appearance.open),
+            .expanded(s.appearance.open)
+            .controls("appearance-panel"),
         );
 
     let page = col()
@@ -359,6 +359,9 @@ fn appearance_panel(s: &State, p: &Palette) -> El {
     let a = &s.appearance;
     let enabled = s.editable();
     col()
+        .key("appearance-panel")
+        .role("group")
+        .label("Appearance settings")
         .w_full()
         .padding(14.0)
         .gap(8.0)
@@ -1107,7 +1110,8 @@ fn field(
     let input = input
         .reveal_caret_on_focus(true)
         .focus_ring(2.0, 2.0, p.accent)
-        .caret(p.accent, p.hover)
+        .caret(p.accent, p.accent)
+        .selection_style(p.selection())
         .px(11.0)
         .py(10.0)
         .color(p.ink);
