@@ -208,6 +208,18 @@ pub(crate) fn pack(
 }
 
 fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
+    if unpack && !cfg!(target_os = "linux") {
+        return Err(Failure::ArchiveUnsupported);
+    }
+    if !unpack
+        && !core::PRIVATE_FILE_OUTPUT_AVAILABLE
+        && matches!(
+            &job.operation,
+            Operation::DecryptPassphrase(_) | Operation::DecryptIdentity { .. }
+        )
+    {
+        return Err(Failure::PrivateOutputUnsupported);
+    }
     notify(Progress::Preparing);
     let file = open_regular(&job.source).map_err(|_| Failure::Source)?;
     let total = file.metadata().map_err(|_| Failure::Source)?.len();
@@ -244,9 +256,6 @@ fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<
             })
         }
         operation => {
-            if unpack && !cfg!(target_os = "linux") {
-                return Err(Failure::ArchiveUnsupported);
-            }
             let mode = match operation {
                 Operation::DecryptPassphrase(passphrase) => Credentials::Passphrase(passphrase),
                 Operation::DecryptIdentity {

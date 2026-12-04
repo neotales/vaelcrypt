@@ -10,7 +10,13 @@ use rune::{
 use std::{fs, path::Path};
 #[cfg(target_os = "linux")]
 use vaelcrypt_core as core;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+))]
 use {
     crate::adapter::{self, Job, Operation},
     vaelcrypt_core::KeyKind,
@@ -804,7 +810,13 @@ fn keyboard_mode_selection_is_exposed_and_close_request_explains_the_wait() {
     assert!(rt.state.closing());
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+))]
 #[test]
 fn confirmed_force_quit_does_not_wait_for_stalled_private_output() {
     use std::{
@@ -866,7 +878,7 @@ fn confirmed_force_quit_does_not_wait_for_stalled_private_output() {
                 text.contains(warning)
                     && if cfg!(windows) {
                         text.contains("named, owner-only")
-                            && text.contains("system or storage failure")
+                            && text.contains("Metadata handles can delay deletion")
                     } else {
                         text.contains("no temporary filename")
                     }
@@ -942,7 +954,13 @@ fn pending_output_can_be_renamed_without_removing_a_conflicted_entry() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+))]
 #[test]
 fn passphrase_round_trip_and_wrong_credential_leave_originals_untouched() {
     let dir = tempfile::tempdir().unwrap();
@@ -991,7 +1009,13 @@ fn passphrase_round_trip_and_wrong_credential_leave_originals_untouched() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+))]
 #[test]
 fn age_identity_stays_private_and_corrupt_stream_is_never_published() {
     #[cfg(unix)]

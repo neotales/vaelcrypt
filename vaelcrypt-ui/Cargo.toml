@@ -8,6 +8,9 @@ publish = false
 name = "vaelcrypt-ui"
 path = "main.rs"
 
+[features]
+experimental-private-output = ["vaelcrypt-core/experimental-private-output"]
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be", default-features = false, features = ["accessibility", "embedded-fonts", "native-file-dialog", "metal-backend"] }
 vaelcrypt-core = { path = "../vaelcrypt-core" }

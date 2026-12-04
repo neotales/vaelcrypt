@@ -9,7 +9,7 @@
 //! [a timing advisory]: https://rustsec.org/advisories/RUSTSEC-2023-0071.html
 //!
 //! ```
-//! # #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+//! # #[cfg(any(target_os = "linux", all(feature = "experimental-private-output", any(target_os = "macos", windows))))]
 //! # fn main() -> vaelcrypt_core::Result<()> {
 //! use std::fs::File;
 //! use vaelcrypt_core::{
@@ -36,7 +36,7 @@
 //! assert_eq!(bytes_read, 15);
 //! # Ok(())
 //! # }
-//! # #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+//! # #[cfg(not(any(target_os = "linux", all(feature = "experimental-private-output", any(target_os = "macos", windows)))))]
 //! # fn main() {}
 //! ```
 
@@ -47,11 +47,14 @@ mod crypto;
 mod identity;
 mod keybook;
 mod native_archive;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "experimental-private-output"))]
 mod private_output_macos;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "experimental-private-output")
+))]
 mod private_output_unix;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "experimental-private-output"))]
 mod private_output_windows;
 mod progress;
 mod remote;
@@ -77,10 +80,16 @@ pub use zip_export::{
     ZipPasswordDelivery, create_encrypted_zip, create_encrypted_zip_with_progress,
 };
 
-/// Whether this build has a private file publication backend. The destination
-/// must still satisfy that backend's filesystem and permission requirements.
-pub const PRIVATE_FILE_OUTPUT_AVAILABLE: bool =
-    cfg!(any(target_os = "linux", target_os = "macos", windows));
+/// Whether this build enables a private file publication backend. macOS and
+/// Windows require the experimental feature until native acceptance; the
+/// destination must still satisfy the backend's filesystem requirements.
+pub const PRIVATE_FILE_OUTPUT_AVAILABLE: bool = cfg!(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+));
 
 /// Failures returned by the shared core. Messages do not echo user input or secrets.
 #[derive(Debug, thiserror::Error)]
@@ -92,8 +101,10 @@ pub enum Error {
     /// The requested output already exists, including a symlink.
     #[error("output already exists; nothing was replaced")]
     OutputExists,
-    /// The requested private filesystem staging is unavailable on this platform.
-    #[error("private file output is not available on this platform")]
+    /// The build does not enable a backend with the requested staging policy.
+    #[error(
+        "private file output is not available for this platform or staging policy in this build"
+    )]
     PrivateOutputUnsupported,
     /// The filesystem does not support the required unlinked file publication.
     #[error("destination filesystem does not support unnamed private file output")]

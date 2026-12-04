@@ -511,14 +511,19 @@ fn check_passphrase(value: &SecretString) -> Result<()> {
 /// It must not change file permissions or duplicate or retain the handle.
 /// See [`write_new_unnamed_file`] for the filesystem requirements on Linux and
 /// macOS. Windows requires local fixed NTFS without reparse points in the
-/// destination path. Its owner-only staging file has a name and is opened
-/// delete-on-close; an OS or storage failure can still leave private residue.
+/// destination path and a trusted directory ACL chain. Its named, owner-only
+/// staging file denies shared data access. Delete-on-close can wait for
+/// compatible metadata handles to close; an OS or storage failure can leave
+/// private residue. Never remove a staging entry while Vaelcrypt is running.
+/// macOS and Windows require the `experimental-private-output` Cargo feature.
+/// Other builds without a backend return [`Error::PrivateOutputUnsupported`]
+/// before invoking `write`; an occupied destination returns [`Error::OutputExists`].
 pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "experimental-private-output"))]
     {
         crate::private_output_windows::publish(path, write)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "experimental-private-output")))]
     {
         write_new_unnamed_file(path, write)
     }
@@ -533,7 +538,8 @@ pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
 /// stable destination directory; directory metadata is not synced. Ancestors
 /// must be root- or user-owned with no symlinks or untrusted write access.
 /// Root-owned sticky ancestors may be traversed but cannot be the output parent.
-/// Windows does not support this stricter variant; it returns an error
+/// macOS requires the `experimental-private-output` Cargo feature. Windows
+/// does not support this stricter variant; it returns an error
 /// without invoking `write`. `write` can write, seek and read back its data but
 /// must not change file permissions or duplicate or retain the handle.
 pub fn write_new_unnamed_file(
@@ -544,11 +550,14 @@ pub fn write_new_unnamed_file(
     {
         publish_unnamed(path, write)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "experimental-private-output"))]
     {
         crate::private_output_macos::publish(path, write)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "experimental-private-output")
+    )))]
     {
         let _ = (path, write);
         Err(Error::PrivateOutputUnsupported)

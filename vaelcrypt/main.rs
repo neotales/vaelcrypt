@@ -115,9 +115,12 @@ Options:
   never uses it. '--no-self' skips auto-inclusion and does not remove explicit keys.
   Prefer dedicated age keys; SSH RSA is intended for offline interoperability.
   'decrypt' and 'key generate' require a trusted destination with private staging:
-  Linux O_TMPFILE and procfs, macOS local APFS without an extended parent ACL,
-  or Windows fixed local NTFS without reparse points. Windows uses a named,
-  owner-only delete-on-close stage; a system failure can leave private residue.
+  Linux O_TMPFILE and procfs; macOS local APFS with ownership enabled and an
+  owner-controlled parent without extended ACLs; or Windows fixed local NTFS
+  with persistent ACLs, hard links, and no reparse points in the path. Windows
+  uses named owner-only staging. Metadata handles can defer its deletion, and
+  a system or storage failure can leave private residue.
+  macOS and Windows private output is experimental and disabled in default builds.
   OpenSSH identities with more than 64 bcrypt rounds are not supported.
   'key generate' writes a new unencrypted private key and prints only the
   shareable public key. 'key public' reprints it from an identity file.

@@ -82,7 +82,13 @@ fn pin_approvals_cannot_be_applied_to_another_keybook() {
     assert_eq!(second.contacts(None).unwrap()[0].keys[0].as_str(), old);
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+)))]
 #[test]
 fn private_output_fails_closed_before_writing_or_prompting() {
     let root = tempfile::tempdir().unwrap();
@@ -100,5 +106,21 @@ fn private_output_fails_closed_before_writing_or_prompting() {
     assert!(
         String::from_utf8_lossy(&result.stderr).contains("private file output is not available")
     );
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unnamed_policy_never_uses_the_named_backend() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("plain");
+    assert!(matches!(
+        vaelcrypt_core::write_new_unnamed_file(&output, |_| panic!("private writer invoked")),
+        Err(Error::PrivateOutputUnsupported)
+    ));
+    assert!(matches!(
+        vaelcrypt_core::generate_identity_unnamed(&output, vaelcrypt_core::KeyKind::Age),
+        Err(Error::PrivateOutputUnsupported)
+    ));
     assert_eq!(root.path().read_dir().unwrap().count(), 0);
 }

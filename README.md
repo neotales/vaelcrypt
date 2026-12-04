@@ -15,7 +15,7 @@ the pinned Rune revision. The first build needs access to crates.io and Rune’s
 Git repository. Cargo resolves the entire workspace, so a CLI-only build or
 install still fetches Rune on a cold cache, but does not compile it. Install
 the CLI with `cargo install --locked --path vaelcrypt` from the root (not `--path .`).
-Automated desktop checks run on Linux. A native window needs a supported GPU
+Automated desktop checks run on Linux. On Linux a native window needs a supported GPU
 backend and a Wayland or X11 session. Native file choosers use the XDG Desktop
 Portal and require a running FileChooser backend.
 
@@ -65,7 +65,9 @@ and for decrypted files. Both clients stage plaintext in an owner-only file
 and publish it without overwrite only on success. There is no weaker fallback:
 
 - **Linux:** the destination filesystem must support `O_TMPFILE`; accessible
-  procfs is required for publication.
+  procfs is required for publication. This is stricter than the former CLI
+  and core named-file staging: those callers now refuse destinations that
+  lack either primitive, with no named fallback.
 - **macOS:** requires local APFS with ownership enabled and descriptor-based
   cloning. The output parent must be owned by you, have no extended ACL, and
   not be writable by others. Vaelcrypt unlinks the empty staging file before
@@ -73,16 +75,33 @@ and publish it without overwrite only on success. There is no weaker fallback:
   before unlinking can leave an empty `.vaelcrypt-empty-*` file. This backend
   needs native verification before being considered supported.
 - **Windows:** requires fixed local NTFS with persistent ACLs and hard links,
-  on a drive-letter path without junctions or other reparse points. The live
-  `.vaelcrypt-private-*` staging name is visible in the directory, but the file
-  is opened exclusively with a protected DACL granting access only to the
-  current user, and checked before any plaintext is written. Publication adds
-  a new link to the completed file without replacing an existing entry. NTFS
-  delete-on-close is intended to remove the staging name on normal exit or
-  process termination; an OS or storage failure can still leave private
-  staging residue. Check the destination after such a failure, and do not
-  remove staging while Vaelcrypt is running. This backend needs native
-  verification before being considered supported.
+  on a drive-letter path without junctions or other reparse points. Directory
+  ownership and DACLs must establish that untrusted users cannot replace path
+  components or write in the destination parent. The `.vaelcrypt-private-*`
+  staging name is visible, but shared data access is denied and the file has a
+  protected current-user-only DACL, checked before writing plaintext. Publication
+  adds a new link to the completed file without replacing an existing entry.
+  NTFS delete-on-close applies to the staging link; compatible metadata
+  handles can delay deletion past normal or forced exit. An OS or storage
+  failure can also leave private residue. Check the destination after an
+  interruption, and do not remove staging while Vaelcrypt is running. This
+  backend needs native verification before being considered supported.
+
+**Release gate:** macOS and Windows private output is disabled by default.
+For synthetic fixtures on native test hosts, explicitly build with
+`--features experimental-private-output`. Do not enable it in release builds
+until the native APFS and NTFS acceptance tests pass and the Windows named
+staging policy is accepted. Encryption and public-key derivation do not
+require this feature.
+
+On Unix the destination is walked without following caller-chosen symlinks.
+Ancestors must be owned by you or root and not writable by group or other
+users. A root-owned sticky directory such as `/tmp` can be an ancestor but
+not the output parent. macOS recognizes the system root aliases for `/etc`,
+`/tmp` and `/var`, and rejects ancestors with ACL grants. These checks do not
+defend against privileged users, same-account manipulation, or untrusted
+filesystem filters and namespaces. Keep the path and its permissions stable
+until publication finishes.
 
 These guarantees do not cover disk encryption, secure deletion, or
 crash-durable publication.

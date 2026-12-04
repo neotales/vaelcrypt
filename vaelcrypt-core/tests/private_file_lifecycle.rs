@@ -1,4 +1,10 @@
-#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+#![cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+))]
 
 use std::{
     fs,

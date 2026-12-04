@@ -307,12 +307,14 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                     "Extraction writes named plaintext staging in the shown output’s parent. Use a private parent (mode 0700) with no symlinks or group/other-writable ancestors. An interruption or cleanup error can leave plaintext behind. Check that parent for owner-only .vaelcrypt-stage-* leftovers once no extraction is running."
                 } else if s.archive {
                     "Archive extraction requires Linux."
-                } else if cfg!(windows) {
-                    "Decryption saves unencrypted files. Windows uses a named, owner-only delete-on-close staging file on local NTFS. A system or storage failure can leave private staging behind."
-                } else if vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
-                    "Decryption saves unencrypted files at the shown output paths. Use a trusted, private folder on a supported filesystem."
-                } else {
+                } else if !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
                     "This build cannot securely save decrypted files."
+                } else if cfg!(windows) {
+                    "Experimental on Windows. Use a trusted folder on local NTFS. Decryption uses a named, owner-only stage. Metadata handles can delay deletion; system or storage failure can leave private staging behind."
+                } else if cfg!(target_os = "macos") {
+                    "Experimental on macOS. Decryption saves unencrypted files. Use a trusted, private folder on supported local APFS."
+                } else {
+                    "Decryption saves unencrypted files at the shown output paths. Use a trusted, private folder on a supported filesystem."
                 },
                 BODY, p.warning,
             ).wrap()))
@@ -509,7 +511,7 @@ fn exit_dialog(s: &State, p: &Palette) -> El {
     let staging = if s.keybook.busy {
         "Force quitting cannot undo any completed keybook change. Read the local keybook after restarting."
     } else if s.keys.busy && cfg!(windows) {
-        "Unpublished private keys use a named, owner-only file marked for deletion when Vaelcrypt exits. A system or storage failure can leave private staging behind. Saved keys remain unencrypted."
+        "Unpublished private keys use a named, owner-only file. Metadata handles can delay deletion; a system or storage failure can leave private staging behind. Saved keys remain unencrypted."
     } else if s.keys.busy {
         "Unpublished private keys have no temporary filename. If a private key was already saved, it remains unencrypted."
     } else if s.mode == Mode::Encrypt {
@@ -517,7 +519,7 @@ fn exit_dialog(s: &State, p: &Palette) -> El {
     } else if s.archive {
         "Force quitting may leave an owner-only plaintext staging directory. Successfully extracted folders are not removed."
     } else if cfg!(windows) {
-        "Unpublished plaintext uses a named, owner-only file marked for deletion when Vaelcrypt exits. A system or storage failure can leave private staging behind. Saved files remain unencrypted."
+        "Unpublished plaintext uses a named, owner-only file. Metadata handles can delay deletion; a system or storage failure can leave private staging behind. Saved files remain unencrypted."
     } else {
         "Unpublished plaintext has no temporary filename. If a decrypted file was already saved, it remains unencrypted."
     };
@@ -642,12 +644,14 @@ fn key_tools(s: &State, p: &Palette) -> El {
         .child(ink("Key management", TextStyle::new(22.0, 650.0), p.ink))
         .child(col().w_full().padding(14.0).gap(10.0).radius(13.0).fill(p.surface).border(1.0, p.border)
             .child(ink("01  /  IDENTITY FILES", MICRO, p.accent))
-            .child(ink(if cfg!(windows) {
-                "Private identities are saved unencrypted. Windows uses a named, owner-only delete-on-close staging file on local NTFS. A system or storage failure can leave private staging behind. Share only public keys."
-            } else if vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
-                "Private identities are saved unencrypted. Choose a trusted, private folder. Share only public keys."
-            } else {
+            .child(ink(if !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
                 "This build cannot securely save new private keys. You can still derive public keys from an identity file."
+            } else if cfg!(windows) {
+                "Experimental on Windows. Private identities are saved unencrypted. Use a trusted folder on local NTFS. Metadata handles can delay deletion of the named, owner-only stage; system or storage failure can leave private staging behind. Share only public keys."
+            } else if cfg!(target_os = "macos") {
+                "Experimental on macOS. Private identities are saved unencrypted. Choose a trusted, private folder on supported local APFS. Share only public keys."
+            } else {
+                "Private identities are saved unencrypted. Choose a trusted, private folder. Share only public keys."
             }, BODY, p.warning).wrap())
             .child(row().gap(8.0).child(generate)
                 .child(button(p, "generate-ssh", "Generate SSH Ed25519…", false, enabled && vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE,

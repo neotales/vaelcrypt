@@ -1,4 +1,7 @@
-#![cfg(unix)]
+#![cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "experimental-private-output")
+))]
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
