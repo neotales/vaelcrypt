@@ -1,5 +1,8 @@
 use std::path::Path;
-use vaelcrypt_core::{Error, Result, ZipPasswordDelivery, create_encrypted_zip_with_progress};
+use vaelcrypt_core::{
+    ARCHIVE_OUTPUT_AVAILABLE, Error, Result, ZipPasswordDelivery,
+    create_encrypted_zip_with_progress,
+};
 
 use super::{Args, encryption_recipients, output_path, terminal_progress};
 
@@ -7,7 +10,7 @@ pub(super) fn run(args: &Args) -> Result<()> {
     if !args.cmd_create {
         return Err(Error::ZipExtractionDisabled);
     }
-    if !cfg!(target_os = "linux") {
+    if !ARCHIVE_OUTPUT_AVAILABLE || (args.flag_show_password && !cfg!(target_os = "linux")) {
         return Err(Error::ZipUnsupported);
     }
     let output = output_path(Path::new("-"), args.flag_output.as_deref(), false)?;

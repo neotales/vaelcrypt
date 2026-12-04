@@ -10,6 +10,7 @@ path = "main.rs"
 
 [features]
 experimental-private-output = ["vaelcrypt-core/experimental-private-output"]
+experimental-archive-output = ["vaelcrypt-core/experimental-archive-output"]
 
 [dependencies]
 age = { version = "0.12.1", default-features = false }

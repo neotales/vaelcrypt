@@ -193,18 +193,29 @@ impl State {
         self.close_requested.load(Ordering::Relaxed)
     }
 
-    /// Settle a deferred close once work ends, without discarding cleanup warnings.
+    /// Settle a deferred close once work ends, leaving warnings visible for review.
     pub(crate) fn finish_closing(&mut self, tx: &mut Tx) {
         let requested = self.close_requested.swap(false, Ordering::Relaxed);
         self.close_prompt = false;
         if !requested {
             return;
         }
-        if self.cleanup_parents.is_empty() {
+        if self.cleanup_parents.is_empty() && !self.has_durability_warning() {
             tx.close_window();
         } else {
             tx.scroll_to_y("vaelcrypt", 0.0);
         }
+    }
+
+    /// Whether any saved tree has unconfirmed durability.
+    pub(crate) fn has_durability_warning(&self) -> bool {
+        self.queue.iter().any(|entry| {
+            matches!(
+                entry.result,
+                Some(Err(adapter::Failure::ArchivePublishedNotSynced
+                    | adapter::Failure::ZipPublishedNotSynced))
+            )
+        })
     }
 
     pub(crate) fn pending(&self) -> usize {
@@ -233,7 +244,8 @@ impl State {
 
     /// Opt into recipient-only ZIP creation, never ZIP extraction.
     pub(crate) fn toggle_zip_export(&mut self, _: &mut Tx) {
-        if cfg!(target_os = "linux") && self.editable() && self.mode == Mode::Encrypt {
+        if vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE && self.editable() && self.mode == Mode::Encrypt
+        {
             self.zip_export = !self.zip_export;
             self.archive = false;
             if self.zip_export {
@@ -610,7 +622,7 @@ impl State {
             || self.pending() == 0
             || (self.mode == Mode::Decrypt
                 && if self.archive {
-                    !cfg!(target_os = "linux")
+                    !vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE
                 } else {
                     !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE
                 })
@@ -716,7 +728,8 @@ impl State {
         self.finish_closing(tx);
     }
 
-    /// Keep extraction cleanup locations independent of queue edits and retries.
+    /// Record committed outputs so they cannot be resubmitted by a normal queue
+    /// retry, and keep tree cleanup locations independent of queue edits.
     pub(crate) fn record_result(
         &mut self,
         indices: Vec<usize>,
@@ -877,7 +890,9 @@ impl State {
 fn is_published(result: Result<(), adapter::Failure>) -> bool {
     matches!(
         result,
-        Ok(()) | Err(adapter::Failure::ZipPublishedNotSynced)
+        Ok(())
+            | Err(adapter::Failure::ZipPublishedNotSynced
+                | adapter::Failure::ArchivePublishedNotSynced)
     )
 }
 

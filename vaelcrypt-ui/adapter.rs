@@ -64,6 +64,7 @@ pub(crate) enum Failure {
     ArchiveEntry,
     ArchiveLimit,
     ArchiveStream,
+    ArchivePublishedNotSynced,
     ZipInput,
     ZipDestination,
     ZipUnsupported,
@@ -126,7 +127,7 @@ impl Failure {
             }
             Self::ArchiveCleanup(primary) => primary,
             Self::ArchiveUnsupported => {
-                "Archive extraction requires Linux and a supported local filesystem."
+                "Archive extraction is unavailable in this build or on this filesystem."
             }
             Self::ArchiveEntry => {
                 "The archive has an unsupported item, unsafe name, link, or duplicate path."
@@ -137,16 +138,21 @@ impl Failure {
             Self::ArchiveStream => {
                 "Couldn’t verify or extract the binary age archive. No output was published."
             }
+            Self::ArchivePublishedNotSynced => {
+                "Archive published, but durability is unconfirmed. Verify the shown output; do not retry."
+            }
             Self::ZipInput => {
                 "ZIP needs stable regular files with distinct portable names. Remove folders, links, and conflicting or unsupported names."
             }
             Self::ZipDestination => {
-                "Choose a new ZIP bundle directory under a trusted owner-controlled parent with no symlinks."
+                "Choose a new portable ZIP bundle name under a private parent with stable, link-free ancestors."
             }
-            Self::ZipUnsupported => "Encrypted ZIP creation requires Linux.",
+            Self::ZipUnsupported => {
+                "Encrypted ZIP creation is unavailable in this build or on this filesystem."
+            }
             Self::ZipFailed => "Couldn’t create the ZIP bundle. No output was published.",
             Self::ZipPublishedNotSynced => {
-                "ZIP bundle was published but may not survive a crash. Check the shown output before retrying."
+                "ZIP bundle published, but durability is unconfirmed. Verify the shown output; do not retry."
             }
         }
     }
@@ -159,6 +165,9 @@ pub(crate) fn pack_zip(
     operation: Operation,
     mut notify: impl FnMut(Progress),
 ) -> Result<(), Failure> {
+    if !core::ARCHIVE_OUTPUT_AVAILABLE {
+        return Err(Failure::ZipUnsupported);
+    }
     notify(Progress::Preparing);
     let Operation::EncryptRecipients(recipients) = operation else {
         return Err(Failure::ZipFailed);
@@ -168,14 +177,23 @@ pub(crate) fn pack_zip(
         destination,
         core::ZipPasswordDelivery::Recipients(&recipients),
     )
-    .map_err(|error| match error {
+    .map_err(zip_error)
+}
+
+fn zip_error(error: Error) -> Failure {
+    match error {
         Error::OutputExists => Failure::ArchiveExists,
         Error::ZipInput => Failure::ZipInput,
-        Error::ZipDestination | Error::ArchiveDirectoryPermissions => Failure::ZipDestination,
-        Error::ZipUnsupported => Failure::ZipUnsupported,
+        Error::ZipDestination
+        | Error::ArchiveDirectoryPermissions
+        | Error::ArchiveDestination(_) => Failure::ZipDestination,
+        Error::ZipUnsupported | Error::ArchiveUnsupported(_) => Failure::ZipUnsupported,
         Error::ZipPublishedNotSynced => Failure::ZipPublishedNotSynced,
+        Error::ArchiveCleanup { primary, .. } => {
+            Failure::ArchiveCleanup(zip_error(*primary).message())
+        }
         _ => Failure::ZipFailed,
-    })
+    }
 }
 
 /// Run on a worker. No destination is published for an incomplete or invalid stream.
@@ -208,7 +226,7 @@ pub(crate) fn pack(
 }
 
 fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
-    if unpack && !cfg!(target_os = "linux") {
+    if unpack && !core::ARCHIVE_OUTPUT_AVAILABLE {
         return Err(Failure::ArchiveUnsupported);
     }
     if !unpack
@@ -318,6 +336,7 @@ fn output_error(error: Error) -> Failure {
         Error::ArchiveEntry => Failure::ArchiveEntry,
         Error::ArchiveLimit(_) => Failure::ArchiveLimit,
         Error::ArchiveStream => Failure::ArchiveStream,
+        Error::ArchivePublishedNotSynced => Failure::ArchivePublishedNotSynced,
         _ => Failure::Destination,
     }
 }

@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use age::secrecy::ExposeSecret;
 use serde::Deserialize;
 use vaelcrypt_core::{
-    Callbacks, Credentials, Encryption, Error, Identity, KeyKind, Keybook, Member, PinUpdate,
-    Recipient, Result, SecretString, SenderSettings, create_archive_with_progress,
-    decrypt_with_progress, encrypt_bundle_with_progress, encrypt_with_progress,
-    extract_archive_with_progress, fetch_keys, generate_identity, identity_recipients,
-    write_new_ciphertext_file, write_new_file,
+    ARCHIVE_OUTPUT_AVAILABLE, Callbacks, Credentials, Encryption, Error, Identity, KeyKind,
+    Keybook, Member, PinUpdate, Recipient, Result, SecretString, SenderSettings,
+    create_archive_with_progress, decrypt_with_progress, encrypt_bundle_with_progress,
+    encrypt_with_progress, extract_archive_with_progress, fetch_keys, generate_identity,
+    identity_recipients, write_new_ciphertext_file, write_new_file,
 };
 
 mod terminal_progress;
@@ -90,19 +90,24 @@ Options:
   use an output name ending in '.tar.zst.age'. Decrypt recovers the TAR.ZST.
   'archive' seals files and folders together as binary .tar.zst.age. Save
   outside selected trees, including paths that alias them through mounts.
-  'zip create' (Linux) publishes a new directory with archive.zip and an
+  'zip create' publishes a new directory with archive.zip and an
   age-encrypted password.age. ZIP metadata is visible and not authenticated
   by the ZIP; the envelope digest is not sender authentication. ZIP extraction
   is disabled. ZIP has a weak password KDF; Vaelcrypt uses a generated random
-  password. Prefer 'archive' unless a ZIP reader is required. Use --show-password
+  password. Prefer 'archive' unless a ZIP reader is required. On Linux, use --show-password
   only on a private, unrecorded terminal: it omits password.age.
-  'extract' authenticates and extracts into a new directory (Linux only).
-  The destination's parent must be owner-only (mode 0700), with no symlinks
-  or group/other-writable ancestors. Shared temporary directories are refused.
+  'extract' authenticates and extracts into a new directory. Like 'zip create',
+  it requires a new portable name under a private parent with stable, link-free
+  ancestry on a supported local filesystem. On Linux use mode 0700; writable
+  ancestors such as /tmp are refused. The umask must allow mode 0700.
+  macOS and Windows require the experimental-archive-output feature (ZIP
+  recipient delivery only). Windows does not confirm directory durability.
   Extraction writes named plaintext staging. An interruption or cleanup error
-  can leave owner-only .vaelcrypt-stage-* directories containing plaintext.
-  Check the output's parent for leftovers once no extraction is running.
-  The umask must allow mode 0700. Passphrase unlock can use about 512 MiB;
+  can leave owner-only .vaelcrypt-stage-* directories on Linux (short names on
+  macOS and Windows). Check the output's parent for leftovers once no extraction is running.
+  Interrupted ZIP exports can also leave private staging with ZIP metadata.
+  A published-but-unsynced warning exits successfully: verify the shown
+  destination and do not retry. Passphrase unlock can use about 512 MiB;
   the extraction deadline cannot interrupt it.
   Use trusted source and destination directories, and keep bundle inputs
   unchanged during sealing. Age detects ciphertext changes, not who sent it.
@@ -307,7 +312,23 @@ fn main() {
     let extracting = arguments.cmd_extract && !arguments.cmd_zip;
     let packing = arguments.cmd_archive;
     if let Err(error) = run(arguments) {
+        if matches!(
+            error,
+            Error::ArchivePublishedNotSynced | Error::ZipPublishedNotSynced
+        ) {
+            // The destination has committed. Do not turn a durability warning
+            // into a failure that a caller may automatically retry.
+            style.report(format_args!("warning: {error}"));
+            return;
+        }
         style.report(format_args!("{error}"));
+        if matches!(error, Error::ArchiveCleanup { .. })
+            && !(extracting && cfg!(target_os = "linux"))
+        {
+            style.report(format_args!(
+                "private staging may remain; check the requested output's parent once no job is running."
+            ));
+        }
         let primary = match &error {
             Error::ArchiveCleanup { primary, .. } => primary.as_ref(),
             other => other,
@@ -356,9 +377,9 @@ fn run(args: Args) -> Result<()> {
         });
     }
     if args.cmd_extract {
-        if !cfg!(target_os = "linux") {
+        if !ARCHIVE_OUTPUT_AVAILABLE {
             return Err(Error::ArchiveUnsupported(
-                "secure directory extraction requires Linux",
+                "directory extraction is disabled in this build",
             ));
         }
         let input = args.arg_input.as_deref().ok_or_else(invalid_input)?;

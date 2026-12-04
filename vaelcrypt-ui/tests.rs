@@ -553,7 +553,7 @@ fn keep_waiting_leaves_the_window_open_on_a_new_cleanup_warning() {
     assert!(rt.find("exit-confirm").is_none());
     let tree = format!("{:?}", rt.accessibility_tree());
     assert!(tree.contains("Staging cleanup also failed"));
-    assert!(tree.contains("Original extraction parent:"));
+    assert!(tree.contains("Original output parent:"));
     assert!(tree.contains(original_parent.to_str().unwrap()));
 
     click(&mut rt, "cleanup-ack-0");
@@ -563,6 +563,123 @@ fn keep_waiting_leaves_the_window_open_on_a_new_cleanup_warning() {
         "acknowledgment must not resume closing"
     );
     rt.update(|s, tx| assert_eq!(s.request_close(tx), CloseResponse::Close));
+}
+
+#[test]
+fn published_with_unknown_durability_is_saved_not_retryable_in_the_queue() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("archive.tar.zst.age");
+    fs::write(&input, b"synthetic fixture").unwrap();
+    for failure in [
+        Failure::ArchivePublishedNotSynced,
+        Failure::ZipPublishedNotSynced,
+    ] {
+        let destination = temp.path().join("published");
+        let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+        rt.update(|s, tx| {
+            s.add_sources(std::slice::from_ref(&input));
+            s.phase = Phase::Working {
+                index: 0,
+                position: 1,
+                total: 1,
+                progress: Progress::Saving,
+            };
+            assert_eq!(s.request_close(tx), CloseResponse::Defer);
+            s.record_result(vec![0], destination.clone(), Err(failure));
+            s.finish_batch(1, 0, tx);
+        });
+        rt.frame(0.02);
+        assert_eq!(rt.shell_request, None);
+        assert!(!rt.state.closing());
+        assert_eq!(rt.state.pending(), 0);
+        assert_eq!(rt.state.destination(&rt.state.queue[0]), destination);
+        let tree = format!("{:?}", rt.accessibility_tree());
+        assert!(tree.contains("SAVED WITH WARNING"));
+        assert!(tree.contains("do not retry"));
+    }
+}
+
+#[cfg(all(
+    any(target_os = "macos", windows),
+    not(feature = "experimental-archive-output")
+))]
+#[test]
+fn default_desktop_tree_adapter_refuses_before_source_or_progress() {
+    use crate::adapter::{self, Job, Operation};
+
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path().join("out");
+    assert_eq!(
+        adapter::unpack(
+            Job {
+                source: temp.path().join("missing.age"),
+                destination: out.clone(),
+                operation: Operation::DecryptPassphrase("unused fixture".into()),
+            },
+            |_| panic!("disabled extraction reported progress"),
+        ),
+        Err(Failure::ArchiveUnsupported)
+    );
+    assert_eq!(
+        adapter::pack_zip(&[], &out, Operation::EncryptRecipients(vec![]), |_| {
+            panic!("disabled ZIP export reported progress")
+        }),
+        Err(Failure::ZipUnsupported)
+    );
+    assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+}
+
+#[cfg(all(
+    any(target_os = "macos", windows),
+    feature = "experimental-archive-output"
+))]
+#[test]
+fn native_desktop_tree_worker_publishes_both_kinds_of_directory() {
+    use crate::adapter::{self, Job, Operation};
+    use age::secrecy::ExposeSecret;
+
+    let root = std::env::var_os("VAELCRYPT_TEST_PRIVATE_ROOT").expect("configure a native fixture");
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.prefix("native-").tempdir_in(root).unwrap();
+    let key = age::x25519::Identity::generate();
+    let identity = dir.path().join("identity");
+    fs::write(&identity, key.to_string().expose_secret()).unwrap();
+    let mode = Operation::EncryptRecipients(vec![key.to_public().to_string().parse().unwrap()]);
+    let input = dir.path().join("file.txt");
+    let bytes = b"native desktop archive fixture";
+    fs::write(&input, bytes).unwrap();
+    let inputs = std::slice::from_ref(&input);
+    let archive = dir.path().join("archive.age");
+    adapter::pack(inputs, &archive, mode.clone(), |_| {}).unwrap();
+    let restored = dir.path().join("restored");
+    let extraction = adapter::unpack(
+        Job {
+            source: archive,
+            destination: restored.clone(),
+            operation: Operation::DecryptIdentity {
+                path: identity,
+                ssh_passphrase: None,
+            },
+        },
+        |_| {},
+    );
+    let bundle = dir.path().join("bundle");
+    let zip = adapter::pack_zip(inputs, &bundle, mode, |_| {});
+    if cfg!(windows) {
+        assert_eq!(extraction, Err(Failure::ArchivePublishedNotSynced));
+        assert_eq!(zip, Err(Failure::ZipPublishedNotSynced));
+    } else {
+        extraction.unwrap();
+        zip.unwrap();
+    }
+    assert_eq!(fs::read(restored.join("file.txt")).unwrap(), bytes);
+    assert!(bundle.join("archive.zip").is_file() && bundle.join("password.age").is_file());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 5);
 }
 
 #[cfg(target_os = "linux")]

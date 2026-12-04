@@ -167,18 +167,20 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             .role("checkbox")
             .checked(s.archive),
         )
-        .children((is_encrypt && cfg!(target_os = "linux")).then(|| {
-            button(
-                p,
-                "zip-mode",
-                "ZIP export",
-                s.zip_export,
-                enabled,
-                State::toggle_zip_export,
-            )
-            .role("checkbox")
-            .checked(s.zip_export)
-        }))
+        .children(
+            (is_encrypt && vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE).then(|| {
+                button(
+                    p,
+                    "zip-mode",
+                    "ZIP export",
+                    s.zip_export,
+                    enabled,
+                    State::toggle_zip_export,
+                )
+                .role("checkbox")
+                .checked(s.zip_export)
+            }),
+        )
         .child(ink(
             if is_encrypt {
                 "MODE  /  ENCRYPT"
@@ -282,7 +284,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 && s.pending() > 0
                 && (is_encrypt
                     || if s.archive {
-                        cfg!(target_os = "linux")
+                        vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE
                     } else {
                         vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE
                     }),
@@ -300,13 +302,15 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             .child(destination)
             .children((!is_encrypt || s.packing()).then(|| ink(
                 if s.zip_export {
-                    "Creates archive.zip and an age-encrypted password.age together. ZIP metadata is visible and not authenticated by the ZIP. The envelope does not identify the sender. ZIP extraction is not supported."
+                    "Creates archive.zip and an age-encrypted password.age together under a private parent with stable, link-free ancestors. ZIP metadata is visible and not authenticated by the ZIP. The envelope does not identify the sender. ZIP extraction is not supported."
                 } else if s.packing() {
                     "Packs pending files and folders into one binary age archive. Keep sources unchanged and save outside the selected folders."
                 } else if s.archive && cfg!(target_os = "linux") {
                     "Extraction writes named plaintext staging in the shown output’s parent. Use a private parent (mode 0700) with no symlinks or group/other-writable ancestors. An interruption or cleanup error can leave plaintext behind. Check that parent for owner-only .vaelcrypt-stage-* leftovers once no extraction is running."
+                } else if s.archive && vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE {
+                    "Experimental extraction. Use a private parent on supported local APFS or NTFS, with stable, link-free ancestors. An interruption or cleanup error can leave private plaintext staging behind."
                 } else if s.archive {
-                    "Archive extraction requires Linux."
+                    "Archive extraction is disabled in this build."
                 } else if !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
                     "This build cannot securely save decrypted files."
                 } else if cfg!(windows) {
@@ -332,7 +336,7 @@ fn cleanup_notices(s: &State, p: &Palette) -> El {
         .border(1.0, p.border)
         .radius(13.0)
         .child(ink(
-            "Staging cleanup also failed. Once no extraction is running, check each original extraction parent below for owner-only .vaelcrypt-stage-* leftovers that may contain plaintext.",
+            "Staging cleanup also failed. Once no job is running, check each original output parent below for private leftovers that may contain plaintext or ZIP metadata.",
             BODY,
             p.warning,
         ).wrap().role("status"));
@@ -356,10 +360,7 @@ fn cleanup_notices(s: &State, p: &Palette) -> El {
         notices = notices.child(
             col()
                 .gap(4.0)
-                .child(
-                    ink(format!("Original extraction parent: {label}"), BODY, p.ink)
-                        .wrap_anywhere(),
-                )
+                .child(ink(format!("Original output parent: {label}"), BODY, p.ink).wrap_anywhere())
                 .child(acknowledge),
         );
     }
@@ -467,7 +468,7 @@ fn window(s: &State, p: &Palette, page: El) -> El {
                 .fill(p.surface)
                 .child(
                     ink(
-                        if s.closing() && wait_may_need_cleanup_review(s) {
+                        if s.closing() && wait_may_need_warning_review(s) {
                             "Closing after this operation unless a cleanup warning needs review."
                         } else if s.closing() {
                             "Closing when the current operation finishes."
@@ -493,14 +494,17 @@ fn window(s: &State, p: &Palette, page: El) -> El {
         .children((s.close_prompt && s.working()).then(|| exit_dialog(s, p)))
 }
 
-fn wait_may_need_cleanup_review(s: &State) -> bool {
+fn wait_may_need_warning_review(s: &State) -> bool {
     !s.cleanup_parents.is_empty()
-        || (!s.keybook.busy && !s.keys.busy && s.mode == Mode::Decrypt && s.archive)
+        || s.has_durability_warning()
+        || (!s.keybook.busy
+            && !s.keys.busy
+            && (s.zip_export || (s.mode == Mode::Decrypt && s.archive)))
 }
 
 fn exit_dialog(s: &State, p: &Palette) -> El {
-    let wait = if wait_may_need_cleanup_review(s) {
-        "The app will close after this operation unless a cleanup warning needs review. Remaining files won’t run."
+    let wait = if wait_may_need_warning_review(s) {
+        "The app will close after this operation unless a cleanup warning needs review or a published output has unconfirmed durability. Remaining files won’t run."
     } else if s.keybook.busy {
         "The app will close when the keybook operation finishes."
     } else if s.keys.busy {
@@ -514,6 +518,8 @@ fn exit_dialog(s: &State, p: &Palette) -> El {
         "Unpublished private keys use a named, owner-only file. Metadata handles can delay deletion; a system or storage failure can leave private staging behind. Saved keys remain unencrypted."
     } else if s.keys.busy {
         "Unpublished private keys have no temporary filename. If a private key was already saved, it remains unencrypted."
+    } else if s.zip_export {
+        "Force quitting may leave a private ZIP staging directory with visible metadata. Successfully published bundles are not removed."
     } else if s.mode == Mode::Encrypt {
         "Force quitting may leave a ciphertext temporary file, which may be incomplete. It does not undo saved outputs."
     } else if s.archive {
@@ -1193,6 +1199,14 @@ fn status(s: &State, p: &Palette) -> El {
             };
             (badge, detail, p.accent, fraction)
         }
+        Phase::Done { saved, failed: 0 } if s.has_durability_warning() => (
+            "SAVED WITH WARNING".into(),
+            format!(
+                "{saved} saved. Durability unconfirmed for marked outputs; verify them without retrying."
+            ),
+            p.warning,
+            Some(1.0),
+        ),
         Phase::Done { saved, failed: 0 } => (
             "COMPLETE".into(),
             format!("{saved} saved. Originals unchanged."),
