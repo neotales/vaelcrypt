@@ -1,3 +1,11 @@
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+))]
+use crate::adapter::{self, Job, Operation};
 use crate::{
     adapter::{Completion, Failure, Progress},
     model::{Mode, Phase, State},
@@ -7,19 +15,11 @@ use rune::{
     CloseResponse, Env, FileDialogKind, Key, KeyEvent, Mods, Runtime,
     accesskit::{Role, Toggled},
 };
-use std::{fs, path::Path};
+use std::fs;
 #[cfg(target_os = "linux")]
-use vaelcrypt_core as core;
-#[cfg(any(
-    target_os = "linux",
-    all(
-        feature = "experimental-private-output",
-        any(target_os = "macos", windows)
-    )
-))]
 use {
-    crate::adapter::{self, Job, Operation},
-    vaelcrypt_core::KeyKind,
+    std::path::Path,
+    vaelcrypt_core::{self as core, KeyKind},
 };
 
 const TEST_SIZE: (f32, f32) = (700.0, 1000.0);
@@ -474,6 +474,12 @@ fn archive_mode_queues_mixed_sources_and_selects_one_destination_without_startin
     click(&mut rt, "nav-queue");
     assert_eq!(rt.state.pending(), 2);
     assert_eq!(rt.state.destination(&rt.state.queue[0]), output);
+    click(&mut rt, "decrypt-mode");
+    assert!(!rt.state.packing());
+    assert_ne!(rt.state.destination(&rt.state.queue[0]), output);
+    click(&mut rt, "encrypt-mode");
+    assert!(rt.state.packing());
+    assert_eq!(rt.state.destination(&rt.state.queue[0]), output);
     assert_eq!(fs::read_dir(library).unwrap().count(), 0);
 }
 
@@ -744,6 +750,12 @@ fn zip_export_requires_recipients_and_has_no_decrypt_mode() {
     rt.frame(0.04);
     assert_eq!(rt.state.archive_destination(), explicit);
     assert!(!rt.state.defaults_to_library());
+    click(&mut rt, "decrypt-mode");
+    assert!(!rt.state.zip_export);
+    assert!(rt.find("zip-mode").is_none());
+    click(&mut rt, "encrypt-mode");
+    assert!(rt.state.zip_export);
+    assert_eq!(rt.state.archive_destination(), explicit);
     click(&mut rt, "archive-output-reset");
     assert!(rt.state.defaults_to_library());
     assert!(
@@ -1331,7 +1343,7 @@ fn confirmed_force_quit_does_not_wait_for_stalled_private_output() {
 
 #[test]
 fn pending_output_can_be_renamed_without_removing_a_conflicted_entry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let one = dir.path().join("one/report.txt");
     let two = dir.path().join("two/report.txt");
     for path in [&one, &two] {
@@ -1340,26 +1352,65 @@ fn pending_output_can_be_renamed_without_removing_a_conflicted_entry() {
     }
     let mut initial = State::default();
     initial.add_sources(&[one, two]);
-    initial.output_dir = Some("out".into());
+    let folder = dir.path().join("out");
+    fs::create_dir(&folder).unwrap();
     initial.queue[0].result = Some(Err(Failure::Exists));
     let mut rt = Runtime::new(initial, render, TEST_SIZE, Env::new(true, 1.0));
     rt.frame(0.0);
+    click(&mut rt, "destination");
+    rt.resolve_file_dialog(Some(folder.clone())).unwrap();
+    rt.frame(0.01);
     click(&mut rt, "output-0");
     let (kind, options) = rt.file_dialog().expect("per-file Save dialog");
     assert_eq!(kind, FileDialogKind::Save);
     assert_eq!(options.file_name.as_deref(), Some("report.txt.age"));
-    rt.resolve_file_dialog(Some("out/report-from-one.age".into()))
-        .unwrap();
+    let exact = folder.join("report-from-one.age");
+    rt.resolve_file_dialog(Some(exact.clone())).unwrap();
     rt.frame(0.02);
     assert_eq!(rt.state.queue.len(), 2);
-    assert_eq!(
-        rt.state.destination(&rt.state.queue[0]),
-        Path::new("out/report-from-one.age")
-    );
+    assert_eq!(rt.state.destination(&rt.state.queue[0]), exact);
     assert_eq!(
         rt.state.destination(&rt.state.queue[1]),
-        Path::new("out/report.txt.age")
+        folder.join("report.txt.age")
     );
+    click(&mut rt, "decrypt-mode");
+    assert!(rt.state.explicit_folder().is_none());
+    assert!(rt.state.explicit_entry(&rt.state.queue[0]).is_none());
+    click(&mut rt, "encrypt-mode");
+    assert_eq!(rt.state.destination(&rt.state.queue[0]), exact);
+    assert_eq!(
+        rt.state.destination(&rt.state.queue[1]),
+        folder.join("report.txt.age")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_escapes_distinct_paths_and_does_not_prefill_a_rewritten_leaf() {
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    fs::write(&first, b"fixture").unwrap();
+    fs::write(&second, b"fixture").unwrap();
+    let mut state = State::default();
+    state.add_sources(&[first, second]);
+    let mut rt = Runtime::new(state, render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    for (button, leaf) in [("output-0", "same\tname.age"), ("output-1", "samename.age")] {
+        click(&mut rt, button);
+        rt.resolve_file_dialog(Some(dir.path().join(leaf))).unwrap();
+        rt.frame(0.02);
+    }
+    let tree = format!("{:?}", rt.accessibility_tree());
+    for name in ["same\\tname.age", "samename.age"] {
+        let label = format!("Output: {}/{name}", dir.path().display());
+        assert!(
+            tree.contains(&label.escape_debug().to_string()),
+            "{label} missing from Queue review"
+        );
+    }
+    click(&mut rt, "output-0");
+    assert!(rt.file_dialog().unwrap().1.file_name.is_none());
 }
 
 #[cfg(any(
@@ -1417,13 +1468,7 @@ fn passphrase_round_trip_and_wrong_credential_leave_originals_untouched() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 }
 
-#[cfg(any(
-    target_os = "linux",
-    all(
-        feature = "experimental-private-output",
-        any(target_os = "macos", windows)
-    )
-))]
+#[cfg(target_os = "linux")]
 #[test]
 fn generated_identities_stay_private_and_corrupt_stream_is_never_published() {
     for (kind, prefix) in [
@@ -1434,21 +1479,25 @@ fn generated_identities_stay_private_and_corrupt_stream_is_never_published() {
     }
 }
 
-#[cfg(any(
-    target_os = "linux",
-    all(
-        feature = "experimental-private-output",
-        any(target_os = "macos", windows)
-    )
-))]
+#[cfg(target_os = "linux")]
 fn identity_output_round_trip(kind: KeyKind, public_prefix: &str) {
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let identity = dir.path().join("identity.txt");
-    let recipient = adapter::generate_identity(&identity, kind).unwrap();
-    #[cfg(unix)]
+    let selection = crate::documents::OutputSelection::pin(identity.clone(), false).unwrap();
+    let mut state = State::default();
+    state.documents.native_root = None;
+    state.documents.root = None;
+    let generate = || {
+        adapter::generate_checked_identity(
+            &identity,
+            kind,
+            crate::documents::LibraryReview::for_documents(&state.documents),
+            &selection,
+        )
+    };
+    let recipient = generate().unwrap();
     assert_eq!(
         fs::metadata(&identity).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1458,10 +1507,7 @@ fn identity_output_round_trip(kind: KeyKind, public_prefix: &str) {
         adapter::public_recipients(&identity).unwrap().trim(),
         recipient
     );
-    assert_eq!(
-        adapter::generate_identity(&identity, kind),
-        Err(Failure::Exists)
-    );
+    assert_eq!(generate(), Err(Failure::Exists));
     let source = dir.path().join("message");
     let encrypted = dir.path().join("message.age");
     let restored = dir.path().join("restored");

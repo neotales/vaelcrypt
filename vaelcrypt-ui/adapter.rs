@@ -59,8 +59,11 @@ pub(crate) enum Failure {
     Source,
     DocumentSource,
     DocumentsDestination,
+    ReviewedOutputChanged,
     VerifiedOutputUnsupported,
     LibraryFilesystemUnsupported,
+    CiphertextDestination,
+    CiphertextDestinationIo(io::ErrorKind),
     Destination,
     Exists,
     ArchiveExists,
@@ -98,13 +101,27 @@ impl Failure {
                 "The Documents source changed. Remove it from Queue, then refresh Documents and select it again."
             }
             Self::DocumentsDestination => {
-                "The output or library could not be verified. Choose a trusted destination; plaintext must stay outside Documents."
+                "The output or Documents boundary could not be verified. Check the library location; decrypted files and private keys must be saved outside it."
+            }
+            Self::ReviewedOutputChanged => {
+                "The chosen output folder changed. Choose it again before retrying."
             }
             Self::VerifiedOutputUnsupported => {
                 "Verified desktop output is unavailable for this platform or filesystem. Nothing was published."
             }
             Self::LibraryFilesystemUnsupported => {
                 "Automatic Documents output requires a verified local Btrfs directory. Choose a different trusted output."
+            }
+            Self::CiphertextDestination => {
+                "Choose a portable output name under an existing owner-only folder with trusted, link-free ancestors. Archive output must also be outside the selected folders."
+            }
+            Self::CiphertextDestinationIo(
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded,
+            ) => {
+                "There isn’t enough space or quota to save the encrypted output. Free space or choose another folder."
+            }
+            Self::CiphertextDestinationIo(_) => {
+                "Couldn’t reach, stage, or save the encrypted output. Check that the private output folder exists and is writable."
             }
             Self::Destination => "Couldn’t save the output. Check the destination and permissions.",
             Self::Exists => "Output already exists. Choose a new path with Output… and retry.",
@@ -214,10 +231,34 @@ fn zip_error(error: Error) -> Failure {
         | Error::ArchiveDirectoryPermissions
         | Error::ArchiveDestination(_) => Failure::ZipDestination,
         Error::ZipUnsupported | Error::ArchiveUnsupported(_) => Failure::ZipUnsupported,
+        Error::ReviewedOutputChanged => Failure::ReviewedOutputChanged,
+        Error::LibraryOutputBoundary => Failure::DocumentsDestination,
         Error::ArchiveCleanup { primary, .. } => {
             Failure::ArchiveCleanup(zip_error(*primary).message())
         }
         _ => Failure::ZipFailed,
+    }
+}
+
+/// Frozen review state checked inside the publisher against its actual handles.
+#[derive(Clone, Copy)]
+pub(crate) struct OutputPolicy<'a> {
+    pub(crate) fence: &'a crate::documents::LibraryFence,
+    pub(crate) selection: Option<&'a crate::documents::OutputSelection>,
+}
+
+impl OutputPolicy<'_> {
+    fn check(
+        self,
+        ancestry: &[File],
+        document: Option<&crate::documents::DocumentSource>,
+        path: &Path,
+        ciphertext: bool,
+    ) -> core::Result<()> {
+        if let Some(selection) = self.selection {
+            selection.check(ancestry)?;
+        }
+        self.fence.check(ancestry, document, path, ciphertext)
     }
 }
 
@@ -240,15 +281,14 @@ pub(crate) fn unpack(job: Job, mut notify: impl FnMut(Progress)) -> Result<Compl
 pub(crate) fn run_checked(
     job: Job,
     source: Option<&crate::documents::DocumentSource>,
-    fence: &crate::documents::LibraryFence,
-    use_library: bool,
+    policy: OutputPolicy<'_>,
     unpack: bool,
     notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
     if !cfg!(target_os = "linux") {
         return Err(Failure::VerifiedOutputUnsupported);
     }
-    run_file(job, source, Some((fence, use_library)), unpack, notify)
+    run_file(job, source, Some(policy), unpack, notify)
 }
 
 /// Seals pending files and folders together, atomically publishing one ciphertext.
@@ -282,8 +322,7 @@ pub(crate) fn pack_checked(
     inputs: &[PathBuf],
     destination: &Path,
     operation: Operation,
-    fence: &crate::documents::LibraryFence,
-    use_library: bool,
+    policy: OutputPolicy<'_>,
     zip: bool,
     mut notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
@@ -292,9 +331,9 @@ pub(crate) fn pack_checked(
         notify(Progress::Preparing);
         let map_error = |error| match error {
             Error::OutputExists => Failure::ArchiveExists,
-            other => output_error(other),
+            other => ciphertext_error(other),
         };
-        let target = acquire_ciphertext(destination, fence, use_library).map_err(map_error)?;
+        let target = acquire_ciphertext(destination, policy).map_err(map_error)?;
         let mode = match (&operation, zip) {
             (Operation::EncryptRecipients(recipients), true) => {
                 return core::create_recipient_zip_to(inputs, target, recipients)
@@ -313,15 +352,7 @@ pub(crate) fn pack_checked(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (
-            inputs,
-            destination,
-            operation,
-            fence,
-            use_library,
-            zip,
-            &mut notify,
-        );
+        let _ = (inputs, destination, operation, policy, zip, &mut notify);
         Err(if zip {
             zip_error(Error::ZipUnsupported)
         } else {
@@ -331,18 +362,16 @@ pub(crate) fn pack_checked(
 }
 
 #[cfg(target_os = "linux")]
-fn acquire_ciphertext(
-    path: &Path,
-    fence: &crate::documents::LibraryFence,
-    use_library: bool,
-) -> core::Result<core::VerifiedCiphertextTarget> {
-    let target = core::VerifiedCiphertextTarget::acquire(path, &|chain| {
-        fence.check(chain, None, path, true)
+fn acquire_ciphertext<'a>(
+    path: &'a Path,
+    policy: OutputPolicy<'a>,
+) -> core::Result<core::VerifiedCiphertextTarget<'a>> {
+    let target = core::VerifiedCiphertextTarget::acquire(path, move |chain| {
+        policy.check(chain, None, path, true)
     })?;
-    if use_library
-        || path
-            .parent()
-            .is_some_and(|path| fence.configured_root(path).is_some())
+    if path
+        .parent()
+        .is_some_and(|path| policy.fence.is_configured_root(path))
     {
         target.require_library_filesystem()?;
     }
@@ -351,12 +380,12 @@ fn acquire_ciphertext(
 
 fn seal_checked(
     path: &Path,
-    policy: Option<(&crate::documents::LibraryFence, bool)>,
+    policy: Option<OutputPolicy<'_>>,
     write: impl FnOnce(&mut File) -> core::Result<()>,
 ) -> core::Result<Completion> {
     #[cfg(target_os = "linux")]
-    if let Some((fence, use_library)) = policy {
-        return acquire_ciphertext(path, fence, use_library)?
+    if let Some(policy) = policy {
+        return acquire_ciphertext(path, policy)?
             .seal(write)
             .map(Completion::from);
     }
@@ -377,7 +406,7 @@ fn seal_checked(
 fn run_file(
     job: Job,
     document: Option<&crate::documents::DocumentSource>,
-    policy: Option<(&crate::documents::LibraryFence, bool)>,
+    policy: Option<OutputPolicy<'_>>,
     unpack: bool,
     mut notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
@@ -407,6 +436,10 @@ fn run_file(
         notify: &mut notify,
     };
     let identities;
+    let encrypting = matches!(
+        job.operation,
+        Operation::EncryptPassphrase(_) | Operation::EncryptRecipients(_)
+    );
     let result = match job.operation {
         Operation::EncryptPassphrase(passphrase) => {
             seal_checked(&job.destination, policy, |output| {
@@ -447,8 +480,8 @@ fn run_file(
                 _ => unreachable!("encryption is handled above"),
             };
             let check = |ancestry: &[File]| {
-                if let Some((fence, _)) = policy {
-                    return fence.check(ancestry, document, &job.destination, false);
+                if let Some(policy) = policy {
+                    return policy.check(ancestry, document, &job.destination, false);
                 }
                 if cfg!(test) {
                     Ok(())
@@ -481,6 +514,7 @@ fn run_file(
             Failure::Stream
         }
         Error::Encrypt(_) => Failure::Stream,
+        other if encrypting => ciphertext_error(other),
         other => output_error(other),
     })
 }
@@ -488,6 +522,7 @@ fn run_file(
 fn output_error(error: Error) -> Failure {
     match error {
         Error::LibraryOutputBoundary => Failure::DocumentsDestination,
+        Error::ReviewedOutputChanged => Failure::ReviewedOutputChanged,
         Error::LibraryFilesystemUnsupported => Failure::LibraryFilesystemUnsupported,
         Error::OutputExists => Failure::Exists,
         Error::PrivateOutputUnsupported | Error::KeyGenerationUnsupported => {
@@ -513,6 +548,20 @@ fn output_error(error: Error) -> Failure {
     }
 }
 
+fn ciphertext_error(error: Error) -> Failure {
+    match error {
+        Error::ArchiveDestination(_) | Error::ArchiveDirectoryPermissions => {
+            Failure::CiphertextDestination
+        }
+        Error::ArchiveDestinationIo(error) => Failure::CiphertextDestinationIo(error.kind()),
+        Error::ArchiveUnsupported(_) => Failure::VerifiedOutputUnsupported,
+        Error::ArchiveCleanup { primary, .. } => {
+            Failure::ArchiveCleanup(ciphertext_error(*primary).message())
+        }
+        other => output_error(other),
+    }
+}
+
 fn identity_error(error: Error) -> Failure {
     match error {
         Error::SshWorkFactor => Failure::SshWorkFactor,
@@ -535,11 +584,32 @@ pub(crate) fn public_recipients(path: &Path) -> Result<String, Failure> {
 }
 
 /// Saves an unencrypted private identity only via secure private staging.
-pub(crate) fn generate_identity(path: &Path, kind: KeyKind) -> Result<String, Failure> {
-    core::generate_identity(path, kind)
-        .map(|key| key.as_str().to_owned())
-        .map_err(output_error)
+pub(crate) fn generate_checked_identity(
+    path: &Path,
+    kind: KeyKind,
+    review: crate::documents::LibraryReview,
+    selection: &crate::documents::OutputSelection,
+) -> Result<String, Failure> {
+    if !KEY_OUTPUT_AVAILABLE {
+        return Err(Failure::VerifiedOutputUnsupported);
+    }
+    let fence = review
+        .inspect()
+        .map_err(|_| Failure::DocumentsDestination)?;
+    let policy = OutputPolicy {
+        fence: &fence,
+        selection: Some(selection),
+    };
+    core::generate_checked_identity(path, kind, &|ancestry| {
+        policy.check(ancestry, None, path, false)
+    })
+    .map(|key| key.as_str().to_owned())
+    .map_err(output_error)
 }
+
+/// Whether the desktop has a qualified backend for private identity output.
+pub(crate) const KEY_OUTPUT_AVAILABLE: bool =
+    cfg!(target_os = "linux") && core::PRIVATE_FILE_OUTPUT_AVAILABLE;
 
 #[derive(Clone)]
 struct SshPassphrase(Option<SecretString>);

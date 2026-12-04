@@ -280,7 +280,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                     }, BODY, p.quiet,
                 ).wrap())),
         )
-        .children((!s.packing() && s.output_dir.is_some()).then(|| {
+        .children((!s.packing() && s.explicit_folder().is_some()).then(|| {
             button(
                 p,
                 "reset-output",
@@ -307,17 +307,14 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             },
         ))
         .children(
-            (s.packing() && (s.output_dir.is_some() || s.archive_output.is_some())).then(|| {
+            (s.packing() && (s.explicit_folder().is_some() || s.explicit_archive().is_some())).then(|| {
                 button(
                     p,
                     "archive-output-reset",
                     "Reset output",
                     false,
                     enabled,
-                    |s, tx| {
-                        s.archive_output = None;
-                        s.reset_output_dir(tx);
-                    },
+                    State::reset_output_dir,
                 )
             }),
         );
@@ -358,12 +355,16 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
     window(s, p, page.child(
         content
             .child(mode)
-            .children(s.queue.iter().any(|entry| entry.result.is_some() || entry.destination_override.is_some()).then(|| {
-                ink("Switching operation or archive format clears results and custom output paths, but leaves saved files in place.", BODY, p.quiet).wrap()
+            .children(s.queue.iter().any(|entry| entry.result.is_some() || s.explicit_entry(entry).is_some()).then(|| {
+                ink("Switching operations clears the displayed results, not the saved files. Output choices are remembered for their operation.", BODY, p.quiet).wrap()
             }))
             .child(source)
             .child(credential)
             .child(destination)
+            .children((is_encrypt && cfg!(target_os = "linux")).then(|| ink(
+                "Saving encrypted output requires an existing owner-only folder, trusted link-free ancestors, and a portable UTF-8 name.",
+                BODY, p.quiet,
+            ).wrap()))
             .children((!is_encrypt || s.packing()).then(|| ink(
                 if s.zip_export {
                     "Creates archive.zip and an age-encrypted password.age together under a private parent with stable, link-free ancestors. ZIP metadata is visible and not authenticated by the ZIP. The envelope does not identify the sender. ZIP extraction is not supported."
@@ -400,14 +401,13 @@ fn cleanup_notices(s: &State, p: &Palette) -> El {
         .border(1.0, p.border)
         .radius(13.0)
         .child(ink(
-            "Staging cleanup also failed. Once no job is running, check each original output parent below for private leftovers that may contain plaintext or ZIP metadata.",
+            "Staging cleanup also failed. After work stops, check the requested parent for private leftovers that may contain plaintext or ZIP metadata. The directory may have moved since the job started.",
             BODY,
             p.warning,
         ).wrap().role("status"));
     for (index, parent) in s.cleanup_parents.iter().enumerate() {
         let path = parent.clone();
-        // Debug formatting preserves otherwise invisible path bytes as escapes.
-        let label = format!("{parent:?}");
+        let label = path_label(parent);
         let acknowledge = button_node(
             p,
             format!("cleanup-ack-{index}"),
@@ -674,7 +674,7 @@ fn key_tools(s: &State, p: &Palette) -> El {
         "generate-age",
         "Generate age key…",
         true,
-        enabled && vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE,
+        enabled && crate::adapter::KEY_OUTPUT_AVAILABLE,
         |s, tx| s.generate_key(vaelcrypt_core::KeyKind::Age, tx),
     );
 
@@ -739,17 +739,13 @@ fn key_tools(s: &State, p: &Palette) -> El {
         .child(ink("Key management", TextStyle::new(22.0, 650.0), p.ink))
         .child(col().w_full().padding(14.0).gap(10.0).radius(13.0).fill(p.surface).border(1.0, p.border)
             .child(ink("01  /  IDENTITY FILES", MICRO, p.accent))
-            .child(ink(if !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
+            .child(ink(if !crate::adapter::KEY_OUTPUT_AVAILABLE {
                 "This build cannot securely save new private keys. You can still derive public keys from an identity file."
-            } else if cfg!(windows) {
-                "Experimental on Windows. Private identities are saved unencrypted. Use a trusted folder on local NTFS. Metadata handles can delay deletion of the named, owner-only stage; system or storage failure can leave private staging behind. Share only public keys."
-            } else if cfg!(target_os = "macos") {
-                "Experimental on macOS. Private identities are saved unencrypted. Choose a trusted, private folder on supported local APFS. Share only public keys."
             } else {
-                "Private identities are saved unencrypted. Choose a trusted, private folder. Share only public keys."
+                "Private identities are saved unencrypted. Choose a trusted, private folder outside Documents. Share only public keys."
             }, BODY, p.warning).wrap())
             .child(row().gap(8.0).child(generate)
-                .child(button(p, "generate-ssh", "Generate SSH Ed25519…", false, enabled && vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE,
+                .child(button(p, "generate-ssh", "Generate SSH Ed25519…", false, enabled && crate::adapter::KEY_OUTPUT_AVAILABLE,
                     |s, tx| s.generate_key(vaelcrypt_core::KeyKind::SshEd25519, tx)))
                 .child(button(p, "find-public", "Find public key…", false, enabled, State::find_public))))
         .child(output.radius(13.0).fill(p.surface).border(1.0, p.border))
@@ -898,7 +894,7 @@ fn queue(s: &State, p: &Palette) -> El {
                                     if s.defaults_to_library()
                                         && s.documents.root.is_none()
                                         && entry.saved_to.is_none()
-                                        && entry.destination_override.is_none()
+                                        && s.explicit_entry(entry).is_none()
                                     {
                                         "Output: choose a destination".into()
                                     } else {
@@ -1593,10 +1589,5 @@ fn name_or(path: Option<&Path>, fallback: &str) -> String {
 }
 
 fn path_label(path: &Path) -> String {
-    path.to_string_lossy()
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect()
+    crate::documents::path_text(path.as_os_str())
 }

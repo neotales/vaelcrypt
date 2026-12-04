@@ -228,6 +228,13 @@ fixtures["documents-explicit"] = [
     {"t": 1.2, "type": "file-dialog", "path": str(archive)},
     {"t": 1.5, "type": "tap", "key": "start"},
 ]
+fixtures["broken-library-explicit"] = [
+    dict(event, path=str(work / "separate-output")) if event.get("type") == "file-dialog" else event
+    for event in fixtures["documents-explicit"]
+]
+fixtures["key-library-refused"] = fixtures["key"][:3] + [
+    {"t": 1.0, "type": "file-dialog", "path": str(docs / "private-identity.txt")},
+]
 fixtures["documents-browse"] = documents + [
     {"t": 0.7, "drop_files": {"paths": [str(work / "new.txt")], "key": "documents-list"}},
 ]
@@ -283,6 +290,14 @@ grep -Fq 'Can’t verify a private Documents folder' "$work/documents-private-pa
 ! grep -Fq 'Choose a folder you can read' "$work/documents-private-path-tree.json"
 test "$(stat -c '%a' "$work/nonprivate-native-base/vaelcrypt")" = 755
 test ! -e "$work/nonprivate-native-base/vaelcrypt/docs"
+printf 'keep this regular file\n' > "$work/blocked-native-base"
+mkdir -m 700 "$work/separate-output"
+XDG_DATA_HOME="$work/blocked-native-base" render --script "$work/run.json" --frames 120 --realtime --tree "$work/broken-library-default-tree.json"
+grep -Fq 'A regular file blocks the Documents location' "$work/broken-library-default-tree.json"
+XDG_DATA_HOME="$work/blocked-native-base" render --script "$work/broken-library-explicit.json" --frames 135 --realtime --tree "$work/broken-library-explicit-tree.json"
+grep -Fq '2 saved. Originals unchanged.' "$work/broken-library-explicit-tree.json"
+age --decrypt -i "$work/identity" "$work/separate-output/one.txt.age" | cmp "$work/one.txt" -
+printf 'keep this regular file\n' | cmp "$work/blocked-native-base" -
 render --script "$work/run.json" --frames 120 --realtime --tree "$work/documents-missing-tree.json"
 grep -Fq 'Create the Documents folder or choose another output' "$work/documents-missing-tree.json"
 test ! -e "$docs"
@@ -400,6 +415,9 @@ render --script "$work/key.json" --frames 108 --realtime --tree "$work/key-tree.
 test "$(stat -c '%a' "$work/generated.identity")" = 600
 grep -Fq "$(age-keygen -y "$work/generated.identity")" "$work/key-tree.json"
 age-keygen -y "$work/generated.identity" | cmp "$XDG_CONFIG_HOME/vaelcrypt/sender-recipient" -
+render --script "$work/key-library-refused.json" --frames 108 --realtime --tree "$work/key-library-refused-tree.json"
+grep -Fq 'private keys must be saved outside it' "$work/key-library-refused-tree.json"
+test ! -e "$docs/private-identity.txt"
 if grep -q 'AGE-SECRET-KEY-' "$work/key-tree.json"; then
     echo "The headless tree must not contain a private key." >&2
     exit 1
@@ -457,7 +475,7 @@ printf 'not ciphertext\n' > "$docs/fake.age"
     --realtime --at 1.3 --tree "$work/documents-tree.json"
 grep -Fq 'age marker · TAR filename hint' "$work/documents-tree.json"
 grep -Fq 'ZIP delivery · ZIP and age markers' "$work/documents-tree.json"
-grep -Fq 'ZIP · encrypted first entry' "$work/documents-tree.json"
+grep -Fq 'ZIP · first-entry encryption flag' "$work/documents-tree.json"
 grep -Fq '2 skipped (links, staging, or unrecognized)' "$work/documents-tree.json"
 grep -Fq 'Queue (0)' "$work/documents-tree.json"
 rm "$work/decrypted/one.txt"

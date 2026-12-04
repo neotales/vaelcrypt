@@ -108,7 +108,7 @@ pub(crate) struct Entry {
     pub(crate) id: u64,
     pub(crate) source: PathBuf,
     pub(crate) result: Option<Result<adapter::Completion, adapter::Failure>>,
-    pub(crate) destination_override: Option<PathBuf>,
+    destination_overrides: [Option<crate::documents::OutputSelection>; 3],
     pub(crate) saved_to: Option<PathBuf>,
     pub(crate) document_source: Option<crate::documents::DocumentSource>,
 }
@@ -118,11 +118,12 @@ pub(crate) struct State {
     pub(crate) mode: Mode,
     pub(crate) archive: bool,
     pub(crate) zip_export: bool,
-    pub(crate) archive_output: Option<PathBuf>,
+    pub(crate) archive_outputs: [Option<crate::documents::OutputSelection>; 2],
     pub(crate) cleanup_parents: Vec<PathBuf>,
     pub(crate) credential: Credential,
     pub(crate) queue: Vec<Entry>,
-    pub(crate) output_dir: Option<PathBuf>,
+    pub(crate) output_dirs: [Option<crate::documents::OutputSelection>; 2],
+    pub(crate) other_format: (bool, bool),
     pub(crate) documents: crate::documents::Documents,
     pub(crate) identity: Option<PathBuf>,
     pub(crate) primary: TextEdit,
@@ -154,11 +155,12 @@ impl Default for State {
             mode: Mode::default(),
             archive: false,
             zip_export: false,
-            archive_output: None,
+            archive_outputs: Default::default(),
             cleanup_parents: Vec::new(),
             credential: Credential::default(),
             queue: Vec::new(),
-            output_dir: None,
+            output_dirs: Default::default(),
+            other_format: (false, false),
             documents: crate::documents::Documents::default(),
             identity: None,
             primary: TextEdit::new("").secure(),
@@ -290,8 +292,11 @@ impl State {
     pub(crate) fn set_mode(&mut self, mode: Mode) {
         if self.editable() && self.mode != mode {
             self.mode = mode;
-            self.zip_export = false;
-            self.output_dir = None;
+            (self.archive, self.zip_export) =
+                std::mem::replace(&mut self.other_format, (self.archive, self.zip_export));
+            if self.zip_export {
+                self.credential = Credential::Identity;
+            }
             self.reset_operation();
         }
     }
@@ -327,11 +332,9 @@ impl State {
     }
 
     fn reset_operation(&mut self) {
-        self.archive_output = None;
         self.queue_notice = None;
         for entry in &mut self.queue {
             entry.result = None;
-            entry.destination_override = None;
             entry.saved_to = None;
         }
         self.reset_credential();
@@ -454,7 +457,7 @@ impl State {
                 id,
                 source: source.clone(),
                 result: None,
-                destination_override: None,
+                destination_overrides: Default::default(),
                 saved_to: None,
                 document_source: None,
             });
@@ -483,7 +486,7 @@ impl State {
         if self.editable() {
             self.queue.clear();
             self.queue_notice = None;
-            self.archive_output = None;
+            self.archive_outputs = Default::default();
             self.reset_credential();
         }
     }
@@ -556,30 +559,63 @@ impl State {
             s.dialog = false;
             match result {
                 Ok(Some(path)) => {
-                    s.output_dir = Some(path);
-                    s.phase = Phase::Idle;
+                    let selection = crate::documents::OutputSelection::record(path, true);
+                    s.note_output_selection(&selection);
+                    s.output_dirs[s.mode_slot()] = Some(selection);
                 }
                 Ok(None) => {}
-                Err(_) => {
-                    s.phase =
-                        Phase::Error("Folder chooser unavailable. Use output beside the originals.")
-                }
+                Err(_) => s.phase = Phase::Error("The output folder chooser is unavailable."),
             }
         });
     }
 
     pub(crate) fn reset_output_dir(&mut self, _: &mut Tx) {
         if self.editable() {
-            self.output_dir = None;
+            self.output_dirs[self.mode_slot()] = None;
+            if self.packing() {
+                self.archive_outputs[usize::from(self.zip_export)] = None;
+            }
             self.phase = Phase::Idle;
         }
+    }
+
+    fn mode_slot(&self) -> usize {
+        usize::from(self.mode == Mode::Decrypt)
+    }
+
+    fn entry_slot(&self) -> usize {
+        if self.mode == Mode::Decrypt && self.archive {
+            2
+        } else {
+            self.mode_slot()
+        }
+    }
+
+    /// The chosen general folder for the current direction, if any.
+    pub(crate) fn explicit_folder(&self) -> Option<&crate::documents::OutputSelection> {
+        self.output_dirs[self.mode_slot()].as_ref()
+    }
+
+    /// An exact TAR/ZIP output is remembered separately for each format.
+    pub(crate) fn explicit_archive(&self) -> Option<&crate::documents::OutputSelection> {
+        self.archive_outputs[usize::from(self.zip_export)].as_ref()
+    }
+
+    /// Exact entry outputs are isolated by file encryption, decryption, or extraction.
+    pub(crate) fn explicit_entry<'a>(
+        &self,
+        entry: &'a Entry,
+    ) -> Option<&'a crate::documents::OutputSelection> {
+        (!self.packing())
+            .then(|| entry.destination_overrides[self.entry_slot()].as_ref())
+            .flatten()
     }
 
     pub(crate) fn destination(&self, entry: &Entry) -> PathBuf {
         entry
             .saved_to
             .as_ref()
-            .or(entry.destination_override.as_ref())
+            .or_else(|| self.explicit_entry(entry).map(|selection| &selection.path))
             .cloned()
             .unwrap_or_else(|| {
                 if self.packing() {
@@ -592,46 +628,50 @@ impl State {
 
     /// Resolve the effective general output folder; file-level overrides win.
     pub(crate) fn output_folder(&self) -> Option<&Path> {
-        self.output_dir.as_deref().or_else(|| {
-            if self.mode == Mode::Encrypt {
-                self.documents.root.as_deref()
-            } else {
-                None
-            }
-        })
+        self.explicit_folder()
+            .map(|selection| selection.path.as_path())
+            .or_else(|| {
+                if self.mode == Mode::Encrypt {
+                    self.documents.root.as_deref()
+                } else {
+                    None
+                }
+            })
     }
 
     /// Pending jobs needing an output selection use the active library for encryption only.
     pub(crate) fn defaults_to_library(&self) -> bool {
         self.mode == Mode::Encrypt
-            && self.output_dir.is_none()
+            && self.explicit_folder().is_none()
             && if self.packing() {
-                self.archive_output.is_none()
+                self.explicit_archive().is_none()
             } else {
                 self.queue.is_empty()
                     || self
                         .queue
                         .iter()
-                        .any(|e| e.saved_to.is_none() && e.destination_override.is_none())
+                        .any(|e| e.saved_to.is_none() && self.explicit_entry(e).is_none())
             }
     }
 
     pub(crate) fn archive_destination(&self) -> PathBuf {
-        self.archive_output.clone().unwrap_or_else(|| {
-            self.output_folder()
-                .or_else(|| {
-                    self.queue
-                        .iter()
-                        .find(|entry| entry.saved_to.is_none())
-                        .and_then(|entry| entry.source.parent())
-                })
-                .unwrap_or_else(|| Path::new("."))
-                .join(if self.zip_export {
-                    "zip-delivery"
-                } else {
-                    "archive.tar.zst.age"
-                })
-        })
+        self.explicit_archive()
+            .map(|selection| selection.path.clone())
+            .unwrap_or_else(|| {
+                self.output_folder()
+                    .or_else(|| {
+                        self.queue
+                            .iter()
+                            .find(|entry| entry.saved_to.is_none())
+                            .and_then(|entry| entry.source.parent())
+                    })
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(if self.zip_export {
+                        "zip-delivery"
+                    } else {
+                        "archive.tar.zst.age"
+                    })
+            })
     }
 
     /// Choose one exact output for the pending archive group.
@@ -643,7 +683,7 @@ impl State {
         self.dialog = true;
         tx.save_file(
             FileDialogOptions {
-                file_name: Some(display_name(&proposed)),
+                file_name: picker_name(&proposed),
                 directory: proposed
                     .parent()
                     .filter(|p| p.is_absolute())
@@ -657,7 +697,11 @@ impl State {
             |s: &mut Self, result, _| {
                 s.dialog = false;
                 match result {
-                    Ok(Some(path)) => s.archive_output = Some(path),
+                    Ok(Some(path)) => {
+                        let selection = crate::documents::OutputSelection::record(path, false);
+                        s.note_output_selection(&selection);
+                        s.archive_outputs[usize::from(s.zip_export)] = Some(selection);
+                    }
                     Ok(None) => {}
                     Err(_) => s.phase = Phase::Error("The archive save dialog is unavailable."),
                 }
@@ -678,10 +722,10 @@ impl State {
             return;
         };
         let proposed = self.destination(entry);
-        let name = display_name(&proposed);
+        let name = picker_name(&proposed);
         self.dialog = true;
         tx.save_file(FileDialogOptions {
-            file_name: Some(name),
+            file_name: name,
             directory: proposed.parent().filter(|p| p.is_absolute()).map(Path::to_path_buf),
             ..dialog(if self.archive {
                 "Name a new extraction directory"
@@ -692,14 +736,25 @@ impl State {
             s.dialog = false;
             match result {
                 Ok(Some(path)) => {
+                    let selection = crate::documents::OutputSelection::record(path, false);
+                    s.note_output_selection(&selection);
+                    let slot = s.entry_slot();
                     if let Some(entry) = s.queue.iter_mut().find(|e| e.id == id) {
-                        entry.destination_override = Some(path);
+                        entry.destination_overrides[slot] = Some(selection);
                     }
                 }
                 Ok(None) => {}
                 Err(_) => s.phase = Phase::Error("The save dialog is unavailable. Choose a different output folder or remove the conflicting entry."),
             }
         });
+    }
+
+    fn note_output_selection(&mut self, selection: &crate::documents::OutputSelection) {
+        self.phase = if selection.is_pinned() {
+            Phase::Idle
+        } else {
+            Phase::Error(OUTPUT_PARENT_REQUIRED)
+        };
     }
 
     pub(crate) fn start(&mut self, _: &mut Tx) {
@@ -712,6 +767,24 @@ impl State {
                     !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE
                 })
         {
+            return;
+        }
+        let has_unpinned_output = if self.packing() {
+            self.explicit_archive()
+                .or(self.explicit_folder())
+                .is_some_and(|out| !out.is_pinned())
+        } else {
+            self.queue
+                .iter()
+                .filter(|entry| entry.saved_to.is_none())
+                .any(|entry| {
+                    self.explicit_entry(entry)
+                        .or(self.explicit_folder())
+                        .is_some_and(|out| !out.is_pinned())
+                })
+        };
+        if has_unpinned_output {
+            self.phase = Phase::Error(OUTPUT_PARENT_REQUIRED);
             return;
         }
         if self.defaults_to_library() && self.documents.root.is_none() {
@@ -782,7 +855,7 @@ impl State {
                 sources,
                 self.archive_destination(),
                 None,
-                self.defaults_to_library(),
+                self.explicit_archive().or(self.explicit_folder()).cloned(),
             )]
         } else {
             pending
@@ -792,9 +865,7 @@ impl State {
                         vec![e.source.clone()],
                         self.destination(e),
                         e.document_source.clone(),
-                        self.mode == Mode::Encrypt
-                            && self.output_dir.is_none()
-                            && e.destination_override.is_none(),
+                        self.explicit_entry(e).or(self.explicit_folder()).cloned(),
                     )
                 })
                 .collect()
@@ -810,10 +881,10 @@ impl State {
         if std::thread::Builder::new()
             .name("age-files".into())
             .spawn(move || {
-                let fence = review.inspect().map_err(|_| "The Documents boundary could not be verified. Resolve its location before starting; no files were processed.")
+                let fence = review.inspect().map_err(|_| "The Documents boundary could not be verified. Refresh or repair the library location even if you chose an explicit output. No files were processed.")
                     .and_then(|fence| {
-                        if implicit.as_ref().is_some_and(|root| fence.configured_root(root) != Some(true)) {
-                            Err("Create the Documents folder or choose another output. No files were processed.")
+                        if let Some(problem) = implicit.as_ref().and_then(|root| fence.default_problem(root)) {
+                            Err(problem)
                         } else { Ok(fence) }
                     });
                 let fence = match fence {
@@ -828,7 +899,7 @@ impl State {
                 };
                 let mut saved = 0;
                 let mut failed = 0;
-                for (offset, (indices, mut sources, destination, document, use_library)) in
+                for (offset, (indices, mut sources, destination, document, selection)) in
                     jobs.into_iter().enumerate()
                 {
                     if close_requested.load(Ordering::Relaxed) {
@@ -856,13 +927,16 @@ impl State {
                             }
                         });
                     };
+                    let policy = adapter::OutputPolicy {
+                        fence: &fence,
+                        selection: selection.as_ref(),
+                    };
                     let result = if packing {
                         adapter::pack_checked(
                             &sources,
                             &destination,
                             operation.clone(),
-                            &fence,
-                            use_library,
+                            policy,
                             zip_export,
                             notify,
                         )
@@ -881,8 +955,7 @@ impl State {
                         adapter::run_checked(
                             job,
                             document.as_ref(),
-                            &fence,
-                            use_library,
+                            policy,
                             unpacking,
                             notify,
                         )
@@ -1120,20 +1193,18 @@ fn output_path(source: &Path, folder: Option<&Path>, mode: Mode, archive: bool) 
         .join(name)
 }
 
-/// Show just the basename, stripping characters that can spoof filename layout.
+const OUTPUT_PARENT_REQUIRED: &str = "Couldn’t pin the output parent. Choose a new name under an existing private parent (mode 0700) with no symbolic links.";
+
+fn picker_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?;
+    let exact = name.to_str()?;
+    (crate::documents::path_text(name) == exact).then(|| exact.to_owned())
+}
+
+/// Show just the basename, escaping characters that can spoof filename layout.
 pub(crate) fn display_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || "Selected location".into(),
-        |name| {
-            name.to_string_lossy()
-                .chars()
-                .filter(|c| {
-                    !c.is_control()
-                        && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                })
-                .collect()
-        },
-    )
+    path.file_name()
+        .map_or_else(|| "Selected location".into(), crate::documents::path_text)
 }
 
 #[cfg(test)]

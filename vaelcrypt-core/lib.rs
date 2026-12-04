@@ -144,6 +144,9 @@ pub enum Publication {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// The opened output parent did not match the live chooser-approved object.
+    #[error("the selected output folder changed; choose it again")]
+    ReviewedOutputChanged,
     /// The opened ancestry could not be verified against the protected library.
     #[error("destination is inside an excluded library or its identity could not be verified")]
     LibraryOutputBoundary,

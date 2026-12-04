@@ -114,8 +114,13 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                 let total = inventory.rows.len();
                 col().gap(8.0)
                     .child(filter_bar(s, "documents-search", "Filter filenames or formats", &docs.search, |s| &mut s.documents.search, &results, enabled))
+                    .children(inventory.limited.then(|| ink(
+                        "Partial inventory: search only covers inspected entries. Use a smaller folder or locate the remaining files in the file manager.",
+                        BODY, p.warning,
+                    ).wrap().role("status")))
                     .child(ink(
                         if docs.loading || docs.problem.is_some() { "Previous inventory · not current".into() }
+                        else if inventory.limited && results.indices.is_empty() { "No matches in the inspected entries.".into() }
                         else if total == 0 && inventory.unreadable == 0 { "No recognized encrypted documents.".into() }
                         else if total == 0 { "No readable matches. Some entries could not be inspected.".into() }
                         else if results.indices.is_empty() { format!("No matches · {total} recognized") }
@@ -136,10 +141,6 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                                 }
                             }) } else { node }
                         })))
-                    .children(inventory.limited.then(|| ink(
-                        "Partial inventory: this folder exceeds the scan limit. Search only covers inspected entries. Use a smaller folder or locate the remaining files in the file manager.",
-                        BODY, p.warning,
-                    ).wrap().role("status")))
                     .children((inventory.skipped + inventory.incomplete + inventory.unreadable > 0).then(|| {
                         ink(format!("{} skipped (links, staging, or unrecognized) · {} incomplete ZIP pairs · {} unreadable.",
                             inventory.skipped, inventory.incomplete, inventory.unreadable), BODY, p.quiet).wrap()

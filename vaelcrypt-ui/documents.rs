@@ -39,7 +39,7 @@ impl Kind {
         match self {
             Self::Age => "age marker · contents unknown",
             Self::ArchiveHint => "age marker · TAR filename hint",
-            Self::Zip => "ZIP · encrypted first entry",
+            Self::Zip => "ZIP · first-entry encryption flag",
             Self::Delivery => "ZIP delivery · ZIP and age markers",
         }
     }
@@ -121,9 +121,74 @@ pub(crate) struct LibraryFence {
     libraries: Vec<(PathBuf, LibraryLocation)>,
 }
 
+/// A chooser-approved directory object. The path is only its requested spelling.
+#[derive(Clone)]
+pub(crate) struct OutputSelection {
+    pub(crate) path: PathBuf,
+    parent: Option<Arc<Dir>>,
+}
+
+impl OutputSelection {
+    /// Remember even an unusable choice so it cannot silently fall back.
+    pub(crate) fn record(path: PathBuf, folder: bool) -> Self {
+        Self::pin(path.clone(), folder).unwrap_or(Self { path, parent: None })
+    }
+
+    /// Whether the selection identified an existing directory at approval.
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.parent.is_some()
+    }
+
+    /// Pin a chosen folder, or the existing parent of a chosen exact output.
+    /// This does not create anything or waive the publisher's trust policy.
+    pub(crate) fn pin(path: PathBuf, folder: bool) -> io::Result<Self> {
+        let parent = if folder {
+            path.as_path()
+        } else {
+            path.parent()
+                .filter(|_| path.file_name().is_some())
+                .ok_or(io::ErrorKind::InvalidInput)?
+        };
+        let parent = Arc::new(open_root(parent)?);
+        Ok(Self {
+            path,
+            parent: Some(parent),
+        })
+    }
+
+    /// Match the native publisher's actual parent against the still-live object.
+    pub(crate) fn check(&self, ancestry: &[std::fs::File]) -> vaelcrypt_core::Result<()> {
+        use vaelcrypt_core::Error::ReviewedOutputChanged;
+        let actual = ancestry
+            .last()
+            .ok_or(ReviewedOutputChanged)?
+            .try_clone()
+            .and_then(|file| Dir::from_std_file(file).dir_metadata())
+            .map_err(|_| ReviewedOutputChanged)?;
+        let selected = self
+            .parent
+            .as_ref()
+            .ok_or(ReviewedOutputChanged)?
+            .dir_metadata()
+            .map_err(|_| ReviewedOutputChanged)?;
+        if Object::of(&actual) != Object::of(&selected) {
+            return Err(ReviewedOutputChanged);
+        }
+        Ok(())
+    }
+}
+
 enum LibraryLocation {
     Present(Dir),
-    Missing { ancestor: Dir, next: OsString },
+    Missing {
+        ancestor: Dir,
+        next: OsString,
+    },
+    NonDirectory {
+        ancestor: Dir,
+        next: OsString,
+        file: File,
+    },
 }
 
 pub(crate) struct LibraryReview {
@@ -174,12 +239,23 @@ impl LibraryReview {
 }
 
 impl LibraryFence {
-    /// Identify an explicit spelling of a library, including an absent one.
-    pub(crate) fn configured_root(&self, root: &Path) -> Option<bool> {
-        self.libraries
-            .iter()
-            .find(|(path, _)| path == root)
-            .map(|(_, held)| matches!(held, LibraryLocation::Present(_)))
+    /// Identify a configured library spelling, even when it is unavailable.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_configured_root(&self, root: &Path) -> bool {
+        self.libraries.iter().any(|(path, _)| path == root)
+    }
+
+    /// Distinguish a repairable absence from an obstruction at the default.
+    pub(crate) fn default_problem(&self, root: &Path) -> Option<&'static str> {
+        match self.libraries.iter().find(|(path, _)| path == root) {
+            Some((_, LibraryLocation::Present(_))) => None,
+            Some((_, LibraryLocation::NonDirectory { .. })) => Some(
+                "A regular file blocks the Documents location. Repair the path or choose an explicit output outside Documents. No files were processed.",
+            ),
+            _ => Some(
+                "Create the Documents folder or choose another output. No files were processed.",
+            ),
+        }
     }
 
     /// Revalidate roots against snapshots and compare the actual backend's
@@ -209,6 +285,13 @@ impl LibraryFence {
                 .map(|meta| Object::of(&meta))
                 .map_err(|_| LibraryOutputBoundary)
         };
+        let blocks_edge = |held: Object, next: &OsStr| {
+            ids.last() == Some(&held)
+                && output.file_name().is_some_and(|leaf| {
+                    leaf.as_encoded_bytes()
+                        .eq_ignore_ascii_case(next.as_encoded_bytes())
+                })
+        };
         for (root, held) in &self.libraries {
             match (held, locate_root(root)) {
                 (LibraryLocation::Present(held), Ok(LibraryLocation::Present(current))) => {
@@ -231,8 +314,34 @@ impl LibraryFence {
                     let held = identity(ancestor)?;
                     if held != identity(&current)?
                         || next != &current_next
-                        || (ids.last() == Some(&held)
-                            && output.file_name() == Some(next.as_os_str()))
+                        || blocks_edge(held, next)
+                        || output.starts_with(root)
+                    {
+                        return Err(LibraryOutputBoundary);
+                    }
+                }
+                (
+                    LibraryLocation::NonDirectory {
+                        ancestor,
+                        next,
+                        file,
+                    },
+                    Ok(LibraryLocation::NonDirectory {
+                        ancestor: current,
+                        next: current_next,
+                        file: current_file,
+                    }),
+                ) if ciphertext => {
+                    let held = identity(ancestor)?;
+                    let object = |file: &File| {
+                        file.metadata()
+                            .map(|meta| Object::of(&meta))
+                            .map_err(|_| LibraryOutputBoundary)
+                    };
+                    if held != identity(&current)?
+                        || next != &current_next
+                        || object(file)? != object(&current_file)?
+                        || blocks_edge(held, next)
                         || output.starts_with(root)
                     {
                         return Err(LibraryOutputBoundary);
@@ -321,7 +430,7 @@ fn creation_problem(error: vaelcrypt_core::Error) -> Problem {
             "Can’t create Documents here: the native location must be on local Btrfs. Choose a different output folder in Queue."
         }
         Error::ArchiveDirectoryPermissions => {
-            "Can’t verify a private Documents folder. The app-data and Documents folders must be owned by you and have owner-only access. Check them, then refresh."
+            "Can’t verify a private Documents folder. The vaelcrypt folder and its docs child must be owned by you with mode 0700. Check them, then refresh."
         }
         Error::ArchiveDestination(_) | Error::OutputExists => {
             "Can’t verify the native Documents path. Check for links, conflicting entries, changed folders, or ancestors writable by others, then refresh."
@@ -368,6 +477,7 @@ fn open_root(path: &Path) -> io::Result<Dir> {
     match locate_root(path)? {
         LibraryLocation::Present(dir) => Ok(dir),
         LibraryLocation::Missing { .. } => Err(io::ErrorKind::NotFound.into()),
+        LibraryLocation::NonDirectory { .. } => Err(io::ErrorKind::NotADirectory.into()),
     }
 }
 
@@ -413,6 +523,17 @@ fn locate_root(path: &Path) -> io::Result<LibraryLocation> {
             }
             Err(error) => return Err(error),
         };
+        if !linked(&before) && before.is_file() {
+            let file = regular(&dir, name)?;
+            if Object::of(&before) != Object::of(&file.metadata()?) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return Ok(LibraryLocation::NonDirectory {
+                ancestor: dir,
+                next: name.to_owned(),
+                file,
+            });
+        }
         dir = checked_child_dir(&dir, name, before)?;
     }
     Ok(LibraryLocation::Present(dir))
@@ -1079,6 +1200,207 @@ mod tests {
             Err(vaelcrypt_core::Error::LibraryOutputBoundary)
         ));
         assert!(!app.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_output_parent_replacement_is_refused_for_file_zip_and_plaintext() {
+        use crate::adapter::{self, Failure, Job, Operation, OutputPolicy};
+        use std::os::unix::fs::DirBuilderExt;
+        let home = directories::BaseDirs::new().unwrap();
+        let fixture = tempfile::tempdir_in(home.home_dir()).unwrap();
+        let parent = fixture.path().join("selected");
+        let original = fixture.path().join("original");
+        let mkdir = || fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        mkdir();
+        let cipher = parent.join("out.age");
+        let folder = OutputSelection::pin(parent.clone(), true).unwrap();
+        let exact = OutputSelection::pin(parent.join("bundle"), false).unwrap();
+        let library = fixture.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let documents = Documents {
+            native_root: Some(library.clone()),
+            root: Some(library),
+            ..Documents::default()
+        };
+        let fence = LibraryReview::for_documents(&documents).inspect().unwrap();
+        let policy = |selection| OutputPolicy {
+            fence: &fence,
+            selection: Some(selection),
+        };
+        let input = fixture.path().join("in");
+        fs::write(&input, b"fixture").unwrap();
+        let identity = fixture.path().join("identity");
+        let recipient =
+            vaelcrypt_core::generate_identity(&identity, vaelcrypt_core::KeyKind::Age).unwrap();
+        let operation = || Operation::EncryptRecipients(vec![recipient.clone()]);
+        fs::rename(&parent, &original).unwrap();
+        mkdir();
+        assert_eq!(
+            adapter::run_checked(
+                Job {
+                    source: input.clone(),
+                    destination: cipher,
+                    operation: operation(),
+                },
+                None,
+                policy(&folder),
+                false,
+                |_| {}
+            ),
+            Err(Failure::ReviewedOutputChanged)
+        );
+        for zip in [false, true] {
+            assert_eq!(
+                adapter::pack_checked(
+                    std::slice::from_ref(&input),
+                    &exact.path,
+                    operation(),
+                    policy(&exact),
+                    zip,
+                    |_| {}
+                ),
+                Err(Failure::ReviewedOutputChanged)
+            );
+        }
+        let age = fixture.path().join("input.age");
+        vaelcrypt_core::write_new_ciphertext_file(&age, |output| {
+            vaelcrypt_core::encrypt(
+                fs::File::open(&input)?,
+                output,
+                vaelcrypt_core::Encryption::Recipients(std::slice::from_ref(&recipient)),
+                false,
+            )
+        })
+        .unwrap();
+        let tar = fixture.path().join("input.tar.zst.age");
+        vaelcrypt_core::create_archive(
+            std::slice::from_ref(&input),
+            &tar,
+            vaelcrypt_core::Encryption::Recipients(&[recipient]),
+        )
+        .unwrap();
+        for (archive, source) in [(false, age), (true, tar)] {
+            assert_eq!(
+                adapter::run_checked(
+                    Job {
+                        source,
+                        destination: parent.join("plaintext"),
+                        operation: Operation::DecryptIdentity {
+                            path: identity.clone(),
+                            ssh_passphrase: None
+                        },
+                    },
+                    None,
+                    policy(&folder),
+                    archive,
+                    |_| {}
+                ),
+                Err(Failure::ReviewedOutputChanged)
+            );
+        }
+        assert_eq!(parent.read_dir().unwrap().count(), 0);
+        assert_eq!(original.read_dir().unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_identity_output_cannot_use_either_documents_root() {
+        use crate::adapter::{self, Failure};
+        let home = directories::BaseDirs::new().unwrap();
+        let fixture = tempfile::tempdir_in(home.home_dir()).unwrap();
+        let native = fixture.path().join("native");
+        let active = fixture.path().join("chosen");
+        let below = active.join("nested");
+        fs::create_dir(&native).unwrap();
+        fs::create_dir_all(&below).unwrap();
+        let documents = Documents {
+            native_root: Some(native.clone()),
+            root: Some(active),
+            ..Documents::default()
+        };
+        for parent in [native, below] {
+            let path = parent.join("secret-identity.txt");
+            let selection = OutputSelection::pin(path.clone(), false).unwrap();
+            for kind in [
+                vaelcrypt_core::KeyKind::Age,
+                vaelcrypt_core::KeyKind::SshEd25519,
+            ] {
+                assert_eq!(
+                    adapter::generate_checked_identity(
+                        &path,
+                        kind,
+                        LibraryReview::for_documents(&documents),
+                        &selection
+                    ),
+                    Err(Failure::DocumentsDestination)
+                );
+            }
+            assert_eq!(parent.read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regular_file_blocking_default_does_not_block_separate_ciphertext_output() {
+        use crate::adapter::{self, Completion, Failure, Job, Operation, OutputPolicy};
+        use std::os::unix::fs::DirBuilderExt;
+        let home = directories::BaseDirs::new().unwrap();
+        let fixture = tempfile::tempdir_in(home.home_dir()).unwrap();
+        let blocker = fixture.path().join("blocked");
+        fs::write(&blocker, b"leave this alone").unwrap();
+        let library = blocker.join("docs");
+        let documents = Documents {
+            native_root: Some(library.clone()),
+            root: Some(library.clone()),
+            ..Documents::default()
+        };
+        let fence = LibraryReview::for_documents(&documents).inspect().unwrap();
+        assert!(
+            fence
+                .default_problem(&library)
+                .unwrap()
+                .contains("regular file")
+        );
+        let source = fixture.path().join("input");
+        fs::write(&source, b"fixture").unwrap();
+        let parent = fixture.path().join("explicit");
+        let recipient: vaelcrypt_core::Recipient = age::x25519::Identity::generate()
+            .to_public()
+            .to_string()
+            .parse()
+            .unwrap();
+        let run = |parent: &Path, leaf: &str| {
+            let selection = OutputSelection::pin(parent.to_owned(), true).unwrap();
+            adapter::run_checked(
+                Job {
+                    source: source.clone(),
+                    destination: parent.join(leaf),
+                    operation: Operation::EncryptRecipients(vec![recipient.clone()]),
+                },
+                None,
+                OutputPolicy {
+                    fence: &fence,
+                    selection: Some(&selection),
+                },
+                false,
+                |_| {},
+            )
+        };
+        fs::create_dir(&parent).unwrap();
+        assert_eq!(
+            run(&parent, "file.age"),
+            Err(Failure::CiphertextDestination)
+        );
+        fs::remove_dir(&parent).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        assert_eq!(
+            run(&parent, "bad:name.age"),
+            Err(Failure::CiphertextDestination)
+        );
+        assert_eq!(run(&parent, "ok.age"), Ok(Completion::Saved));
+        assert!(parent.join("ok.age").is_file());
+        assert_eq!(fs::read(blocker).unwrap(), b"leave this alone");
     }
 
     #[test]

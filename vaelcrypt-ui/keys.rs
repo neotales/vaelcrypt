@@ -30,7 +30,7 @@ impl State {
     }
 
     pub(crate) fn generate_key(&mut self, kind: KeyKind, tx: &mut Tx) {
-        if !self.editable() || !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
+        if !self.editable() || !adapter::KEY_OUTPUT_AVAILABLE {
             return;
         }
         self.dialog = true;
@@ -49,11 +49,17 @@ impl State {
             move |s: &mut Self, result, _| {
                 s.dialog = false;
                 match result {
-                    Ok(Some(path)) => s.key_task(
-                        path,
-                        move |path| adapter::generate_identity(path, kind),
-                        "Private identity saved. Share only the public recipient below.",
-                    ),
+                    Ok(Some(path)) => {
+                        let review = crate::documents::LibraryReview::for_documents(&s.documents);
+                        match crate::documents::OutputSelection::pin(path, false) {
+                            Ok(selection) => s.key_task(
+                                selection.path.clone(),
+                                move |path| adapter::generate_checked_identity(path, kind, review, &selection),
+                                "Private identity saved. Share only the public recipient below.",
+                            ),
+                            Err(_) => s.keys.message = Some("Choose an existing private output folder with no symbolic links."),
+                        }
+                    }
                     Ok(None) => {}
                     Err(_) => s.keys.message = Some("The save dialog is unavailable."),
                 }
