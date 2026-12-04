@@ -1103,6 +1103,63 @@ fn arrow_navigation_keeps_the_selected_area_focused_after_remount() {
     assert!(rt.state.queue.is_empty());
 }
 
+#[test]
+fn group_member_picker_keeps_checks_and_find_focuses_its_visible_filter() {
+    use crate::{
+        keybook::{Choice, ContactEntry, Tab},
+        model::Page,
+    };
+    let fixture = tempfile::tempdir().unwrap();
+    let mut book = vaelcrypt_core::Keybook::open(&fixture.path().join("keybook")).unwrap();
+    book.create_group("team").unwrap();
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::default());
+    rt.update(|s, _| {
+        s.keybook.catalog_loaded = true;
+        s.keybook.catalog.contacts.push(ContactEntry {
+            name: "alice".into(),
+            fingerprints: vec![],
+        });
+        s.keybook.group_name = rune::TextEdit::new("team");
+        s.keybook.group_detail = Some(book.inspect_group("team").unwrap());
+    });
+    rt.frame(0.0);
+    click(&mut rt, "nav-groups");
+    click(&mut rt, "book-group-add");
+    click(&mut rt, "book-contact-alice");
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.paste("ali*");
+    rt.frame(0.02);
+    assert_eq!(rt.state.keybook.member_search.text, "ali*");
+    assert!(
+        rt.state
+            .keybook
+            .member_selected
+            .contains(&Choice::Contact("alice".into()))
+    );
+    click(&mut rt, "nav-keys");
+    assert!(rt.state.keybook.tab == Tab::Saved);
+    click(&mut rt, "nav-groups");
+    assert!(rt.state.page == Page::Groups && rt.state.keybook.member_picker);
+    assert!(rt.state.keybook.group_review.is_none());
+    assert_eq!(rt.state.keybook.member_search.text, "ali*");
+    assert!(
+        rt.state
+            .keybook
+            .member_selected
+            .contains(&Choice::Contact("alice".into()))
+    );
+    assert!(rt.find("book-search").is_some());
+    click(&mut rt, "book-cancel-picker");
+    assert!(rt.state.keybook.member_selected.is_empty());
+    assert!(rt.find("book-group-add").is_some());
+}
+
 #[cfg(any(
     target_os = "linux",
     all(

@@ -512,19 +512,19 @@ fn window(s: &State, p: &Palette, page: El) -> El {
             }
             if event.is_command('f') {
                 let key = if s.keybook.open && !s.keys.open {
-                    match s.keybook.tab {
-                        crate::keybook::Tab::Browse => "book-search",
-                        crate::keybook::Tab::Saved => "saved-key-search",
-                        crate::keybook::Tab::Groups => "group-search",
-                        _ => return false,
-                    }
-                } else if s.page == Page::Documents {
-                    "documents-search"
+                    s.visible_keybook_filter()
+                } else if s.page == Page::Documents
+                    && s.documents.detail.is_none()
+                    && s.documents.inventory.is_some()
+                {
+                    Some("documents-search")
                 } else {
-                    return false;
+                    None
                 };
-                tx.focus(key, true);
-                return true;
+                return key.is_some_and(|key| {
+                    tx.focus(key, true);
+                    true
+                });
             }
             if event.key == Key::Escape && s.keybook.open {
                 return s.cancel_keybook_review(tx);

@@ -417,7 +417,14 @@ fn match_count(s: &State, p: &Palette, matches: usize, total: usize) -> El {
         } else if matches == 0 {
             format!("No matches · {total} saved")
         } else {
-            format!("{matches} of {total} · scroll for more")
+            format!(
+                "{matches} of {total}{}",
+                if matches > 5 {
+                    " · scroll for more"
+                } else {
+                    ""
+                }
+            )
         },
         BODY,
         p.quiet,
@@ -536,9 +543,14 @@ fn saved(s: &State, p: &Palette) -> El {
                         &s.appearance.palette,
                         &name,
                         &format!(
-                            "{} · {} pins",
+                            "{} · {} {}",
                             contact_kind(&name),
-                            entry.fingerprints.len()
+                            entry.fingerprints.len(),
+                            if entry.fingerprints.len() == 1 {
+                                "pin"
+                            } else {
+                                "pins"
+                            },
                         ),
                         false,
                         valid,
@@ -1039,6 +1051,7 @@ fn group_review(s: &State, p: &Palette, review: &GroupAddition) -> El {
 }
 
 fn group_removal(s: &State, p: &Palette, removal: &GroupRemoval) -> El {
+    let member = &removal.inspection.members()[removal.index];
     col()
         .gap(10.0)
         .child(ink(
@@ -1047,6 +1060,7 @@ fn group_removal(s: &State, p: &Palette, removal: &GroupRemoval) -> El {
             p.ink,
         ).wrap_anywhere())
         .child(ink(member_summary(&removal.inspection.members()[removal.index]), BODY, p.ink).wrap_anywhere())
+        .children(inline_key(p, member))
         .child(ink(
             "This removes only the direct membership. The recipient could still belong to the group through other members. Already confirmed queue keys do not change.",
             BODY,
@@ -1062,16 +1076,29 @@ fn group_delete(s: &State, p: &Palette, group: &vaelcrypt_core::GroupInspection)
         .gap(10.0)
         .child(ink(format!("Delete group {}?", group.name()), LABEL, p.ink).wrap_anywhere())
         .child(ink(
-            "This also removes references to this group from other groups. Saved public keys, other groups and confirmed queue keys are not deleted.",
+            "This deletes direct memberships and references from other groups. The separate Saved public keys catalog, other groups and confirmed queue keys are unchanged.",
             BODY,
             p.warning,
         ).wrap())
         .children((!group.parents().is_empty()).then(|| scroll("book-group-parents", col().gap(4.0)
             .child(ink("Groups losing a direct reference:", LABEL, p.ink))
             .children(group.parents().iter().map(|name| ink(name, BODY, p.ink).wrap_anywhere())))))
+        .children(group.members().iter().any(|member| matches!(member, Member::Key(_))).then(|| scroll(
+            "book-group-inline-keys", col().gap(6.0).children(group.members().iter().filter_map(|member| inline_key(p, member))),
+        )))
         .child(row().w_full().flex_wrap().gap(8.0)
             .child(button(p, "book-group-cancel-delete", "Cancel", false, s.editable(), State::discard_review).autofocus())
             .child(button(p, "book-group-confirm-delete", "Delete this group", true, s.editable(), State::apply_group_delete)))
+}
+
+fn inline_key(p: &Palette, member: &Member) -> Option<El> {
+    let Member::Key(key) = member else {
+        return None;
+    };
+    Some(col().gap(3.0)
+        .child(ink("This inline recipient may have no other saved copy. Copy the full public key below before confirming, or use vcrypt group show --raw-members GROUP.", BODY, p.warning).wrap())
+        .child(fingerprint(p, "Inline · ", &key.into()))
+        .child(ink(key.as_str(), BODY.mono(), p.ink).wrap_anywhere().selectable(true)))
 }
 
 fn member_summary(member: &Member) -> String {

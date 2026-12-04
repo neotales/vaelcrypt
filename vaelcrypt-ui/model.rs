@@ -192,6 +192,9 @@ impl State {
         if !self.editable() {
             return;
         }
+        if self.page == Page::Groups {
+            self.suspend_group_picker();
+        }
         self.close_keybook();
         self.keys.open = false;
         self.over = false;
@@ -205,6 +208,9 @@ impl State {
             } else {
                 Tab::Saved
             };
+            if page == Page::Groups && self.restore_group_picker() && !tx.focus_visible() {
+                tx.focus_when_shown("book-search", true);
+            }
             self.ensure_catalog();
         }
         if page == Page::Documents {

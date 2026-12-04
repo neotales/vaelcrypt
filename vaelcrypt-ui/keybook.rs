@@ -157,6 +157,12 @@ pub(crate) struct CachedSelection {
     entries: BTreeSet<u64>,
 }
 
+#[derive(Default)]
+struct SuspendedPicker {
+    groups: bool,
+    checks: BTreeSet<Choice>,
+}
+
 pub(crate) struct KeybookPage {
     pub(crate) open: bool,
     pub(crate) busy: bool,
@@ -178,6 +184,7 @@ pub(crate) struct KeybookPage {
     pub(crate) picker_detail: Option<Choice>,
     pub(crate) member_picker: bool,
     pub(crate) member_selected: BTreeSet<Choice>,
+    suspended_picker: Option<SuspendedPicker>,
     pub(crate) adding_group: bool,
     pub(crate) contact_detail: Option<String>,
     pub(crate) contact_removal: Option<RemovalReview>,
@@ -229,6 +236,7 @@ impl Default for KeybookPage {
             picker_detail: None,
             member_picker: false,
             member_selected: BTreeSet::new(),
+            suspended_picker: None,
             adding_group: false,
             contact_detail: None,
             contact_removal: None,
@@ -281,6 +289,58 @@ impl State {
         self.keybook.member_selected.clear();
     }
 
+    /// Keep checks from Groups when leaving; a pending write review must be rebuilt.
+    pub(crate) fn suspend_group_picker(&mut self) {
+        if self.keybook.member_picker {
+            self.keybook.suspended_picker = Some(SuspendedPicker {
+                groups: self.keybook.picker_groups,
+                checks: std::mem::take(&mut self.keybook.member_selected),
+            });
+        }
+    }
+
+    /// Resume a Groups picker, never an actionable pre-navigation write review.
+    pub(crate) fn restore_group_picker(&mut self) -> bool {
+        if let Some(picker) = self.keybook.suspended_picker.take()
+            && self.keybook.inspected_group().is_some()
+        {
+            self.keybook.member_picker = true;
+            self.keybook.picker_groups = picker.groups;
+            self.keybook.member_selected = picker.checks;
+            self.keybook.tab = Tab::Browse;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Only return a filter rendered by the current subview.
+    pub(crate) fn visible_keybook_filter(&self) -> Option<&'static str> {
+        let book = &self.keybook;
+        if book.catalog_loading {
+            return None;
+        }
+        match book.tab {
+            Tab::Browse if book.picker_detail.is_none() && book.selection_review.is_none() => {
+                Some("book-search")
+            }
+            Tab::Saved if book.contact_detail.is_none() && book.contact_removal.is_none() => {
+                Some("saved-key-search")
+            }
+            Tab::Groups
+                if !book.member_picker
+                    && !book.adding_group
+                    && book.inspected_group().is_none()
+                    && book.group_review.is_none()
+                    && book.group_removal.is_none()
+                    && book.group_delete.is_none() =>
+            {
+                Some("group-search")
+            }
+            _ => None,
+        }
+    }
+
     fn clear_keybook_reviews(&mut self) {
         self.keybook.local_review = None;
         self.keybook.forge_review = None;
@@ -325,6 +385,10 @@ impl State {
                         book.revision = book.revision.wrapping_add(1);
                         book.catalog_loaded = true;
                         book.catalog_failed = false;
+                    }
+                    Err(Error::KeybookNotPrivate) => {
+                        book.catalog_failed = true;
+                        book.message = book_error(&Error::KeybookNotPrivate);
                     }
                     Err(_) => {
                         book.catalog_failed = true;
@@ -710,11 +774,12 @@ impl State {
     }
 
     /// Open an independent member picker scoped to the inspected group.
-    pub(crate) fn open_member_picker(&mut self, _: &mut Tx) {
+    pub(crate) fn open_member_picker(&mut self, tx: &mut Tx) {
         if self.editable() && self.keybook.inspected_group().is_some() {
             self.keybook.member_picker = true;
             self.keybook.picker_groups = false;
             self.keybook.tab = Tab::Browse;
+            tx.focus_when_shown("book-search", true);
         }
     }
 
@@ -971,6 +1036,9 @@ impl State {
 
 fn book_error(error: &Error) -> &'static str {
     match error {
+        Error::KeybookNotPrivate => {
+            "The default keybook exposes relationship metadata. Close other clients and check ownership and permissions (0700 on the app data directory, 0600 on the database and any SQLite sidecars)."
+        }
         Error::Name => {
             "Invalid name. Use ASCII letters and digits, with dots, hyphens or underscores inside the name."
         }
