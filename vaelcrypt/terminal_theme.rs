@@ -134,9 +134,14 @@ impl TerminalStyle {
         let _ = writeln!(io::stdout().lock(), "{help}");
     }
 
-    /// Prints a diagnostic without styling its body or changing terminal defaults.
+    /// Writes a best-effort diagnostic. A failed stderr write never changes
+    /// the command's status, including after output has already committed.
     pub(super) fn report(&self, message: std::fmt::Arguments<'_>) {
-        eprintln!("{} {message}", self.stderr.label("vcrypt:"));
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{} {message}",
+            self.stderr.label("vcrypt:")
+        );
     }
 }
 

@@ -106,8 +106,9 @@ Options:
   can leave owner-only .vaelcrypt-stage-* directories on Linux (short names on
   macOS and Windows). Check the output's parent for leftovers once no extraction is running.
   Interrupted ZIP exports can also leave private staging with ZIP metadata.
-  A published-but-unsynced warning exits successfully: verify the shown
-  destination and do not retry. Passphrase unlock can use about 512 MiB;
+  Published output with unconfirmed durability exits successfully even if
+  stderr cannot show the warning. Verify the destination passed to -o and
+  do not retry. Passphrase unlock can use about 512 MiB;
   the extraction deadline cannot interrupt it.
   Use trusted source and destination directories, and keep bundle inputs
   unchanged during sealing. Age detects ciphertext changes, not who sent it.

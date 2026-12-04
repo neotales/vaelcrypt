@@ -2,7 +2,7 @@
 
 use age::secrecy::ExposeSecret;
 use std::{
-    fs,
+    fs::{self, File},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output},
@@ -59,7 +59,7 @@ fn failed_precommit_flush_rolls_back_but_failed_parent_flush_is_a_successful_war
 
     for (verb, before) in [("extract", "descendant"), ("zip", "root")] {
         let dest = parent.join(verb);
-        let run = |phase: Option<&str>| {
+        let run = |dest: &Path, phase: Option<&str>, stderr_sink: Option<File>| {
             let mut command = cli();
             match verb {
                 "extract" => {
@@ -71,47 +71,70 @@ fn failed_precommit_flush_rolls_back_but_failed_parent_flush_is_a_successful_war
                         .arg(&input);
                 }
             }
-            command.arg("-o").arg(&dest);
+            command.arg("-o").arg(dest);
             if let Some(phase) = phase {
                 command
                     .env("LD_PRELOAD", &preload)
                     .env("VAELCRYPT_TEST_SYNC_PARENT", &parent)
                     .env("VAELCRYPT_TEST_SYNC_PHASE", phase);
             }
+            if let Some(sink) = stderr_sink {
+                command.stderr(sink);
+            }
             command.output().unwrap()
         };
         let count = parent.read_dir().unwrap().count();
-        let failed = run(Some(before));
+        let failed = run(&dest, Some(before), None);
         assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
         assert!(stderr(&failed).contains("staging I/O failed"));
         assert!(!dest.exists());
         assert_eq!(parent.read_dir().unwrap().count(), count);
 
-        let warning = run(Some("parent"));
-        let message = stderr(&warning);
-        assert!(warning.status.success(), "{message}");
-        assert!(
-            message.contains("warning:")
-                && message.contains("durability")
-                && message.contains("do not retry"),
-            "{message}"
-        );
-        assert!(!message.contains("leftovers"), "{message}");
-        assert_eq!(parent.read_dir().unwrap().count(), count + 1);
-        let artifact = if verb == "extract" {
-            let file = dest.join("tree/nested/file.txt");
-            assert_eq!(fs::read(&file).unwrap(), payload);
-            file
-        } else {
-            assert!(dest.join("password.age").is_file());
-            dest.join("archive.zip")
-        };
-        let bytes = fs::read(&artifact).unwrap();
-        assert!(!bytes.is_empty());
-        let contender = run(None);
-        assert_eq!(contender.status.code(), Some(1), "{}", stderr(&contender));
-        assert!(stderr(&contender).contains("already exists"));
-        assert_eq!(fs::read(artifact).unwrap(), bytes);
-        assert_eq!(parent.read_dir().unwrap().count(), count + 1);
+        for (index, fail_stderr) in [false, true].into_iter().enumerate() {
+            let dest = if fail_stderr {
+                parent.join(format!("{verb}-full"))
+            } else {
+                dest.clone()
+            };
+            let sink = fail_stderr.then(|| File::options().write(true).open("/dev/full").unwrap());
+            let warning = run(&dest, Some("parent"), sink);
+            let message = stderr(&warning);
+            assert_eq!(
+                warning.status.code(),
+                Some(0),
+                "{verb}, failing stderr={fail_stderr}: {message}"
+            );
+            if !fail_stderr {
+                assert!(
+                    message.contains("warning:")
+                        && message.contains("durability")
+                        && message.contains("do not retry"),
+                    "{message}"
+                );
+                assert!(!message.contains("leftovers"), "{message}");
+            }
+            let expected_count = count + index + 1;
+            assert_eq!(parent.read_dir().unwrap().count(), expected_count);
+
+            let artifacts = if verb == "extract" {
+                let file = dest.join("tree/nested/file.txt");
+                assert_eq!(fs::read(&file).unwrap(), payload);
+                vec![file]
+            } else {
+                vec![dest.join("archive.zip"), dest.join("password.age")]
+            };
+            let bytes: Vec<_> = artifacts
+                .iter()
+                .map(|file| fs::read(file).unwrap())
+                .collect();
+            assert!(bytes.iter().all(|data| !data.is_empty()));
+            let contender = run(&dest, None, None);
+            assert_eq!(contender.status.code(), Some(1), "{}", stderr(&contender));
+            assert!(stderr(&contender).contains("already exists"));
+            for (file, original) in artifacts.iter().zip(&bytes) {
+                assert_eq!(&fs::read(file).unwrap(), original);
+            }
+            assert_eq!(parent.read_dir().unwrap().count(), expected_count);
+        }
     }
 }

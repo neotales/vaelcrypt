@@ -153,8 +153,8 @@ validation. Age protects integrity and confidentiality, not sender identity.
 Publication is atomic and does not replace existing output. On Linux the files
 and staging directories are synced before publication, and the parent afterward;
 this is not a power-loss guarantee. A parent-sync failure does not undo the
-rename. The CLI exits successfully with a warning and Rune marks the output
-saved with a warning. Verify the requested output; **do not retry**.
+rename. The CLI exits successfully and warns on stderr when it can; Rune marks
+the output saved with a warning. Verify the requested output; **do not retry**.
 Forced exit, a crash, or a
 cleanup error can leave an owner-only `.vaelcrypt-stage-*` directory containing
 plaintext. Check the extraction parent after an interruption. Remove leftover
