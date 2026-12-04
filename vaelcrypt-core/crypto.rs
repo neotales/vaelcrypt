@@ -504,29 +504,21 @@ fn check_passphrase(value: &SecretString) -> Result<()> {
     Ok(())
 }
 
-/// Stages sensitive data in a mode-0600 temporary file on Unix, then syncs and
-/// publishes it without replacing any existing entry. On other platforms returns
-/// [`Error::PrivateOutputUnsupported`] without opening a file or invoking `write`.
-/// Use a trusted, stable destination directory: a crash can leave the temporary
-/// file behind, and directory metadata is not synced. To require unnamed staging
-/// instead, use [`write_new_unnamed_file`].
+/// Stages sensitive data privately, syncs it, and publishes only after `write`
+/// succeeds, without replacing any existing entry. Use a trusted, stable output
+/// folder. This does not sync directory metadata or guarantee secure deletion.
+/// See [`write_new_unnamed_file`] for the filesystem requirements on Linux and macOS.
 pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    #[cfg(unix)]
-    {
-        publish_file(path, write)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, write);
-        Err(Error::PrivateOutputUnsupported)
-    }
+    write_new_unnamed_file(path, write)
 }
 
-/// Stages sensitive data in an unnamed mode-0600 inode, then syncs and publishes
-/// without replacement. Requires Linux, `O_TMPFILE` support in the destination
-/// filesystem and procfs for publication. Never falls back to a named temporary
-/// file. The path must end in a filename, not a separator or dot component.
-/// Use a trusted, stable destination directory; directory metadata is not synced.
+/// Stages sensitive data in an unlinked mode-0600 inode and publishes it without
+/// replacement only after `write` succeeds. Requires Linux with `O_TMPFILE` and
+/// procfs, or macOS with local APFS supporting descriptor-based cloning and an
+/// owner-controlled parent without an extended ACL. On macOS an empty file is
+/// created and unlinked before invoking `write`. No plaintext has a staging name.
+/// The path must end in a filename, not a separator or dot component. Use a trusted,
+/// stable destination directory; directory metadata is not synced.
 pub fn write_new_unnamed_file(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<()>,
@@ -535,7 +527,12 @@ pub fn write_new_unnamed_file(
     {
         publish_unnamed(path, write)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let (parent, name) = unix_private_destination(path)?;
+        crate::private_output_macos::publish(parent, name, write)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (path, write);
         Err(Error::PrivateOutputUnsupported)
@@ -581,7 +578,7 @@ fn vacant_parent(path: &Path) -> Result<&Path> {
     }
 }
 
-fn publication_error(error: io::Error) -> Error {
+pub(crate) fn publication_error(error: io::Error) -> Error {
     if error.kind() == io::ErrorKind::AlreadyExists {
         Error::OutputExists
     } else {
@@ -589,17 +586,11 @@ fn publication_error(error: io::Error) -> Error {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    use rustix::fs::{
-        AtFlags, Mode, OFlags, PROC_SUPER_MAGIC, fchmod, fstat, fstatfs, linkat, open, openat,
-        statat,
-    };
-    use rustix::io::Errno;
-    use std::os::fd::AsRawFd;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unix_private_destination(path: &Path) -> Result<(&Path, &std::ffi::OsStr)> {
     use std::os::unix::ffi::OsStrExt;
 
-    // Path::file_name normalizes `new/` and `new/.` to `new`, but linkat
+    // Path::file_name normalizes `new/` and `new/.` to `new`, but publication
     // must not publish a different path from the one the caller requested.
     let leaf = path
         .as_os_str()
@@ -613,6 +604,19 @@ fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> 
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    Ok((parent, name))
+}
+
+#[cfg(target_os = "linux")]
+fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    use rustix::fs::{
+        AtFlags, Mode, OFlags, PROC_SUPER_MAGIC, fchmod, fstat, fstatfs, linkat, open, openat,
+        statat,
+    };
+    use rustix::io::Errno;
+    use std::os::fd::AsRawFd;
+
+    let (parent, name) = unix_private_destination(path)?;
     let directory = open(
         parent,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,

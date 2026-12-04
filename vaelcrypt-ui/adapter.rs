@@ -50,6 +50,7 @@ pub(crate) enum Failure {
     Unlock,
     Stream,
     PrivateOutputUnsupported,
+    PrivateOutputMacDestination,
     UnnamedOutputFilesystem,
     UnnamedOutputProcfs,
     KeyGeneration,
@@ -83,7 +84,10 @@ impl Failure {
             Self::Unlock => "Couldn’t unlock the age file. Check the credentials and ciphertext.",
             Self::Stream => "Couldn’t finish processing the file. No output was saved.",
             Self::PrivateOutputUnsupported => {
-                "Desktop decryption and private key generation require Linux."
+                "This build cannot securely save decrypted files or private keys."
+            }
+            Self::PrivateOutputMacDestination => {
+                "Choose a folder you own on local APFS with ownership enabled, no extended ACL, and no group or other write permissions."
             }
             Self::UnnamedOutputFilesystem => {
                 "This destination cannot stage private data safely. Choose a folder on a filesystem that supports unnamed temporary files."
@@ -232,12 +236,8 @@ fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<
             })
         }
         operation => {
-            if !cfg!(target_os = "linux") {
-                return Err(if unpack {
-                    Failure::ArchiveUnsupported
-                } else {
-                    Failure::PrivateOutputUnsupported
-                });
+            if unpack && !cfg!(target_os = "linux") {
+                return Err(Failure::ArchiveUnsupported);
             }
             let mode = match operation {
                 Operation::DecryptPassphrase(passphrase) => Credentials::Passphrase(passphrase),
@@ -255,7 +255,7 @@ fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<
             if unpack {
                 core::extract_archive(&mut input, &job.destination, mode)
             } else {
-                core::write_new_unnamed_file(&job.destination, |output| {
+                core::write_new_file(&job.destination, |output| {
                     core::decrypt(&mut input, output, mode)?;
                     (input.notify)(Progress::Saving);
                     Ok(())
@@ -287,6 +287,7 @@ fn output_error(error: Error) -> Failure {
         }
         Error::UnnamedOutputFilesystem => Failure::UnnamedOutputFilesystem,
         Error::UnnamedOutputProcfs => Failure::UnnamedOutputProcfs,
+        Error::PrivateOutputMacDestination => Failure::PrivateOutputMacDestination,
         Error::KeyGeneration => Failure::KeyGeneration,
         Error::ArchiveDestination(_) => Failure::ArchiveDestination,
         Error::ArchiveDestinationIo(error) => Failure::ArchiveDestinationIo(error.kind()),
@@ -323,12 +324,9 @@ pub(crate) fn public_recipients(path: &Path) -> Result<String, Failure> {
         .join("\n"))
 }
 
-/// Saves an unencrypted private identity only via unnamed Linux staging.
+/// Saves an unencrypted private identity only via secure private staging.
 pub(crate) fn generate_identity(path: &Path, kind: KeyKind) -> Result<String, Failure> {
-    if !cfg!(target_os = "linux") {
-        return Err(Failure::PrivateOutputUnsupported);
-    }
-    core::generate_identity_unnamed(path, kind)
+    core::generate_identity(path, kind)
         .map(|key| key.as_str().to_owned())
         .map_err(output_error)
 }

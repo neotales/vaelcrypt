@@ -30,7 +30,7 @@ impl State {
     }
 
     pub(crate) fn generate_key(&mut self, kind: KeyKind, tx: &mut Tx) {
-        if !self.editable() || !cfg!(target_os = "linux") {
+        if !self.editable() || !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
             return;
         }
         self.dialog = true;

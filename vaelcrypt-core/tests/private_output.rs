@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
     fs,
@@ -86,4 +86,21 @@ fn published_private_output_has_mode_0600_even_under_a_restrictive_umask() {
         0o600
     );
     assert_eq!(fs::read(&path).unwrap(), b"private fixture");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn parent_with_extended_acl_is_rejected_before_plaintext_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = Command::new("/bin/chmod")
+        .args(["+a", "everyone allow read,file_inherit"])
+        .arg(dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(matches!(
+        write_new_unnamed_file(&dir.path().join("plaintext"), |_| panic!("writer ran")),
+        Err(Error::PrivateOutputMacDestination)
+    ));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }

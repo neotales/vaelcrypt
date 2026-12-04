@@ -278,7 +278,14 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             "start",
             action,
             true,
-            enabled && s.pending() > 0 && (is_encrypt || cfg!(target_os = "linux")),
+            enabled
+                && s.pending() > 0
+                && (is_encrypt
+                    || if s.archive {
+                        cfg!(target_os = "linux")
+                    } else {
+                        vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE
+                    }),
             State::start,
         ));
 
@@ -300,10 +307,10 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                     "Extraction writes named plaintext staging in the shown output’s parent. Use a private parent (mode 0700) with no symlinks or group/other-writable ancestors. An interruption or cleanup error can leave plaintext behind. Check that parent for owner-only .vaelcrypt-stage-* leftovers once no extraction is running."
                 } else if s.archive {
                     "Archive extraction requires Linux."
-                } else if cfg!(target_os = "linux") {
-                    "Decryption saves unencrypted files at the shown output paths. Use a trusted, private folder on a filesystem that supports unnamed staging."
+                } else if vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
+                    "Decryption saves unencrypted files at the shown output paths. Use a trusted, private folder on a supported filesystem."
                 } else {
-                    "Decryption to a file requires Linux in this build."
+                    "This build cannot securely save decrypted files."
                 },
                 BODY, p.warning,
             ).wrap()))
@@ -564,7 +571,7 @@ fn key_tools(s: &State, p: &Palette) -> El {
         "generate-age",
         "Generate age key…",
         true,
-        enabled && cfg!(target_os = "linux"),
+        enabled && vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE,
         |s, tx| s.generate_key(vaelcrypt_core::KeyKind::Age, tx),
     );
 
@@ -629,13 +636,13 @@ fn key_tools(s: &State, p: &Palette) -> El {
         .child(ink("Key management", TextStyle::new(22.0, 650.0), p.ink))
         .child(col().w_full().padding(14.0).gap(10.0).radius(13.0).fill(p.surface).border(1.0, p.border)
             .child(ink("01  /  IDENTITY FILES", MICRO, p.accent))
-            .child(ink(if cfg!(target_os = "linux") {
+            .child(ink(if vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
                 "Private identities are saved unencrypted. Choose a trusted, private folder. Share only public keys."
             } else {
-                "Key generation requires Linux in this build. You can still derive public keys from an identity file."
+                "This build cannot securely save new private keys. You can still derive public keys from an identity file."
             }, BODY, p.warning).wrap())
             .child(row().gap(8.0).child(generate)
-                .child(button(p, "generate-ssh", "Generate SSH Ed25519…", false, enabled && cfg!(target_os = "linux"),
+                .child(button(p, "generate-ssh", "Generate SSH Ed25519…", false, enabled && vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE,
                     |s, tx| s.generate_key(vaelcrypt_core::KeyKind::SshEd25519, tx)))
                 .child(button(p, "find-public", "Find public key…", false, enabled, State::find_public))))
         .child(output.radius(13.0).fill(p.surface).border(1.0, p.border))

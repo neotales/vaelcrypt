@@ -1,6 +1,6 @@
 //! Local age encryption and pinned public-recipient management for Vaelcrypt clients.
 //!
-//! Use [`write_new_file`] for plaintext on Unix, or [`write_new_ciphertext_file`]
+//! Use [`write_new_file`] for plaintext, or [`write_new_ciphertext_file`]
 //! for ciphertext, so a failed stream does not appear as a completed output file.
 //! Prefer dedicated age keys. SSH RSA support is intended for offline
 //! interoperability: the upstream RSA dependency has [a timing advisory]
@@ -47,6 +47,8 @@ mod crypto;
 mod identity;
 mod keybook;
 mod native_archive;
+#[cfg(target_os = "macos")]
+mod private_output_macos;
 mod progress;
 mod remote;
 mod sender;
@@ -71,6 +73,10 @@ pub use zip_export::{
     ZipPasswordDelivery, create_encrypted_zip, create_encrypted_zip_with_progress,
 };
 
+/// Whether this build has a private file publication backend. The destination
+/// must still satisfy that backend's filesystem and permission requirements.
+pub const PRIVATE_FILE_OUTPUT_AVAILABLE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
 /// Failures returned by the shared core. Messages do not echo user input or secrets.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -84,12 +90,17 @@ pub enum Error {
     /// The requested private filesystem staging is unavailable on this platform.
     #[error("private file output is not available on this platform")]
     PrivateOutputUnsupported,
-    /// The Linux destination filesystem does not support `O_TMPFILE`.
+    /// The filesystem does not support the required unlinked file publication.
     #[error("destination filesystem does not support unnamed private file output")]
     UnnamedOutputFilesystem,
     /// Linux publication is unavailable without accessible procfs descriptors.
     #[error("unnamed private file output requires accessible procfs")]
     UnnamedOutputProcfs,
+    /// macOS could not guarantee owner-only unlinked staging and publication.
+    #[error(
+        "private output requires local APFS with ownership enabled and a user-owned parent without group/other write access or extended ACLs"
+    )]
+    PrivateOutputMacDestination,
     /// The input was not a supported public key.
     #[error(
         "invalid or unsupported recipient (expected age X25519, ssh-ed25519, or ssh-rsa ≥ 2048 bits)"

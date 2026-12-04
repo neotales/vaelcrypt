@@ -60,12 +60,21 @@ interoperability.
 The **Keys** page generates age or SSH Ed25519 identities and derives shareable
 public keys from existing files. For an encrypted OpenSSH identity, the derived
 public key is its unverified embedded public key. Newly generated private keys
-are unencrypted. Choose trusted private destination folders for them and for
-decrypted files. Desktop decryption and key generation require Linux, procfs, and
-a destination filesystem that supports `O_TMPFILE`. The shared core stages data
-in an unnamed owner-only inode and publishes it without overwrite only on
-success; the desktop will not fall back to a named plaintext temporary file.
-This is not a disk-encryption guarantee.
+are unencrypted. Choose trusted, stable, private destination folders for them
+and for decrypted files. Both clients stage plaintext in an owner-only file
+and publish it without overwrite only on success. There is no weaker fallback:
+
+- **Linux:** the destination filesystem must support `O_TMPFILE`; accessible
+  procfs is required for publication.
+- **macOS:** requires local APFS with ownership enabled and descriptor-based
+  cloning. The output parent must be owned by you, have no extended ACL, and
+  not be writable by others. Vaelcrypt unlinks the empty staging file before
+  writing any plaintext and clones the completed file into place. An interruption
+  before unlinking can leave an empty `.vaelcrypt-empty-*` file. This backend
+  needs native verification before being considered supported.
+
+These guarantees do not cover disk encryption, secure deletion, or
+crash-durable publication.
 
 The desktop does not persist its queue or passphrases. It does not access the
 CLI vault, use the OS keyring or ssh-agent, or claim FIPS compliance.

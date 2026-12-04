@@ -16,14 +16,14 @@ pub enum KeyKind {
 /// Generates an unencrypted identity and atomically writes it to a new file.
 /// Returns only the public recipient; no separate public file is created.
 /// Requires a trusted destination directory; files are mode 0600 on Unix.
-/// This operation fails without writing on non-Unix platforms.
+/// Uses [`crate::write_new_file`] and its filesystem requirements.
 pub fn generate_identity(path: &Path, kind: KeyKind) -> Result<Recipient> {
     generate_with(path, kind, false)
 }
 
 /// Generates an unencrypted identity like [`generate_identity`], but requires
-/// unnamed staging on Linux. See [`crate::write_new_unnamed_file`] for the
-/// filesystem and publication requirements. No named temporary file is created.
+/// unnamed plaintext staging. See [`crate::write_new_unnamed_file`] for the
+/// filesystem and publication requirements.
 pub fn generate_identity_unnamed(path: &Path, kind: KeyKind) -> Result<Recipient> {
     generate_with(path, kind, true)
 }

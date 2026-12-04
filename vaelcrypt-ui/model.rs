@@ -608,7 +608,12 @@ impl State {
     pub(crate) fn start(&mut self, _: &mut Tx) {
         if !self.editable()
             || self.pending() == 0
-            || (self.archive && self.mode == Mode::Decrypt && !cfg!(target_os = "linux"))
+            || (self.mode == Mode::Decrypt
+                && if self.archive {
+                    !cfg!(target_os = "linux")
+                } else {
+                    !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE
+                })
         {
             return;
         }
