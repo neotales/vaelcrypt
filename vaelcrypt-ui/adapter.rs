@@ -51,6 +51,7 @@ pub(crate) enum Failure {
     Stream,
     PrivateOutputUnsupported,
     PrivateOutputMacDestination,
+    PrivateOutputWindowsDestination,
     UnnamedOutputFilesystem,
     UnnamedOutputProcfs,
     KeyGeneration,
@@ -88,6 +89,9 @@ impl Failure {
             }
             Self::PrivateOutputMacDestination => {
                 "Choose a folder you own on local APFS with ownership enabled, no extended ACL, and no group or other write permissions."
+            }
+            Self::PrivateOutputWindowsDestination => {
+                "Choose a trusted folder on a fixed local NTFS volume, outside junctions, links, or cloud placeholders. Private files must support an owner-only Windows DACL."
             }
             Self::UnnamedOutputFilesystem => {
                 "This destination cannot stage private data safely. Choose a folder on a filesystem that supports unnamed temporary files."
@@ -288,6 +292,7 @@ fn output_error(error: Error) -> Failure {
         Error::UnnamedOutputFilesystem => Failure::UnnamedOutputFilesystem,
         Error::UnnamedOutputProcfs => Failure::UnnamedOutputProcfs,
         Error::PrivateOutputMacDestination => Failure::PrivateOutputMacDestination,
+        Error::PrivateOutputWindowsDestination => Failure::PrivateOutputWindowsDestination,
         Error::KeyGeneration => Failure::KeyGeneration,
         Error::ArchiveDestination(_) => Failure::ArchiveDestination,
         Error::ArchiveDestinationIo(error) => Failure::ArchiveDestinationIo(error.kind()),

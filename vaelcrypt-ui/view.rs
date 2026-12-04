@@ -307,6 +307,8 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                     "Extraction writes named plaintext staging in the shown output’s parent. Use a private parent (mode 0700) with no symlinks or group/other-writable ancestors. An interruption or cleanup error can leave plaintext behind. Check that parent for owner-only .vaelcrypt-stage-* leftovers once no extraction is running."
                 } else if s.archive {
                     "Archive extraction requires Linux."
+                } else if cfg!(windows) {
+                    "Decryption saves unencrypted files. Windows uses a named, owner-only delete-on-close staging file on local NTFS. A system or storage failure can leave private staging behind."
                 } else if vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
                     "Decryption saves unencrypted files at the shown output paths. Use a trusted, private folder on a supported filesystem."
                 } else {
@@ -636,7 +638,9 @@ fn key_tools(s: &State, p: &Palette) -> El {
         .child(ink("Key management", TextStyle::new(22.0, 650.0), p.ink))
         .child(col().w_full().padding(14.0).gap(10.0).radius(13.0).fill(p.surface).border(1.0, p.border)
             .child(ink("01  /  IDENTITY FILES", MICRO, p.accent))
-            .child(ink(if vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
+            .child(ink(if cfg!(windows) {
+                "Private identities are saved unencrypted. Windows uses a named, owner-only delete-on-close staging file on local NTFS. A system or storage failure can leave private staging behind. Share only public keys."
+            } else if vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
                 "Private identities are saved unencrypted. Choose a trusted, private folder. Share only public keys."
             } else {
                 "This build cannot securely save new private keys. You can still derive public keys from an identity file."

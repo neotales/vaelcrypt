@@ -1,0 +1,183 @@
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+use vaelcrypt_core::{Error, write_new_file};
+
+#[test]
+fn current_process_exit_releases_unpublished_stage() {
+    const STAGE_TEST: &str = "VAELCRYPT_STAGE_TEST_DIRECTORY";
+    if let Some(root) = std::env::var_os(STAGE_TEST) {
+        let root = Path::new(&root);
+        write_new_file(&root.join("private").join("result"), |file| {
+            file.write_all(b"unpublished fixture")?;
+            file.sync_all()?;
+            fs::write(root.join("ready"), [])?;
+            loop {
+                std::thread::park();
+            }
+        })
+        .unwrap();
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let private = root.join("private");
+    fs::create_dir(&private).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "current_process_exit_releases_unpublished_stage"])
+        .env(STAGE_TEST, root)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ready = loop {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break false;
+        }
+        if root.join("ready").exists() {
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let entries = fs::read_dir(&private)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    let target_existed = private.join("result").exists();
+    #[cfg(windows)]
+    let staging_inaccessible = entries.len() == 1
+        && entries[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".vaelcrypt-private-")
+        && fs::read(&entries[0]).is_err();
+    let _ = child.kill();
+    assert!(!child.wait().unwrap().success());
+    assert!(ready, "writer never reached the staging checkpoint");
+    assert!(!target_existed);
+    #[cfg(unix)]
+    assert!(entries.is_empty(), "Unix plaintext must remain unnamed");
+    #[cfg(windows)]
+    assert!(staging_inaccessible, "Windows stage must be exclusive");
+    assert_eq!(fs::read_dir(&private).unwrap().count(), 0);
+}
+
+#[test]
+fn late_collision_keeps_the_competing_file_and_cleans_the_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("résultat.txt");
+    let outcome = write_new_file(&path, |file| {
+        file.write_all(b"discard me")?;
+        fs::write(&path, b"keep me")?;
+        Ok(())
+    });
+    assert!(matches!(outcome, Err(Error::OutputExists)));
+    assert_eq!(fs::read(&path).unwrap(), b"keep me");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_refuses_aliases_and_never_inherits_a_broad_dacl() {
+    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            ACCESS_ALLOWED_ACE,
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
+            OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    for invalid in [
+        "NUL.txt",
+        "CoM¹",
+        "name:stream",
+        "name. ",
+        "name\\",
+        "name\\.",
+    ] {
+        assert!(
+            matches!(
+                write_new_file(&dir.path().join(invalid), |_| panic!("writer ran")),
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "unexpected result for {invalid}"
+        );
+    }
+    let parent = dir.path().join("inherits");
+    fs::create_dir(&parent).unwrap();
+    assert!(
+        Command::new("icacls")
+            .arg(&parent)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(RX)"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let junction = dir.path().join("junction");
+    assert!(
+        Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&parent)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(write_new_file(&junction.join("must-not-exist"), |_| panic!("writer ran")).is_err());
+    fs::remove_dir(&junction).unwrap();
+    let output = parent.join("output");
+    write_new_file(&output, |file| {
+        file.write_all(b"test fixture")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+
+    let output = fs::File::open(output).unwrap();
+    let (mut owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
+    let (mut control, mut revision, mut ace) = (0, 0, null_mut());
+    // SAFETY: the handle remains live; owner/dacl and ACE are borrowed from
+    // the descriptor allocation that GetSecurityInfo returns.
+    unsafe {
+        assert_eq!(
+            GetSecurityInfo(
+                output.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor
+            ),
+            0
+        );
+        assert!(!dacl.is_null() && !owner.is_null());
+        assert_ne!(
+            GetSecurityDescriptorControl(descriptor, &mut control, &mut revision),
+            0
+        );
+        assert_ne!(control & SE_DACL_PROTECTED, 0);
+        assert_eq!((*dacl).AceCount, 1);
+        assert_ne!(GetAce(dacl, 0, &mut ace), 0);
+        let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+        assert_eq!((ace.Header.AceType, ace.Header.AceFlags), (0, 0));
+        assert_ne!(
+            EqualSid(owner, std::ptr::addr_of!(ace.SidStart).cast_mut().cast()),
+            0
+        );
+        LocalFree(descriptor);
+    }
+}

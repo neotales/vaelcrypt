@@ -42,9 +42,9 @@ cargo run --locked -p vaelcrypt-ui --release
    the previous close request; close the app again when ready. Confirm
    **Force quit now** to exit without waiting for a stalled
    worker. The latter can leave a ciphertext temporary file from encryption.
-   For individual file decryption and key generation, unpublished plaintext has
-   no temporary filename. Archive extraction instead uses a private staging
-   directory described below. Already published outputs stay in place.
+   Individual file decryption and key generation use the platform-specific
+   private staging below. Archive extraction instead uses a private staging
+   directory described separately. Already published outputs stay in place.
 
 Encrypt with a passphrase, or select **Age or SSH key** to paste public
 recipients (one per line) and/or choose recipients from the keybook. Supported
@@ -72,6 +72,17 @@ and publish it without overwrite only on success. There is no weaker fallback:
   writing any plaintext and clones the completed file into place. An interruption
   before unlinking can leave an empty `.vaelcrypt-empty-*` file. This backend
   needs native verification before being considered supported.
+- **Windows:** requires fixed local NTFS with persistent ACLs and hard links,
+  on a drive-letter path without junctions or other reparse points. The live
+  `.vaelcrypt-private-*` staging name is visible in the directory, but the file
+  is opened exclusively with a protected DACL granting access only to the
+  current user, and checked before any plaintext is written. Publication adds
+  a new link to the completed file without replacing an existing entry. NTFS
+  delete-on-close is intended to remove the staging name on normal exit or
+  process termination; an OS or storage failure can still leave private
+  staging residue. Check the destination after such a failure, and do not
+  remove staging while Vaelcrypt is running. This backend needs native
+  verification before being considered supported.
 
 These guarantees do not cover disk encryption, secure deletion, or
 crash-durable publication.

@@ -82,7 +82,7 @@ fn pin_approvals_cannot_be_applied_to_another_keybook() {
     assert_eq!(second.contacts(None).unwrap()[0].keys[0].as_str(), old);
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[test]
 fn private_output_fails_closed_before_writing_or_prompting() {
     let root = tempfile::tempdir().unwrap();

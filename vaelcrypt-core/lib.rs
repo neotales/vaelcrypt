@@ -9,7 +9,7 @@
 //! [a timing advisory]: https://rustsec.org/advisories/RUSTSEC-2023-0071.html
 //!
 //! ```
-//! # #[cfg(unix)]
+//! # #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 //! # fn main() -> vaelcrypt_core::Result<()> {
 //! use std::fs::File;
 //! use vaelcrypt_core::{
@@ -36,7 +36,7 @@
 //! assert_eq!(bytes_read, 15);
 //! # Ok(())
 //! # }
-//! # #[cfg(not(unix))]
+//! # #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 //! # fn main() {}
 //! ```
 
@@ -49,6 +49,8 @@ mod keybook;
 mod native_archive;
 #[cfg(target_os = "macos")]
 mod private_output_macos;
+#[cfg(windows)]
+mod private_output_windows;
 mod progress;
 mod remote;
 mod sender;
@@ -75,7 +77,8 @@ pub use zip_export::{
 
 /// Whether this build has a private file publication backend. The destination
 /// must still satisfy that backend's filesystem and permission requirements.
-pub const PRIVATE_FILE_OUTPUT_AVAILABLE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+pub const PRIVATE_FILE_OUTPUT_AVAILABLE: bool =
+    cfg!(any(target_os = "linux", target_os = "macos", windows));
 
 /// Failures returned by the shared core. Messages do not echo user input or secrets.
 #[derive(Debug, thiserror::Error)]
@@ -101,6 +104,11 @@ pub enum Error {
         "private output requires local APFS with ownership enabled and a user-owned parent without group/other write access or extended ACLs"
     )]
     PrivateOutputMacDestination,
+    /// Windows could not verify the private destination or security descriptor.
+    #[error(
+        "private output requires a trusted local NTFS folder without reparse points and an owner-only protected DACL on the new file"
+    )]
+    PrivateOutputWindowsDestination,
     /// The input was not a supported public key.
     #[error(
         "invalid or unsupported recipient (expected age X25519, ssh-ed25519, or ssh-rsa ≥ 2048 bits)"
@@ -124,7 +132,7 @@ pub enum Error {
     /// Failed to generate or serialize a private key.
     #[error("key generation failed")]
     KeyGeneration,
-    /// Secure key generation requires Unix file permissions in this release.
+    /// No secure key generation backend is available in this build.
     #[error("key generation is not available on this platform")]
     KeyGenerationUnsupported,
     /// The two terminal passphrase prompts did not match.

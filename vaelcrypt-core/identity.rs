@@ -29,7 +29,7 @@ pub fn generate_identity_unnamed(path: &Path, kind: KeyKind) -> Result<Recipient
 }
 
 fn generate_with(path: &Path, kind: KeyKind, require_unnamed: bool) -> Result<Recipient> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         use std::{fs::File, io::Write};
 
@@ -70,7 +70,7 @@ fn generate_with(path: &Path, kind: KeyKind, require_unnamed: bool) -> Result<Re
         }
         recipient.ok_or(Error::KeyGeneration)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (path, kind, require_unnamed);
         Err(Error::KeyGenerationUnsupported)

@@ -507,9 +507,20 @@ fn check_passphrase(value: &SecretString) -> Result<()> {
 /// Stages sensitive data privately, syncs it, and publishes only after `write`
 /// succeeds, without replacing any existing entry. Use a trusted, stable output
 /// folder. This does not sync directory metadata or guarantee secure deletion.
-/// See [`write_new_unnamed_file`] for the filesystem requirements on Linux and macOS.
+/// `write` must not duplicate or retain the staging handle.
+/// See [`write_new_unnamed_file`] for the filesystem requirements on Linux and
+/// macOS. Windows requires local fixed NTFS without reparse points in the
+/// destination path. Its owner-only staging file has a name and is opened
+/// delete-on-close; an OS or storage failure can still leave private residue.
 pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    write_new_unnamed_file(path, write)
+    #[cfg(windows)]
+    {
+        crate::private_output_windows::publish(path, write)
+    }
+    #[cfg(not(windows))]
+    {
+        write_new_unnamed_file(path, write)
+    }
 }
 
 /// Stages sensitive data in an unlinked mode-0600 inode and publishes it without
@@ -519,6 +530,8 @@ pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
 /// created and unlinked before invoking `write`. No plaintext has a staging name.
 /// The path must end in a filename, not a separator or dot component. Use a trusted,
 /// stable destination directory; directory metadata is not synced.
+/// Windows does not support this stricter variant; it returns an error
+/// without invoking `write`. `write` must not duplicate or retain the handle.
 pub fn write_new_unnamed_file(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<()>,

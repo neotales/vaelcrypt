@@ -114,10 +114,13 @@ Options:
   Configure a public key you control with 'key self set'; passphrase mode
   never uses it. '--no-self' skips auto-inclusion and does not remove explicit keys.
   Prefer dedicated age keys; SSH RSA is intended for offline interoperability.
-  CLI decryption to disk requires Unix private file staging. Encrypted OpenSSH
-  identities with more than 64 bcrypt rounds are not supported.
-  'key generate' writes a new unencrypted private key (Unix only) and prints only
-  the shareable public key. 'key public' reprints it from an identity file.
+  'decrypt' and 'key generate' require a trusted destination with private staging:
+  Linux O_TMPFILE and procfs, macOS local APFS without an extended parent ACL,
+  or Windows fixed local NTFS without reparse points. Windows uses a named,
+  owner-only delete-on-close stage; a system failure can leave private residue.
+  OpenSSH identities with more than 64 bcrypt rounds are not supported.
+  'key generate' writes a new unencrypted private key and prints only the
+  shareable public key. 'key public' reprints it from an identity file.
   For an encrypted SSH identity, 'key public' prints the unverified public field
   without unlocking the private key; it is not proof of a matching private key.
   'vault' is a Linux foreground pilot requiring a verified encrypted backup.

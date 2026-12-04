@@ -9,9 +9,11 @@ use rune::{
 };
 use std::{fs, path::Path};
 #[cfg(target_os = "linux")]
+use vaelcrypt_core as core;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use {
     crate::adapter::{self, Job, Operation},
-    vaelcrypt_core::{self as core, KeyKind},
+    vaelcrypt_core::KeyKind,
 };
 
 const TEST_SIZE: (f32, f32) = (700.0, 1000.0);
@@ -979,14 +981,16 @@ fn passphrase_round_trip_and_wrong_credential_leave_originals_untouched() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn age_identity_stays_private_and_corrupt_stream_is_never_published() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let identity = dir.path().join("identity.txt");
     let recipient = adapter::generate_identity(&identity, KeyKind::Age).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&identity).unwrap().permissions().mode() & 0o777,
         0o600
