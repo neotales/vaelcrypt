@@ -3,7 +3,7 @@
 use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
 use vaelcrypt_core::{
     Credentials, Encryption, Error, ProgressEvent, Publication, VerifiedCiphertextTarget,
-    create_archive_to, extract_checked_archive,
+    create_archive_to, create_recipient_zip_to, extract_checked_archive,
 };
 
 fn fixture() -> tempfile::TempDir {
@@ -18,7 +18,7 @@ fn fixture() -> tempfile::TempDir {
 fn ciphertext_publisher_refuses_a_late_collision_without_replacing_it() {
     let fixture = fixture();
     let output = fixture.path().join("sample.age");
-    let target = VerifiedCiphertextTarget::acquire(&output, &|chain| {
+    let target = VerifiedCiphertextTarget::acquire(&output, |chain| {
         assert!(!chain.is_empty());
         Ok(())
     })
@@ -40,7 +40,7 @@ fn concurrent_publishers_leave_exactly_one_complete_output() {
     let fixture = fixture();
     let output = fixture.path().join("race.age");
     let barrier = std::sync::Barrier::new(2);
-    let acquire = || VerifiedCiphertextTarget::acquire(&output, &|_| Ok(())).unwrap();
+    let acquire = || VerifiedCiphertextTarget::acquire(&output, |_| Ok(())).unwrap();
     let (first, second) = (acquire(), acquire());
     std::thread::scope(|scope| {
         let publish = |target: VerifiedCiphertextTarget, bytes: &'static [u8]| {
@@ -67,7 +67,7 @@ fn concurrent_publishers_leave_exactly_one_complete_output() {
 fn directory_and_dangling_link_are_not_vacant() {
     let fixture = fixture();
     let output = fixture.path().join("existing.age");
-    let acquire = || VerifiedCiphertextTarget::acquire(&output, &|_| Ok(()));
+    let acquire = || VerifiedCiphertextTarget::acquire(&output, |_| Ok(()));
     fs::create_dir(&output).unwrap();
     assert!(matches!(acquire(), Err(Error::OutputExists)));
     fs::write(output.join("keep"), b"keep").unwrap();
@@ -89,7 +89,7 @@ fn archive_rejects_its_own_destination_and_extraction_rejects_a_moved_parent() {
     let recipients = [identity.to_public().to_string().parse().unwrap()];
     let mode = || Encryption::Recipients(&recipients);
     let inside = fixture.path().join("inside.tar.zst.age");
-    let acquire = |path: &Path| VerifiedCiphertextTarget::acquire(path, &|_| Ok(())).unwrap();
+    let acquire = |path: &Path| VerifiedCiphertextTarget::acquire(path, |_| Ok(())).unwrap();
     assert!(matches!(
         create_archive_to(&[fixture.path().to_owned()], acquire(&inside), mode()),
         Err(Error::ArchiveDestination(_))
@@ -147,7 +147,7 @@ fn changing_the_authorized_parent_never_publishes_to_the_replacement() {
             .unwrap();
     };
     let mut log = Vec::new();
-    let acquire = |path: &Path| VerifiedCiphertextTarget::acquire(path, &|_| Ok(())).unwrap();
+    let acquire = |path: &Path| VerifiedCiphertextTarget::acquire(path, |_| Ok(())).unwrap();
     make_directory();
     let output = directory.join("sample.age");
     let acquired = acquire(&output);
@@ -188,4 +188,55 @@ fn changing_the_authorized_parent_never_publishes_to_the_replacement() {
         Publication::Synced
     );
     assert_eq!(fs::read(output).unwrap(), b"synthetic ciphertext");
+}
+
+#[test]
+fn file_and_zip_targets_reattest_policy_after_staging_before_commit() {
+    let fixture = fixture();
+    let input = fixture.path().join("source.txt");
+    fs::write(&input, b"synthetic input").unwrap();
+    let library = fixture.path().join("library");
+    let previous = fixture.path().join("prior-library");
+    let outputs = fixture.path().join("outputs");
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&outputs).unwrap();
+
+    let recipients = [age::x25519::Identity::generate()
+        .to_public()
+        .to_string()
+        .parse()
+        .unwrap()];
+    for zip in [false, true] {
+        fs::create_dir(&library).unwrap();
+        let output = outputs.join(if zip { "bundle" } else { "encrypted.age" });
+        let target = VerifiedCiphertextTarget::acquire(&output, |_: &[fs::File]| {
+            let staged = outputs.read_dir()?.any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".vaelcrypt-stage-")
+            });
+            if staged {
+                fs::rename(&library, &previous)?;
+                fs::create_dir(&library)?;
+                return Err(Error::LibraryOutputBoundary);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let result = if zip {
+            create_recipient_zip_to(std::slice::from_ref(&input), target, &recipients)
+        } else {
+            target.seal(|stage| {
+                stage.write_all(b"synthetic ciphertext")?;
+                Ok(())
+            })
+        };
+        assert!(matches!(result, Err(Error::LibraryOutputBoundary)));
+        assert!(previous.exists(), "policy was checked after staging");
+        assert_eq!(outputs.read_dir().unwrap().count(), 0);
+        fs::remove_dir(&previous).unwrap();
+        fs::remove_dir(&library).unwrap();
+    }
 }

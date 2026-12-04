@@ -209,7 +209,7 @@ fn check_core_publication(work: &Path) {
         assert!(destination.join("password.age").is_file());
     }
     let age = parent.join("guarded.age");
-    let acquire = || VerifiedCiphertextTarget::acquire(&age, &|_| Ok(()));
+    let acquire = || VerifiedCiphertextTarget::acquire(&age, |_| Ok(()));
     let plain = fs::read(&input[0]).unwrap();
     assert_eq!(
         acquire()

@@ -30,14 +30,16 @@ pub enum ZipPasswordDelivery<'a> {
 #[cfg(target_os = "linux")]
 pub fn create_recipient_zip_to(
     inputs: &[PathBuf],
-    target: crate::VerifiedCiphertextTarget,
+    target: crate::VerifiedCiphertextTarget<'_>,
     recipients: &[Recipient],
 ) -> Result<Publication> {
+    let (destination, check) = target.into_tree();
     write::create_to(
         inputs,
-        || Ok(target.into_tree()),
+        || Ok(destination),
         ZipPasswordDelivery::Recipients(recipients),
         &mut crate::progress::Progress::new(None),
+        check.as_ref(),
     )
 }
 

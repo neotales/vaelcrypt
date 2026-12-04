@@ -45,7 +45,7 @@ pub fn create_archive(inputs: &[PathBuf], destination: &Path, mode: Encryption<'
 #[cfg(target_os = "linux")]
 pub fn create_archive_to(
     inputs: &[PathBuf],
-    target: crate::VerifiedCiphertextTarget,
+    target: crate::VerifiedCiphertextTarget<'_>,
     mode: Encryption<'_>,
 ) -> Result<Publication> {
     use rustix::fs::{Mode, OFlags, open};

@@ -130,16 +130,7 @@ impl Destination {
         }
     }
 
-    /// Create a stage, execute a writer, and publish only on its verified success.
-    pub(crate) fn transaction<T, E: From<Error>>(
-        self,
-        write: impl FnOnce(&mut Stage) -> std::result::Result<T, E>,
-        before_publish: impl FnOnce() -> std::result::Result<(), E>,
-        cleanup_failed: impl FnOnce(E, io::Error) -> E,
-    ) -> std::result::Result<(T, Publication), E> {
-        self.transaction_checked(&|_| Ok(()), write, before_publish, cleanup_failed)
-    }
-
+    /// Check the retained ancestry before staging and again before publication.
     pub(crate) fn transaction_checked<T, E: From<Error>>(
         self,
         check: &dyn Fn(&[File]) -> Result<()>,
@@ -167,8 +158,8 @@ impl Destination {
             let result = write(&mut stage)?;
             os::sync_directory(&stage.root).map_err(Error::ArchiveDestinationIo)?;
             before_publish()?;
-            check(&stage.destination.parents)?;
             stage.destination.recheck_verified()?;
+            check(&stage.destination.parents)?;
             os::publish(
                 &stage.root,
                 stage.destination.parent(),
@@ -245,10 +236,16 @@ impl Destination {
 /// Linux ciphertext publication target retaining the validated directory chain.
 /// Its pathname is retained only for revalidation, not for staging or commit.
 #[cfg(target_os = "linux")]
-pub struct VerifiedCiphertextTarget(Destination);
+pub struct VerifiedCiphertextTarget<'a> {
+    destination: Destination,
+    check: Box<AncestryCheck<'a>>,
+}
 
 #[cfg(target_os = "linux")]
-impl VerifiedCiphertextTarget {
+pub(crate) type AncestryCheck<'a> = dyn Fn(&[File]) -> Result<()> + Send + 'a;
+
+#[cfg(target_os = "linux")]
+impl<'a> VerifiedCiphertextTarget<'a> {
     /// Explicitly create only the app directory and its `docs` child under
     /// an existing trusted local data base. No paths are created on acquisition.
     pub fn create_library(path: &Path) -> Result<()> {
@@ -284,8 +281,9 @@ impl VerifiedCiphertextTarget {
     }
 
     /// Check a new direct child of a private local parent. The check receives
-    /// the held ancestry and must not retain/alter its borrowed descriptors.
-    pub fn acquire(path: &Path, check: &dyn Fn(&[File]) -> Result<()>) -> Result<Self> {
+    /// the held ancestry at acquisition, before staging, and before commit.
+    /// It must not retain or alter the borrowed descriptors.
+    pub fn acquire(path: &Path, check: impl Fn(&[File]) -> Result<()> + Send + 'a) -> Result<Self> {
         if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
             return Err(Error::ArchiveDestination(
                 "choose an absolute path without parent traversal",
@@ -303,20 +301,24 @@ impl VerifiedCiphertextTarget {
         }
         check(&destination.parents)?;
         destination.spelling = path.parent().map(Path::to_path_buf);
-        Ok(Self(destination))
+        Ok(Self {
+            destination,
+            check: Box::new(check),
+        })
     }
 
     /// Explicitly gate use as the automatic library destination to the
     /// filesystem verified by the initial Linux desktop acceptance lane.
     pub fn require_library_filesystem(&self) -> Result<()> {
-        os::require_private_parent(self.0.parent())?;
-        require_library_filesystem(self.0.parent())
+        os::require_private_parent(self.destination.parent())?;
+        require_library_filesystem(self.destination.parent())
     }
 
     /// Publish one synced ciphertext file by exclusive handle-relative rename.
     /// The writer must produce only ciphertext and must not retain the file.
     pub fn seal(self, write: impl FnOnce(&mut File) -> Result<()>) -> Result<Publication> {
-        let destination = self.0;
+        let Self { destination, check } = self;
+        check(&destination.parents)?;
         destination.recheck_verified()?;
         let (file, name) = {
             let mut found = None;
@@ -348,6 +350,7 @@ impl VerifiedCiphertextTarget {
             stage.file.sync_all()?;
             destination.recheck_verified()?;
             destination.policy.private(&stage.file, Kind::File)?;
+            check(&destination.parents)?;
             os::publish(&stage.file, stage.parent, &stage.name, &destination.leaf).map_err(
                 |err| match err.kind() {
                     io::ErrorKind::AlreadyExists => Error::OutputExists,
@@ -367,13 +370,13 @@ impl VerifiedCiphertextTarget {
         result.map_err(|primary| cleanup_error(primary, stage.cleanup()))
     }
 
-    pub(crate) fn into_tree(self) -> Destination {
-        self.0
+    pub(crate) fn into_tree(self) -> (Destination, Box<AncestryCheck<'a>>) {
+        (self.destination, self.check)
     }
 
     pub(crate) fn contains_directory(&self, directory: &File) -> Result<bool> {
         let identity = os::id(directory)?;
-        for held in &self.0.parents {
+        for held in &self.destination.parents {
             if os::id(held)? == identity {
                 return Ok(true);
             }
@@ -382,7 +385,7 @@ impl VerifiedCiphertextTarget {
     }
 
     pub(crate) fn parent_metadata(&self) -> io::Result<std::fs::Metadata> {
-        self.0.parent().metadata()
+        self.destination.parent().metadata()
     }
 }
 

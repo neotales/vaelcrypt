@@ -36,6 +36,7 @@ pub(super) fn create(
         },
         delivery,
         progress,
+        &|_| Ok(()),
     )
 }
 
@@ -44,6 +45,7 @@ pub(super) fn create_to(
     destination: impl FnOnce() -> Result<Destination>,
     delivery: ZipPasswordDelivery<'_>,
     progress: &mut Progress<'_>,
+    check: &dyn Fn(&[File]) -> Result<()>,
 ) -> Result<Publication> {
     progress.phase(ProgressEvent::Preparing);
     let names = input_names(inputs)?;
@@ -66,7 +68,8 @@ pub(super) fn create_to(
         ZipPasswordDelivery::Recipients(_) => None,
     };
 
-    let ((), publication) = destination.transaction(
+    let ((), publication) = destination.transaction_checked(
+        check,
         |stage| {
             progress.phase(ProgressEvent::Streaming);
             let digest = write_zip(
