@@ -119,6 +119,7 @@ impl DocumentSource {
 
 pub(crate) struct LibraryFence {
     libraries: Vec<(PathBuf, LibraryLocation)>,
+    displaced: Option<Arc<Dir>>,
 }
 
 /// A chooser-approved directory object. The path is only its requested spelling.
@@ -180,21 +181,30 @@ impl OutputSelection {
 
 enum LibraryLocation {
     Present(Dir),
-    Missing {
-        ancestor: Dir,
-        next: OsString,
-    },
-    NonDirectory {
-        ancestor: Dir,
-        next: OsString,
-        file: File,
-    },
+    Missing { ancestor: Dir, next: OsString },
+    NonDirectory(Arc<Obstruction>),
+}
+
+/// A regular file occupying an edge of the library path, with both objects held.
+pub(crate) struct Obstruction {
+    ancestor: Dir,
+    next: OsString,
+    file: File,
+}
+
+impl Obstruction {
+    fn matches(&self, current: &Self) -> io::Result<bool> {
+        Ok(self.next == current.next
+            && directory_identity(&self.ancestor)? == directory_identity(&current.ancestor)?
+            && Object::of(&self.file.metadata()?) == Object::of(&current.file.metadata()?))
+    }
 }
 
 pub(crate) struct LibraryReview {
     native: Option<PathBuf>,
     active: Option<PathBuf>,
-    held: Option<(Object, Arc<Dir>)>,
+    held: Option<Arc<Dir>>,
+    obstruction: Option<Arc<Obstruction>>,
 }
 
 impl LibraryReview {
@@ -203,10 +213,11 @@ impl LibraryReview {
         Self {
             native: docs.native_root.clone(),
             active: docs.root.clone(),
-            held: docs
-                .inventory
-                .as_ref()
-                .map(|previous| (previous.root_object, previous.root_handle.clone())),
+            held: docs.reviewed_root().cloned(),
+            obstruction: match &docs.problem {
+                Some(Problem::Obstructed(held)) => Some(held.clone()),
+                _ => None,
+            },
         }
     }
 
@@ -214,6 +225,7 @@ impl LibraryReview {
     /// This can block and runs on the file worker, not the UI thread.
     pub(crate) fn inspect(self) -> io::Result<LibraryFence> {
         let mut libraries = Vec::new();
+        let mut displaced = None;
         for path in [self.native.as_ref(), self.active.as_ref()]
             .into_iter()
             .flatten()
@@ -222,19 +234,29 @@ impl LibraryReview {
                 continue;
             }
             let mut location = locate_root(path)?;
-            if self.active.as_ref() == Some(path)
-                && let Some((identity, previous)) = &self.held
-            {
-                if !matches!(&location, LibraryLocation::Present(dir)
-                    if dir.dir_metadata().is_ok_and(|meta| Object::of(&meta) == *identity))
-                {
-                    return Err(io::Error::other("the reviewed library changed"));
+            if self.active.as_ref() == Some(path) {
+                match (&self.held, &self.obstruction, &location) {
+                    (previous, Some(reviewed), LibraryLocation::NonDirectory(current))
+                        if reviewed.matches(current)? =>
+                    {
+                        // The old directory may still exist at a different spelling.
+                        displaced = previous.clone();
+                    }
+                    (Some(previous), None, LibraryLocation::Present(dir))
+                        if directory_identity(dir)? == directory_identity(previous)? =>
+                    {
+                        location = LibraryLocation::Present(previous.try_clone()?);
+                    }
+                    (None, None, _) => {}
+                    _ => return Err(io::Error::other("the reviewed library changed")),
                 }
-                location = LibraryLocation::Present(previous.try_clone()?);
             }
             libraries.push((path.clone(), location));
         }
-        Ok(LibraryFence { libraries })
+        Ok(LibraryFence {
+            libraries,
+            displaced,
+        })
     }
 }
 
@@ -249,7 +271,7 @@ impl LibraryFence {
     pub(crate) fn default_problem(&self, root: &Path) -> Option<&'static str> {
         match self.libraries.iter().find(|(path, _)| path == root) {
             Some((_, LibraryLocation::Present(_))) => None,
-            Some((_, LibraryLocation::NonDirectory { .. })) => Some(
+            Some((_, LibraryLocation::NonDirectory(_))) => Some(
                 "A regular file blocks the Documents location. Repair the path or choose an explicit output outside Documents. No files were processed.",
             ),
             _ => Some(
@@ -280,11 +302,30 @@ impl LibraryFence {
         if ids.is_empty() || document.is_some_and(|source| ids.contains(&source.root_object)) {
             return Err(LibraryOutputBoundary);
         }
-        let identity = |dir: &Dir| {
-            dir.dir_metadata()
-                .map(|meta| Object::of(&meta))
-                .map_err(|_| LibraryOutputBoundary)
+        let identity = |dir: &Dir| directory_identity(dir).map_err(|_| LibraryOutputBoundary);
+        if let Some(displaced) = &self.displaced
+            && ids.contains(&identity(displaced)?)
+        {
+            return Err(LibraryOutputBoundary);
+        }
+        // A verified active root may be nested inside the native library.
+        // Only a direct child of a configured, pinned root gets this exception.
+        let direct_parent = if ciphertext {
+            self.libraries
+                .iter()
+                .find_map(|(root, location)| match location {
+                    LibraryLocation::Present(dir) if output.parent() == Some(root) => {
+                        Some(identity(dir))
+                    }
+                    _ => None,
+                })
+                .transpose()?
+        } else {
+            None
         };
+        if direct_parent.is_some() && direct_parent.as_ref() != ids.last() {
+            return Err(LibraryOutputBoundary);
+        }
         let blocks_edge = |held: Object, next: &OsStr| {
             ids.last() == Some(&held)
                 && output.file_name().is_some_and(|leaf| {
@@ -299,8 +340,7 @@ impl LibraryFence {
                     if held != identity(&current)? {
                         return Err(LibraryOutputBoundary);
                     }
-                    let direct = ciphertext && output.parent() == Some(root.as_path());
-                    if (direct && ids.last() != Some(&held)) || (!direct && ids.contains(&held)) {
+                    if direct_parent.is_none() && ids.contains(&held) {
                         return Err(LibraryOutputBoundary);
                     }
                 }
@@ -321,27 +361,11 @@ impl LibraryFence {
                     }
                 }
                 (
-                    LibraryLocation::NonDirectory {
-                        ancestor,
-                        next,
-                        file,
-                    },
-                    Ok(LibraryLocation::NonDirectory {
-                        ancestor: current,
-                        next: current_next,
-                        file: current_file,
-                    }),
+                    LibraryLocation::NonDirectory(held),
+                    Ok(LibraryLocation::NonDirectory(current)),
                 ) if ciphertext => {
-                    let held = identity(ancestor)?;
-                    let object = |file: &File| {
-                        file.metadata()
-                            .map(|meta| Object::of(&meta))
-                            .map_err(|_| LibraryOutputBoundary)
-                    };
-                    if held != identity(&current)?
-                        || next != &current_next
-                        || object(file)? != object(&current_file)?
-                        || blocks_edge(held, next)
+                    if !held.matches(&current).map_err(|_| LibraryOutputBoundary)?
+                        || blocks_edge(identity(&held.ancestor)?, &held.next)
                         || output.starts_with(root)
                     {
                         return Err(LibraryOutputBoundary);
@@ -374,12 +398,15 @@ pub(crate) struct Inventory {
 pub(crate) enum Problem {
     Read(io::ErrorKind),
     Create(&'static str),
+    Changed,
+    Obstructed(Arc<Obstruction>),
 }
 
 pub(crate) struct Documents {
     pub(crate) native_root: Option<PathBuf>,
     pub(crate) root: Option<PathBuf>,
     pub(crate) inventory: Option<Inventory>,
+    chooser_pin: Option<Arc<Dir>>,
     pub(crate) revision: u64,
     pub(crate) loading: bool,
     scan_cancel: Option<Arc<AtomicBool>>,
@@ -391,6 +418,25 @@ pub(crate) struct Documents {
 }
 
 impl Documents {
+    fn reviewed_root(&self) -> Option<&Arc<Dir>> {
+        self.chooser_pin
+            .as_ref()
+            .or_else(|| self.inventory.as_ref().map(|prior| &prior.root_handle))
+    }
+
+    fn apply_scan(&mut self, result: Result<Inventory, Problem>, refresh: bool) {
+        match result {
+            Ok(inventory) => {
+                self.inventory = Some(inventory);
+                self.problem = None;
+            }
+            Err(Problem::Obstructed(_)) if self.reviewed_root().is_some() && !refresh => {
+                self.problem = Some(Problem::Changed);
+            }
+            Err(problem) => self.problem = Some(problem),
+        }
+    }
+
     /// Only a missing native directory can be created here, never a chosen folder.
     pub(crate) fn can_create(&self) -> bool {
         cfg!(target_os = "linux")
@@ -408,6 +454,7 @@ impl Default for Documents {
             root: native_root.clone(),
             native_root,
             inventory: None,
+            chooser_pin: None,
             revision: 0,
             loading: false,
             scan_cancel: None,
@@ -477,7 +524,7 @@ fn open_root(path: &Path) -> io::Result<Dir> {
     match locate_root(path)? {
         LibraryLocation::Present(dir) => Ok(dir),
         LibraryLocation::Missing { .. } => Err(io::ErrorKind::NotFound.into()),
-        LibraryLocation::NonDirectory { .. } => Err(io::ErrorKind::NotADirectory.into()),
+        LibraryLocation::NonDirectory(_) => Err(io::ErrorKind::NotADirectory.into()),
     }
 }
 
@@ -528,11 +575,11 @@ fn locate_root(path: &Path) -> io::Result<LibraryLocation> {
             if Object::of(&before) != Object::of(&file.metadata()?) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            return Ok(LibraryLocation::NonDirectory {
+            return Ok(LibraryLocation::NonDirectory(Arc::new(Obstruction {
                 ancestor: dir,
                 next: name.to_owned(),
                 file,
-            });
+            })));
         }
         dir = checked_child_dir(&dir, name, before)?;
     }
@@ -679,20 +726,49 @@ fn is_tar(name: &str) -> bool {
     .any(|suffix| name.ends_with(suffix))
 }
 
-fn scan_inventory(path: &Path, stop: &AtomicBool, limit: usize) -> io::Result<Inventory> {
+fn directory_identity(dir: &Dir) -> io::Result<Object> {
+    dir.dir_metadata().map(|meta| Object::of(&meta))
+}
+
+fn scan_reviewed_inventory(
+    path: &Path,
+    reviewed: Option<Arc<Dir>>,
+    stop: &AtomicBool,
+    limit: usize,
+) -> Result<Inventory, Problem> {
     if stop.load(Ordering::Relaxed) {
-        return Err(io::ErrorKind::Interrupted.into());
+        return Err(Problem::Read(io::ErrorKind::Interrupted));
     }
-    let root = open_root(path)?;
-    let root_meta = root.dir_metadata()?;
+    let read_error = |error: io::Error| Problem::Read(error.kind());
+    let root = match locate_root(path).map_err(read_error)? {
+        LibraryLocation::Present(dir) => {
+            if let Some(held) = reviewed {
+                if directory_identity(&dir).map_err(read_error)?
+                    != directory_identity(&held).map_err(read_error)?
+                {
+                    return Err(Problem::Changed);
+                }
+                held
+            } else {
+                Arc::new(dir)
+            }
+        }
+        LibraryLocation::Missing { .. } if reviewed.is_some() => return Err(Problem::Changed),
+        LibraryLocation::Missing { .. } => return Err(Problem::Read(io::ErrorKind::NotFound)),
+        LibraryLocation::NonDirectory(held) => return Err(Problem::Obstructed(held)),
+    };
+    scan_directory(root, stop, limit).map_err(read_error)
+}
+
+fn scan_directory(root: Arc<Dir>, stop: &AtomicBool, limit: usize) -> io::Result<Inventory> {
     let mut result = Inventory {
         rows: Vec::new(),
         skipped: 0,
         incomplete: 0,
         unreadable: 0,
         limited: false,
-        root_object: Object::of(&root_meta),
-        root_handle: Arc::new(root.try_clone()?),
+        root_object: directory_identity(&root)?,
+        root_handle: root.clone(),
     };
     for (index, entry) in root.entries()?.enumerate() {
         if stop.load(Ordering::Relaxed) {
@@ -747,6 +823,15 @@ fn scan_inventory(path: &Path, stop: &AtomicBool, limit: usize) -> io::Result<In
 }
 
 #[cfg(test)]
+fn scan_inventory(path: &Path, stop: &AtomicBool, limit: usize) -> io::Result<Inventory> {
+    scan_reviewed_inventory(path, None, stop, limit).map_err(|problem| match problem {
+        Problem::Read(kind) => kind.into(),
+        Problem::Obstructed(_) => io::ErrorKind::NotADirectory.into(),
+        Problem::Changed | Problem::Create(_) => io::ErrorKind::InvalidData.into(),
+    })
+}
+
+#[cfg(test)]
 fn inventory(path: &Path) -> io::Result<Inventory> {
     scan_inventory(path, &AtomicBool::new(false), SCAN_LIMIT)
 }
@@ -773,25 +858,25 @@ pub(crate) fn path_text(path: &OsStr) -> String {
 
 impl State {
     /// Load once on entry. Later disk changes require an explicit refresh.
-    pub(crate) fn open_documents(&mut self, tx: &mut Tx) {
+    pub(crate) fn open_documents(&mut self, _: &mut Tx) {
         if self.documents.inventory.is_none() && self.documents.problem.is_none() {
-            self.refresh_documents(tx);
+            self.scan_documents(false, false);
         }
     }
 
     /// Refresh the flat list without touching the queue or writing to disk.
     pub(crate) fn refresh_documents(&mut self, _: &mut Tx) {
-        self.scan_documents(false);
+        self.scan_documents(false, true);
     }
 
     /// Create just the selected missing directory chain, with no link traversal.
     pub(crate) fn create_documents(&mut self, _: &mut Tx) {
         if self.editable() && self.documents.can_create() {
-            self.scan_documents(true);
+            self.scan_documents(true, false);
         }
     }
 
-    fn scan_documents(&mut self, create: bool) {
+    fn scan_documents(&mut self, create: bool, refresh: bool) {
         let docs = &mut self.documents;
         if docs.loading || self.page != Page::Documents {
             return;
@@ -799,6 +884,7 @@ impl State {
         let (Some(path), Some(handle)) = (docs.root.clone(), self.handle.clone()) else {
             return;
         };
+        let reviewed = docs.reviewed_root().cloned();
         let revision = docs.revision.wrapping_add(1);
         docs.revision = revision;
         docs.loading = true;
@@ -826,26 +912,18 @@ impl State {
                 } else {
                     Ok(())
                 }
-                .and_then(|()| {
-                    scan_inventory(&path, &stop, SCAN_LIMIT).map_err(|io| Problem::Read(io.kind()))
-                });
+                .and_then(|()| scan_reviewed_inventory(&path, reviewed, &stop, SCAN_LIMIT));
                 handle.update(move |s, _| {
                     let docs = &mut s.documents;
                     docs.loading = false;
                     docs.scan_cancel = None;
                     if docs.revision != revision {
-                        s.scan_documents(false);
+                        s.scan_documents(false, false);
                         return;
                     }
                     // A refresh may preserve the query, but never a stale row ID.
                     docs.revision = revision.wrapping_add(1);
-                    match result {
-                        Ok(inventory) => {
-                            docs.inventory = Some(inventory);
-                            docs.problem = None;
-                        }
-                        Err(problem) => docs.problem = Some(problem),
-                    }
+                    docs.apply_scan(result, refresh);
                 });
             })
             .is_err()
@@ -870,7 +948,12 @@ impl State {
             |s: &mut Self, result, _| {
                 s.dialog = false;
                 match result {
-                    Ok(Some(path)) => s.select_documents_root(path),
+                    Ok(Some(path)) => match open_root(&path) {
+                        Ok(dir) => s.select_documents_root(path, Some(Arc::new(dir))),
+                        Err(_) => s.documents.notice = Some(
+                            "Couldn’t pin the chosen Documents folder. Choose an existing, readable folder without links. The previous location is unchanged.",
+                        ),
+                    },
                     Err(_) => s.documents.notice = Some("Couldn’t open the folder chooser."),
                     Ok(None) => {}
                 }
@@ -885,23 +968,24 @@ impl State {
             && self.documents.root != self.documents.native_root
             && let Some(path) = self.documents.native_root.clone()
         {
-            self.select_documents_root(path);
+            self.select_documents_root(path, None);
             tx.focus_when_shown("documents-choose", true);
         }
     }
 
-    fn select_documents_root(&mut self, path: PathBuf) {
+    fn select_documents_root(&mut self, path: PathBuf, chooser_pin: Option<Arc<Dir>>) {
         let docs = &mut self.documents;
         if let Some(stop) = &docs.scan_cancel {
             stop.store(true, Ordering::Relaxed);
         }
         docs.revision = docs.revision.wrapping_add(1);
         docs.root = Some(path);
+        docs.chooser_pin = chooser_pin;
         docs.inventory = None;
         docs.detail = None;
         docs.problem = None;
         docs.notice = None;
-        self.scan_documents(false);
+        self.scan_documents(false, false);
     }
 
     /// Hand the inspected path to the native file manager. The external
@@ -1172,6 +1256,189 @@ mod tests {
         fs::create_dir(&library).unwrap();
         assert!(review.inspect().is_err());
         assert_eq!(library.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn location_chooser_pins_before_the_first_scan() {
+        use rune::{Env, Runtime};
+        let temp = fixture_root();
+        let choice = temp.path().join("chosen");
+        fs::create_dir(&choice).unwrap();
+        let state = State {
+            page: Page::Documents,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            state,
+            crate::view::render,
+            (700.0, 1000.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|state, tx| state.choose_documents(tx));
+        rt.resolve_file_dialog(Some(choice.clone())).unwrap();
+        rt.frame(0.02);
+        let docs = &rt.state.documents;
+        assert_eq!(docs.root.as_ref(), Some(&choice));
+        assert!(docs.inventory.is_none(), "test runtime has no scan worker");
+        let reviewed = docs.reviewed_root().expect("chooser pinned the folder");
+        fs::rename(&choice, temp.path().join("original")).unwrap();
+        fs::create_dir(&choice).unwrap();
+        assert!(matches!(
+            scan_reviewed_inventory(&choice, Some(reviewed.clone()), &AtomicBool::new(false), 10),
+            Err(Problem::Changed)
+        ));
+        assert!(LibraryReview::for_documents(docs).inspect().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refreshing_an_obstruction_allows_only_separate_ciphertext() {
+        use crate::adapter::{self, Completion, Job, Operation, OutputPolicy};
+        use std::os::unix::fs::DirBuilderExt;
+        let home = directories::BaseDirs::new().unwrap();
+        let fixture = tempfile::tempdir_in(home.home_dir()).unwrap();
+        let library = fixture.path().join("library");
+        let displaced = fixture.path().join("displaced");
+        let outside = fixture.path().join("outside");
+        for path in [&library, &outside] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        fs::write(library.join("previous.age"), AGE).unwrap();
+        let mut docs = Documents {
+            native_root: Some(library.clone()),
+            root: Some(library.clone()),
+            inventory: Some(inventory(&library).unwrap()),
+            ..Documents::default()
+        };
+        fs::rename(&library, &displaced).unwrap();
+        fs::write(&library, b"regular obstruction").unwrap();
+        assert!(LibraryReview::for_documents(&docs).inspect().is_err());
+
+        let scan = |docs: &Documents| {
+            scan_reviewed_inventory(
+                &library,
+                docs.reviewed_root().cloned(),
+                &AtomicBool::new(false),
+                SCAN_LIMIT,
+            )
+        };
+        docs.apply_scan(scan(&docs), false);
+        assert!(matches!(docs.problem, Some(Problem::Changed)));
+        assert!(LibraryReview::for_documents(&docs).inspect().is_err());
+        docs.apply_scan(scan(&docs), true);
+        assert!(matches!(docs.problem, Some(Problem::Obstructed(_))));
+        assert_eq!(docs.inventory.as_ref().unwrap().rows.len(), 1);
+        let fence = LibraryReview::for_documents(&docs).inspect().unwrap();
+        assert!(fence.default_problem(&library).is_some());
+        let input = fixture.path().join("input");
+        fs::write(&input, b"new file").unwrap();
+        let recipient = age::x25519::Identity::generate()
+            .to_public()
+            .to_string()
+            .parse()
+            .unwrap();
+        let selection = OutputSelection::pin(outside.clone(), true).unwrap();
+        assert_eq!(
+            adapter::run_checked(
+                Job {
+                    source: input,
+                    destination: outside.join("file.age"),
+                    operation: Operation::EncryptRecipients(vec![recipient]),
+                },
+                None,
+                OutputPolicy {
+                    fence: &fence,
+                    selection: Some(&selection)
+                },
+                false,
+                |_| {},
+            ),
+            Ok(Completion::Saved)
+        );
+        assert!(outside.join("file.age").is_file());
+        assert!(matches!(
+            vaelcrypt_core::VerifiedCiphertextTarget::acquire(
+                &displaced.join("new.age"),
+                |chain| { fence.check(chain, None, &displaced.join("new.age"), true) }
+            ),
+            Err(vaelcrypt_core::Error::LibraryOutputBoundary)
+        ));
+        assert!(matches!(
+            vaelcrypt_core::write_checked_private_file(
+                &outside.join("private"),
+                &|chain| fence.check(chain, None, &outside.join("private"), false),
+                |_| panic!("must not stage plaintext under an obstructed policy"),
+            ),
+            Err(vaelcrypt_core::Error::LibraryOutputBoundary)
+        ));
+        assert_eq!(fs::read(&library).unwrap(), b"regular obstruction");
+        fs::rename(&library, fixture.path().join("prior-obstruction")).unwrap();
+        fs::write(&library, b"new obstruction").unwrap();
+        assert!(LibraryReview::for_documents(&docs).inspect().is_err());
+        let second = outside.join("second.age");
+        assert!(matches!(
+            vaelcrypt_core::VerifiedCiphertextTarget::acquire(&second, |chain| {
+                fence.check(chain, None, &second, true)
+            }),
+            Err(vaelcrypt_core::Error::LibraryOutputBoundary)
+        ));
+        fs::remove_file(&library).unwrap();
+        std::os::unix::fs::symlink(&displaced, &library).unwrap();
+        assert!(LibraryReview::for_documents(&docs).inspect().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chosen_nested_and_separate_roots_only_allow_direct_ciphertext() {
+        use std::os::unix::fs::DirBuilderExt;
+        let home = directories::BaseDirs::new().unwrap();
+        let fixture = tempfile::tempdir_in(home.home_dir()).unwrap();
+        let native = fixture.path().join("native");
+        let nested = native.join("chosen");
+        let unrelated = native.join("not-a-library");
+        let outside = fixture.path().join("outside");
+        let descendant = nested.join("child");
+        for path in [&native, &nested, &unrelated, &outside, &descendant] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        for active in [&nested, &outside] {
+            let docs = Documents {
+                native_root: Some(native.clone()),
+                root: Some(active.clone()),
+                chooser_pin: Some(Arc::new(open_root(active).unwrap())),
+                ..Documents::default()
+            };
+            let fence = LibraryReview::for_documents(&docs).inspect().unwrap();
+            for (parent, allowed) in [
+                (active, true),
+                (&native, true),
+                (&unrelated, false),
+                (&descendant, false),
+            ] {
+                let path = parent.join("output.age");
+                let acquired = vaelcrypt_core::VerifiedCiphertextTarget::acquire(&path, |chain| {
+                    fence.check(chain, None, &path, true)
+                });
+                if allowed {
+                    assert!(acquired.is_ok());
+                } else {
+                    assert!(matches!(
+                        acquired,
+                        Err(vaelcrypt_core::Error::LibraryOutputBoundary)
+                    ));
+                }
+                let plain = parent.join("plaintext");
+                assert!(matches!(
+                    vaelcrypt_core::write_checked_private_file(
+                        &plain,
+                        &|chain| fence.check(chain, None, &plain, false),
+                        |_| panic!("must not stage plaintext in either library"),
+                    ),
+                    Err(vaelcrypt_core::Error::LibraryOutputBoundary)
+                ));
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

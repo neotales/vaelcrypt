@@ -219,6 +219,20 @@ fixtures["documents-restore"] = fixtures["documents-alternate"] + [
 fixtures["documents-restore-create"] = fixtures["documents-restore"] + [
     {"t": 2.1, "type": "tap", "key": "documents-create"},
 ]
+for label, destination in [
+    ("nested", docs / "chosen-nested"),
+    ("separate", work / "chosen-separate"),
+]:
+    fixtures[f"documents-chosen-{label}"] = documents + [
+        {"t": 0.5, "type": "tap", "key": "documents-choose"},
+        {"t": 0.8, "type": "file-dialog", "path": str(destination)},
+        {"t": 1.4, "type": "tap", "key": "nav-queue"},
+        {"t": 1.7, "drop_files": {"paths": [str(work / "one.txt")], "key": "source-drop"}},
+        {"t": 1.95, "type": "tap", "key": "key-mode"},
+        {"t": 2.15, "type": "tap", "key": "recipient"},
+        {"t": 2.35, "paste": sys.argv[2]},
+        {"t": 2.8, "type": "tap", "key": "start"},
+    ]
 fixtures["documents-explicit"] = [
     drop,
     {"t": 0.3, "type": "tap", "key": "key-mode"},
@@ -305,6 +319,21 @@ test ! -e "$work/one.txt.age"
 render --script "$work/documents-restore-create.json" --frames 175 --realtime --tree "$work/documents-create-tree.json"
 test "$(stat -c '%a' "$docs")" = 700
 grep -Fq 'No recognized encrypted documents.' "$work/documents-create-tree.json"
+mkdir -m 700 "$docs/chosen-nested" "$work/chosen-separate"
+for library in nested separate; do
+    if [[ "$library" == nested ]]; then
+        chosen="$docs/chosen-nested"
+    else
+        chosen="$work/chosen-separate"
+    fi
+    render --script "$work/documents-chosen-$library.json" --frames 210 --realtime --tree "$work/documents-chosen-$library-tree.json"
+    grep -Fq '1 saved. Originals unchanged.' "$work/documents-chosen-$library-tree.json"
+    age --decrypt -i "$work/identity" "$chosen/one.txt.age" | cmp "$work/one.txt" -
+    test ! -e "$docs/one.txt.age"
+    test ! -e "$work/one.txt.age"
+    rm "$chosen/one.txt.age"
+    rmdir "$chosen"
+done
 printf 'existing output\n' > "$docs/two.txt.age"
 render --script "$work/run.json" --frames 120 --realtime --tree "$work/run-tree.json"
 test -f "$docs/one.txt.age" || { echo "Explicit start did not save the first fixture." >&2; exit 1; }

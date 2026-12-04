@@ -798,7 +798,7 @@ impl State {
             && (self.documents.inventory.is_none() || self.documents.problem.is_some())
         {
             self.phase = Phase::Error(
-                "Refresh the selected Documents location or choose another output. No files were processed.",
+                "Refresh or reselect the Documents location, or choose an explicit output. No files were processed.",
             );
             return;
         }
@@ -881,7 +881,7 @@ impl State {
         if std::thread::Builder::new()
             .name("age-files".into())
             .spawn(move || {
-                let fence = review.inspect().map_err(|_| "The Documents boundary could not be verified. Refresh or repair the library location even if you chose an explicit output. No files were processed.")
+                let fence = review.inspect().map_err(|_| "The Documents boundary could not be verified. Refresh, reselect, or repair the library location even if you chose an explicit output. No files were processed.")
                     .and_then(|fence| {
                         if let Some(problem) = implicit.as_ref().and_then(|root| fence.default_problem(root)) {
                             Err(problem)

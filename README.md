@@ -129,21 +129,25 @@ match it literally. Invalid patterns show an error without changing saved data.
 Documents defaults to `vaelcrypt/docs` under the OS-native per-user local data
 directory (on Linux, an absolute `$XDG_DATA_HOME` or `~/.local/share`). It is
 not the personal Documents folder. **Choose location…** selects an existing
-library for the session; no files are moved. **Use default location** restores the
-native path even if it is missing. **Create folder** is explicit
+library for the session and pins it when the chooser returns; no files are
+moved. **Use default location** restores the native path even if it is missing.
+**Create folder** is explicit
 and requires the native data base to exist already. Browsing does not create
-anything. Refresh to see changes made outside Rune. Inventory checks at most
+anything. Refresh to see changes made outside Rune. If the reviewed directory
+was replaced, choose it again to approve the new object. Inventory checks at most
 16,384 immediate entries and reports partial results when it reaches that limit.
 
 On Linux, automatic ciphertext output supports private, user-owned libraries
 on local Btrfs under trusted, non-symlink ancestors. It covers single age
 files, native encrypted TAR archives, and recipient ZIP delivery folders.
+An eligible chosen subfolder of the native library can be the active default.
 Browsing does not verify eligibility; Queue checks when you start. Linux
 explicit ciphertext destinations also need an existing, owner-only parent
 under trusted, link-free ancestors on a supported local filesystem, and a
 portable UTF-8 output name. Selecting a destination pins its parent; if it
-changes, choose it again. If a regular file blocks the default, a verified
-explicit ciphertext output outside Documents is still possible. Uninspectable
+changes, choose it again. If a regular file blocks a previously reviewed
+location, refresh Documents to recheck the obstruction. A verified explicit
+ciphertext output outside Documents is still possible. Uninspectable
 library paths, including links, must be repaired before publication. Rune
 never falls back beside the source or replaces an existing output. Desktop
 Queue publication and private-key generation are not enabled on macOS or
@@ -153,8 +157,8 @@ or NTFS for publication.
 Labels distinguish age markers, TAR filename hints, ZIP first-entry encryption
 flags, and ZIP delivery folders containing ZIP and age markers. These
 checks are not authentication or extraction. Rune does not extract ZIP or
-support 7z. Recognized age files can be queued for decryption; Rune does not
-save decrypted output or generated private identities inside Documents.
+support 7z. On Linux, recognized age files can be queued for decryption.
+Rune does not save decrypted output or generated private identities inside Documents.
 The no-follow checks cover output paths and Documents handoffs; ordinary Queue
 file inputs can still follow a symbolic link. Keep library and output paths stable
 while jobs run, and avoid mount aliases. If a job reports **Saved with warning**,
@@ -671,14 +675,16 @@ python3 eng/scripts/private-output-native.py apfs-insensitive <directory>
 python eng/scripts/private-output-native.py ntfs <directory>
 ```
 
-Before enabling the experimental backends in a release, collect those
-results, test the actual native file chooser and passphrase terminal, and
-verify from a second ordinary account that stage and published plaintext
+Before enabling the experimental CLI backends in a release, collect those
+results and test the native passphrase terminal. From a second ordinary
+account, verify that stage and published plaintext
 cannot be read. On APFS, also verify refusal of ownership-disabled volumes.
 On NTFS, verify the final link and protected DACL survive process exit and
 that a compatible metadata open can defer deletion of only the staging
 link. Record the OS versions and filesystem configurations tested.
-Cross-compilation and Linux smoke tests do not satisfy the native gate.
+Cross-compilation and Linux smoke tests do not satisfy the native gate. On
+macOS and Windows, the script's Rune tests are backend coverage, not native
+chooser or desktop publication acceptance.
 
 ### Experimental native extraction and ZIP export
 
@@ -697,13 +703,18 @@ name alongside the requested output, containing extracted plaintext or ZIP
 metadata. Windows reports directory durability as unconfirmed after every
 successful publication; verify the requested output without retrying.
 
-Before enabling the feature by default, run the default-off and opt-in tests
-on both case modes of APFS and on fixed local NTFS, and test actual CLI/UI
+Before enabling the CLI feature by default, run the default-off and opt-in tests
+on both case modes of APFS and on fixed local NTFS, and run native CLI
 round trips. Verify no-clobber, cleanup and post-publication behavior through
 native sharing contention, namespace aliases, filesystem errors, and process
 termination. Use two ordinary accounts to verify access to ancestry, stage
 and published tree. Test cross-host artifact exchange. Cross-linking is not
 native acceptance or a power-loss guarantee.
+
+The desktop adapter tests below cover backend behavior, not production Rune
+Queue round trips. Rune publication is disabled on these platforms. Native
+desktop round trips are a separate release gate once the verified desktop
+publishers are implemented.
 
 ```sh
 cargo test --locked -p vaelcrypt-core --test portable_opt_out

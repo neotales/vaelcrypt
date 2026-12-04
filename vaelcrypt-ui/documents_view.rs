@@ -26,6 +26,12 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
     } else if let Some(problem) = &docs.problem {
         Some(match *problem {
             Problem::Create(message) => message,
+            Problem::Changed => {
+                "The reviewed Documents directory changed or is missing. Refresh to check for an obstruction, or choose the location again to review a replacement directory."
+            }
+            Problem::Obstructed(_) => {
+                "A regular file blocks Documents. Repair the path or choose a verified explicit ciphertext destination outside Documents in Queue."
+            }
             Problem::Read(ErrorKind::NotFound) if docs.can_create() => {
                 "This folder does not exist. Create it here or choose another location."
             }
