@@ -66,6 +66,40 @@ fn default_keybook_protects_metadata_without_changing_existing_permissions() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn default_keybook_rejects_a_replaceable_ancestor_before_touching_sqlite() {
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let app = root.join("data/vaelcrypt");
+    let book = app.join("keybook.sqlite3");
+    ok(&mut cli(root, &["group", "create", "synthetic-team"]));
+    let before = fs::read(&book).unwrap();
+    fs::set_permissions(root.join("data"), fs::Permissions::from_mode(0o777)).unwrap();
+    let refused = cli(root, &["group", "delete", "synthetic-team"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("mode 0700"));
+    assert_eq!(fs::read(&book).unwrap(), before);
+    assert!(fs::read_dir(&app).unwrap().count() == 1);
+    let new = root.join("data/missing");
+    assert!(
+        !cli(root, &["group", "list"])
+            .env("XDG_DATA_HOME", &new)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!new.exists());
+    fs::set_permissions(root.join("data"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        ok(&mut cli(root, &["group", "list"])).stdout,
+        b"synthetic-team\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn configured_sender_uses_ordinary_age_recipients_for_files_and_bundles() {
     let root = tempdir().unwrap();
     let root = root.path();

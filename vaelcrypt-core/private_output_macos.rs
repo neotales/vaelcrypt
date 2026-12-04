@@ -1,18 +1,27 @@
 //! Unlink an empty APFS file, then publish the completed plaintext by fd clone.
 
+#[cfg(feature = "experimental-private-output")]
 use std::{
-    ffi::{CStr, CString, c_int, c_void},
+    ffi::{CStr, CString},
     fs::File,
-    io,
     mem::MaybeUninit,
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    os::unix::ffi::OsStrExt,
     path::Path,
 };
+use std::{
+    ffi::{c_int, c_void},
+    io,
+    os::fd::AsRawFd,
+};
 
+#[cfg(feature = "experimental-private-output")]
 use rustix::fs::{AtFlags, Mode, OFlags, fchmod, fstat, openat, unlinkat};
+#[cfg(feature = "experimental-private-output")]
 use rustix::process::geteuid;
 
-use crate::{Error, Result, crypto::publication_error, private_output_unix::Destination};
+use crate::{Error, Result};
+#[cfg(feature = "experimental-private-output")]
+use crate::{crypto::publication_error, private_output_unix::Destination};
 
 // Darwin sys/acl.h; libc does not expose the extended ACL functions.
 unsafe extern "C" {
@@ -81,6 +90,7 @@ pub(crate) fn require_acl(fd: &impl AsRawFd, require_empty: bool) -> Result<()> 
     }
 }
 
+#[cfg(feature = "experimental-private-output")]
 pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let dest = Destination::open(path)?;
     let name = CString::new(dest.name().as_bytes())

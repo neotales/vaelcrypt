@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -173,7 +173,9 @@ impl Keybook {
     /// directory. Creates a missing directory and database, but performs
     /// no network access. On Unix, the app directory and database (including
     /// SQLite sidecars) must be owned by the current user and have no group
-    /// or other permissions. Existing permissions are not silently changed.
+    /// or other permissions. The directory chain must protect SQLite's
+    /// pathname and sidecar lookups against replacement by other users.
+    /// Existing permissions are not silently changed.
     /// On other platforms the data directory and ACLs must be under the
     /// user's control. The database includes recipient relationship metadata,
     /// not just public keys. Deletion does not securely erase storage.
@@ -186,7 +188,7 @@ impl Keybook {
         #[cfg(unix)]
         prepare_private_keybook(dir, &path)?;
         #[cfg(not(unix))]
-        fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir)?;
         Self::open(&path)
     }
 
@@ -746,52 +748,103 @@ impl Keybook {
 
 #[cfg(unix)]
 fn prepare_private_keybook(dir: &Path, path: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use rustix::fs::{FileType, Mode, OFlags, fstat, mkdirat, open, openat};
+    use rustix::{io::Errno, process::geteuid};
+    use std::path::Component;
 
-    let audit = |metadata: &fs::Metadata, directory: bool| {
-        if metadata.uid() == rustix::process::geteuid().as_raw()
-            && metadata.mode() & 0o077 == 0
-            && if directory {
-                metadata.is_dir()
+    let user = geteuid().as_raw();
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let private = |file: &std::os::fd::OwnedFd, directory| {
+        let meta = fstat(file).map_err(io::Error::from)?;
+        let kind = FileType::from_raw_mode(meta.st_mode);
+        if meta.st_uid != user
+            || meta.st_mode & 0o077 != 0
+            || if directory {
+                kind != FileType::Directory
             } else {
-                metadata.is_file() && metadata.nlink() == 1
+                kind != FileType::RegularFile || meta.st_nlink != 1
             }
         {
-            Ok(())
-        } else {
-            Err(Error::KeybookNotPrivate)
+            return Err(Error::KeybookNotPrivate);
         }
+        #[cfg(target_os = "macos")]
+        crate::private_output_macos::require_acl(file, true)
+            .map_err(|_| Error::KeybookNotPrivate)?;
+        Ok(())
     };
-    fs::create_dir_all(dir.parent().ok_or(Error::KeybookNotPrivate)?)?;
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
+    let ancestor = |file: &std::os::fd::OwnedFd| {
+        let meta = fstat(file).map_err(io::Error::from)?;
+        let sticky_root = meta.st_uid == 0 && meta.st_mode & 0o1000 != 0;
+        if (meta.st_uid != 0 && meta.st_uid != user) || (meta.st_mode & 0o022 != 0 && !sticky_root)
+        {
+            return Err(Error::KeybookNotPrivate);
+        }
+        #[cfg(target_os = "macos")]
+        crate::private_output_macos::require_acl(file, false)
+            .map_err(|_| Error::KeybookNotPrivate)?;
+        Ok(())
+    };
+    let mut parts = dir.components().peekable();
+    if parts.next() != Some(Component::RootDir) || parts.peek().is_none() {
+        return Err(Error::KeybookNotPrivate);
     }
-    audit(&fs::symlink_metadata(dir)?, true)?;
+    let mut parent = open("/", dir_flags, Mode::empty()).map_err(io::Error::from)?;
+    ancestor(&parent)?;
+    // Once every edge has a trusted owner and cannot be replaced by unrelated
+    // users, SQLite can safely do its own pathname and sidecar lookups.
+    while let Some(part) = parts.next() {
+        let Component::Normal(part) = part else {
+            return Err(Error::KeybookNotPrivate);
+        };
+        let file = match openat(&parent, part, dir_flags, Mode::empty()) {
+            Err(Errno::NOENT) => {
+                match mkdirat(&parent, part, Mode::RWXU) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => return Err(io::Error::from(error).into()),
+                }
+                openat(&parent, part, dir_flags, Mode::empty())
+            }
+            result => result,
+        }
+        .map_err(|error| match error {
+            Errno::LOOP | Errno::NOTDIR => Error::KeybookNotPrivate,
+            other => io::Error::from(other).into(),
+        })?;
+        if parts.peek().is_some() {
+            ancestor(&file)?;
+        } else {
+            private(&file, true)?;
+        }
+        parent = file;
+    }
     for name in [
         "keybook.sqlite3-journal",
         "keybook.sqlite3-wal",
         "keybook.sqlite3-shm",
     ] {
-        match fs::symlink_metadata(dir.join(name)) {
-            Ok(metadata) => audit(&metadata, false)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        match openat(&parent, name, file_flags, Mode::empty()) {
+            Ok(file) => private(&file, false)?,
+            Err(Errno::NOENT) => {}
+            Err(Errno::LOOP) => return Err(Error::KeybookNotPrivate),
+            Err(error) => return Err(io::Error::from(error).into()),
         }
     }
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-    {
-        Ok(file) => audit(&file.metadata()?, false),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            audit(&fs::symlink_metadata(path)?, false)
-        }
-        Err(error) => Err(error.into()),
+    let name = path.file_name().ok_or(Error::KeybookNotPrivate)?;
+    let file = match openat(
+        &parent,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Err(Errno::EXIST) => openat(&parent, name, file_flags, Mode::empty()),
+        result => result,
     }
+    .map_err(|error| match error {
+        Errno::LOOP => Error::KeybookNotPrivate,
+        other => io::Error::from(other).into(),
+    })?;
+    private(&file, false)
 }
 
 fn check_name(name: &str) -> Result<()> {

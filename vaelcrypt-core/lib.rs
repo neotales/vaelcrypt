@@ -55,7 +55,7 @@ mod native_archive;
     )
 ))]
 mod platform_tree;
-#[cfg(all(target_os = "macos", feature = "experimental-private-output"))]
+#[cfg(target_os = "macos")]
 mod private_output_macos;
 #[cfg(any(
     target_os = "linux",
