@@ -26,32 +26,38 @@ use windows_sys::{
     },
     Win32::{
         Foundation::{
-            HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
-            RtlNtStatusToDosError, STATUS_OBJECT_NAME_COLLISION, UNICODE_STRING,
+            GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE,
+            OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_IO_REPARSE_TAG_NOT_HANDLED,
+            STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_REPARSE,
+            STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_REPARSE_POINT_NOT_RESOLVED, UNICODE_STRING,
         },
         Security::{
-            ACCESS_ALLOWED_ACE,
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+                ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
             },
             DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
-            GetSecurityDescriptorOwner, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-            PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
-            TOKEN_USER, TokenUser,
+            GetSecurityDescriptorOwner, GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid,
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+            SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
+            WinCreatorOwnerRightsSid, WinLocalSystemSid,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ALL_ACCESS,
-            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE,
+            FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
             FILE_READ_ATTRIBUTES, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FILE_TRAVERSE, GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-            GetVolumeInformationByHandleW, SYNCHRONIZE, VOLUME_NAME_GUID,
+            FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, GetDriveTypeW,
+            GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+            READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
         },
         System::{
             IO::IO_STATUS_BLOCK,
             SystemServices::{
-                ACCESS_ALLOWED_ACE_TYPE, FILE_PERSISTENT_ACLS, FILE_SUPPORTS_HARD_LINKS,
+                ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS,
+                FILE_SUPPORTS_HARD_LINKS,
             },
             Threading::{GetCurrentProcess, OpenProcessToken},
             WindowsProgramming::DRIVE_FIXED,
@@ -67,6 +73,120 @@ impl Drop for LocalAllocation {
     fn drop(&mut self) {
         // SAFETY: this owns a LocalAlloc allocation (or NULL on a failed query).
         unsafe { LocalFree(self.0) };
+    }
+}
+
+struct DirectoryPolicy<'a> {
+    // Keep the descriptor that owns the process SID alive.
+    _descriptor: &'a LocalAllocation,
+    user: PSID,
+    installer: LocalAllocation,
+}
+
+impl<'a> DirectoryPolicy<'a> {
+    fn new(descriptor: &'a LocalAllocation) -> Result<Self> {
+        // Windows Modules Installer, a privileged OS principal.
+        // Microsoft Learn: Access Control: Understanding Windows File and Registry Permissions.
+        const INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        let installer_sid: Vec<_> = INSTALLER.encode_utf16().chain([0]).collect();
+        let mut user = null_mut();
+        let mut installer = LocalAllocation(null_mut());
+        // SAFETY: descriptor is live, installer_sid is terminated, outputs are writable.
+        if unsafe {
+            GetSecurityDescriptorOwner(descriptor.0, &mut user, null_mut()) == 0
+                || user.is_null()
+                || ConvertStringSidToSidW(installer_sid.as_ptr(), &mut installer.0) == 0
+        } {
+            return Err(Error::PrivateOutputWindowsDestination);
+        }
+        Ok(Self {
+            _descriptor: descriptor,
+            user,
+            installer,
+        })
+    }
+
+    fn trusted(&self, sid: PSID) -> bool {
+        // SAFETY: directory owners and simple allow ACEs supply kernel-validated SIDs.
+        unsafe {
+            EqualSid(sid, self.user) != 0
+                || EqualSid(sid, self.installer.0) != 0
+                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+        }
+    }
+
+    fn check(&self, directory: &File, immediate: bool) -> Result<()> {
+        if directory.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Error::PrivateOutputWindowsDestination);
+        }
+        let mut descriptor = LocalAllocation(null_mut());
+        let (mut owner, mut acl): (PSID, *mut ACL) = (null_mut(), null_mut());
+        let untrusted = || Error::PrivateOutputUntrustedParent;
+        // A parent may allow adding siblings without allowing replacement of
+        // a checked child edge. The actual output parent may not be writable
+        // by unrelated users at all. Reject unfamiliar effective ACE types
+        // rather than estimating an effective grant from a partial DACL walk.
+        let mut unsafe_rights = GENERIC_ALL
+            | GENERIC_WRITE
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER
+            | FILE_DELETE_CHILD
+            | FILE_WRITE_ATTRIBUTES
+            | FILE_WRITE_EA;
+        if immediate {
+            unsafe_rights |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+        }
+        // SAFETY: GetSecurityInfo returns Owner and DACL in the owned descriptor;
+        // GetAce entries remain valid until the allocation is freed. The NTFS
+        // kernel validates stored ACE layouts. Read simple allow ACE fields only
+        // after checking type and size.
+        unsafe {
+            if GetSecurityInfo(
+                directory.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor.0,
+            ) != 0
+                || owner.is_null()
+                || acl.is_null()
+                || !self.trusted(owner)
+            {
+                return Err(untrusted());
+            }
+            for index in 0..u32::from((*acl).AceCount) {
+                let mut raw = null_mut();
+                if GetAce(acl, index, &mut raw) == 0 || raw.is_null() {
+                    return Err(untrusted());
+                }
+                let header = raw.cast::<ACE_HEADER>().read();
+                let kind = u32::from(header.AceType);
+                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+                    || kind == ACCESS_DENIED_ACE_TYPE
+                {
+                    continue;
+                }
+                // A SID has at least an 8-byte header at SidStart.
+                if kind != ACCESS_ALLOWED_ACE_TYPE
+                    || usize::from(header.AceSize) < offset_of!(ACCESS_ALLOWED_ACE, SidStart) + 8
+                {
+                    return Err(untrusted());
+                }
+                let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+                if (*ace).Mask & unsafe_rights != 0 {
+                    let sid = (&raw mut (*ace).SidStart).cast();
+                    if !self.trusted(sid) && IsWellKnownSid(sid, WinCreatorOwnerRightsSid) == 0 {
+                        return Err(untrusted());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -163,11 +283,13 @@ fn verify_stage(file: &File, expected: &LocalAllocation) -> Result<()> {
         {
             return Err(Error::PrivateOutputWindowsDestination);
         }
-        let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
-        if u32::from(ace.Header.AceType) != ACCESS_ALLOWED_ACE_TYPE
-            || ace.Header.AceFlags != 0
-            || ace.Mask != FILE_ALL_ACCESS
-            || EqualSid((&raw const ace.SidStart).cast_mut().cast(), expected_owner) == 0
+        let header = ace.cast::<ACE_HEADER>().read();
+        let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+            || header.AceFlags != 0
+            || usize::from(header.AceSize) < offset_of!(ACCESS_ALLOWED_ACE, SidStart) + 8
+            || (*ace).Mask != FILE_ALL_ACCESS
+            || EqualSid((&raw mut (*ace).SidStart).cast(), expected_owner) == 0
         {
             return Err(Error::PrivateOutputWindowsDestination);
         }
@@ -249,6 +371,11 @@ fn status_result(status: NTSTATUS) -> Result<()> {
     match status {
         0 => Ok(()),
         STATUS_OBJECT_NAME_COLLISION => Err(Error::OutputExists),
+        STATUS_REPARSE
+        | STATUS_REPARSE_POINT_ENCOUNTERED
+        | STATUS_REPARSE_POINT_NOT_RESOLVED
+        | STATUS_IO_REPARSE_TAG_NOT_HANDLED
+        | STATUS_NOT_A_DIRECTORY => Err(Error::PrivateOutputWindowsDestination),
         other => {
             // SAFETY: this converter accepts arbitrary NTSTATUS values.
             Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(other) } as i32).into())
@@ -303,7 +430,7 @@ fn open_relative(
     Ok(unsafe { File::from_raw_handle(file) })
 }
 
-fn opened_parents(path: &Path) -> Result<Vec<File>> {
+fn opened_parents(path: &Path, policy: &DirectoryPolicy<'_>) -> Result<Vec<File>> {
     let absolute = std::path::absolute(path)?;
     let mut parts = absolute.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
@@ -316,14 +443,12 @@ fn opened_parents(path: &Path) -> Result<Vec<File>> {
         return Err(Error::PrivateOutputWindowsDestination);
     }
     let root = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(format!("{}:\\", char::from(letter)))?;
-    if root.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(Error::PrivateOutputWindowsDestination);
-    }
     require_ntfs(&root)?;
+    policy.check(&root, false)?;
     let mut parents = vec![root];
     for part in parts {
         let Component::Normal(part) = part else {
@@ -332,17 +457,16 @@ fn opened_parents(path: &Path) -> Result<Vec<File>> {
         let current = open_relative(
             parents.last().expect("drive root"),
             &mut checked_name(part)?,
-            FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+            FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN,
             FILE_DIRECTORY_FILE,
             null_mut(),
         )?;
-        if current.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(Error::PrivateOutputWindowsDestination);
-        }
+        policy.check(&current, false)?;
         parents.push(current);
     }
+    policy.check(parents.last().expect("drive root"), true)?;
     Ok(parents)
 }
 
@@ -393,7 +517,9 @@ pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
     } else {
         parent
     };
-    let parents = opened_parents(parent)?;
+    let descriptor = owner_only_descriptor()?;
+    let policy = DirectoryPolicy::new(&descriptor)?;
+    let parents = opened_parents(parent, &policy)?;
     let parent = parents.last().expect("drive root");
 
     // Opening the leaf without following reparse points is only an early check;
@@ -412,7 +538,6 @@ pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
         Err(err) => return Err(err),
     }
 
-    let descriptor = owner_only_descriptor()?;
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|_| io::Error::other("OS randomness unavailable"))?;
     let mut stage: Vec<_> = format!(".vaelcrypt-private-{:032x}", u128::from_ne_bytes(random))
@@ -430,6 +555,9 @@ pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
     verify_stage(&pending, &descriptor)?;
     write(&mut pending)?;
     pending.sync_all()?;
+    for directory in &parents {
+        policy.check(directory, std::ptr::eq(directory, parent))?;
+    }
     // MS-FSA's close operation deletes only the link used to open the file
     // with FILE_DELETE_ON_CLOSE. It stays armed through no-replace publication.
     // No reopen, rename, or path-based cleanup is needed.

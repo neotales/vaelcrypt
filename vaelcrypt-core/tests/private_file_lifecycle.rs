@@ -84,7 +84,10 @@ fn current_process_exit_releases_unpublished_stage() {
     #[cfg(unix)]
     assert!(entries.is_empty(), "Unix plaintext must remain unnamed");
     #[cfg(windows)]
-    assert!(staging_inaccessible, "Windows stage must be exclusive");
+    assert!(
+        staging_inaccessible,
+        "Windows stage must reject shared data reads"
+    );
     assert_eq!(fs::read_dir(&private).unwrap().count(), 0);
 }
 
@@ -153,7 +156,10 @@ fn windows_refuses_aliases_and_never_inherits_a_broad_dacl() {
             .unwrap()
             .success()
     );
-    assert!(write_new_file(&junction.join("must-not-exist"), |_| panic!("writer ran")).is_err());
+    assert!(matches!(
+        write_new_file(&junction.join("must-not-exist"), |_| panic!("writer ran")),
+        Err(Error::PrivateOutputWindowsDestination)
+    ));
     fs::remove_dir(&junction).unwrap();
     let output = parent.join("output");
     write_new_file(&output, |file| {
@@ -198,4 +204,71 @@ fn windows_refuses_aliases_and_never_inherits_a_broad_dacl() {
         );
         LocalFree(descriptor);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rejects_untrusted_delete_child_on_ancestor_and_pins_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let ancestor = dir.path().join("ancestor");
+    let parent = ancestor.join("parent");
+    fs::create_dir_all(&parent).unwrap();
+    assert!(
+        Command::new("icacls")
+            .arg(&ancestor)
+            .args(["/grant", "*S-1-1-0:(DC)"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = parent.join("output");
+    assert!(matches!(
+        write_new_file(&output, |_| panic!("writer ran")),
+        Err(Error::PrivateOutputUntrustedParent)
+    ));
+    assert!(!output.exists());
+    assert!(
+        Command::new("icacls")
+            .arg(&ancestor)
+            .args(["/remove:g", "*S-1-1-0"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let relocated = dir.path().join("relocated");
+    write_new_file(&output, |file| {
+        file.write_all(b"pinned original path")?;
+        assert!(fs::rename(&ancestor, &relocated).is_err());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(fs::read(&output).unwrap(), b"pinned original path");
+    fs::rename(&ancestor, &relocated).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_keeps_final_link_when_a_metadata_handle_outlives_publication() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("output");
+    let mut held_metadata = None;
+    write_new_file(&output, |file| {
+        file.write_all(b"completed fixture")?;
+        let staging = fs::read_dir(dir.path())?.next().unwrap()?.path();
+        assert!(fs::read(&staging).is_err());
+        held_metadata = Some(
+            fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .open(staging)?,
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(fs::read(&output).unwrap(), b"completed fixture");
+    drop(held_metadata);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
