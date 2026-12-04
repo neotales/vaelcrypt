@@ -28,19 +28,20 @@ def check_confirmation(vcrypt, desktop, operation, replacement):
             cli("group", "add", group, "@leaf")
         if operation == "delete":
             confirm = "book-group-confirm-delete"
-            preview = [(0.6, "book-groups"), (1, "book-manage-team"), (1.8, "book-group-delete")]
+            preview = [(1, "book-manage-team"), (1.8, "book-group-delete")]
             message = "The group changed since inspection. Nothing was removed."
         else:
             confirm = "book-group-apply"
-            preview = [(0.8, "book-group-nested"), (1.1, "book-groups"),
-                       (1.5, "book-manage-team"), (2.5, "book-group-review")]
-            message = "The target or a checked group changed since review. Nothing was added."
+            preview = [(1, "book-manage-team"), (1.7, "book-group-add"),
+                       (2, "picker-groups"), (2.3, "book-group-nested"),
+                       (2.8, "book-group-review")]
+            message = "The target or a checked member changed since review. Nothing was added."
         trace = fixture / "trace.fifo"
         os.mkfifo(trace)
         script = fixture / "events.json"
         script.write_text(json.dumps([
             {"t": t, "type": "tap", "key": key}
-            for t, key in [(0.1, "keybook"), *preview, (6, confirm)]
+            for t, key in [(0.1, "nav-groups"), *preview, (6, confirm)]
         ]))
         tree = fixture / "tree.json"
         replaced = threading.Event()

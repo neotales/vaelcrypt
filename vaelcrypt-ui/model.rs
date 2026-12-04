@@ -3,6 +3,7 @@
 use crate::adapter::{self, Job, Operation, Progress};
 use rune::{AppHandle, CloseResponse, FileDialogOptions, TextEdit, Tx};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
@@ -18,6 +19,15 @@ pub(crate) enum Mode {
     #[default]
     Encrypt,
     Decrypt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Page {
+    #[default]
+    Queue,
+    Groups,
+    Keys,
+    Documents,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -88,6 +98,7 @@ pub(crate) struct Entry {
     pub(crate) result: Option<Result<adapter::Completion, adapter::Failure>>,
     pub(crate) destination_override: Option<PathBuf>,
     pub(crate) saved_to: Option<PathBuf>,
+    pub(crate) document_source: Option<crate::documents::DocumentSource>,
 }
 
 pub(crate) struct State {
@@ -100,6 +111,8 @@ pub(crate) struct State {
     pub(crate) credential: Credential,
     pub(crate) queue: Vec<Entry>,
     pub(crate) output_dir: Option<PathBuf>,
+    pub(crate) documents_output: Option<(PathBuf, crate::documents::Object)>,
+    pub(crate) documents: crate::documents::Documents,
     pub(crate) identity: Option<PathBuf>,
     pub(crate) primary: TextEdit,
     pub(crate) confirmation: TextEdit,
@@ -116,6 +129,9 @@ pub(crate) struct State {
     pub(crate) next_id: u64,
     pub(crate) keybook: crate::keybook::KeybookPage,
     pub(crate) keys: crate::keys::Keys,
+    pub(crate) page: Page,
+    pub(crate) list_tops: BTreeMap<&'static str, String>,
+    pub(crate) filter_help: BTreeSet<&'static str>,
     pub(crate) close_requested: Arc<AtomicBool>,
     pub(crate) close_prompt: bool,
 }
@@ -132,6 +148,8 @@ impl Default for State {
             credential: Credential::default(),
             queue: Vec::new(),
             output_dir: None,
+            documents_output: None,
+            documents: crate::documents::Documents::default(),
             identity: None,
             primary: TextEdit::new("").secure(),
             confirmation: TextEdit::new("").secure(),
@@ -148,6 +166,9 @@ impl Default for State {
             next_id: 0,
             keybook: crate::keybook::KeybookPage::default(),
             keys: crate::keys::Keys::default(),
+            page: Page::Queue,
+            list_tops: BTreeMap::new(),
+            filter_help: BTreeSet::new(),
             close_requested: Arc::default(),
             close_prompt: false,
         }
@@ -155,6 +176,30 @@ impl Default for State {
 }
 
 impl State {
+    /// Switch areas without changing queue membership, outputs or approval.
+    pub(crate) fn navigate(&mut self, page: Page, tx: &mut Tx) {
+        use crate::keybook::Tab;
+        if !self.editable() {
+            return;
+        }
+        self.close_keybook();
+        self.keys.open = false;
+        self.over = false;
+        self.page = page;
+        if matches!(page, Page::Groups | Page::Keys) {
+            self.keybook.open = true;
+            self.keybook.tab = if page == Page::Groups {
+                Tab::Groups
+            } else {
+                Tab::Saved
+            };
+            self.ensure_catalog();
+        }
+        if page == Page::Documents {
+            self.open_documents(tx);
+        }
+    }
+
     pub(crate) fn working(&self) -> bool {
         self.keys.busy || self.keybook.busy || matches!(self.phase, Phase::Working { .. })
     }
@@ -228,6 +273,7 @@ impl State {
         if self.editable() && self.mode != mode {
             self.mode = mode;
             self.zip_export = false;
+            self.documents_output = None;
             self.reset_operation();
         }
     }
@@ -355,7 +401,7 @@ impl State {
 
     pub(crate) fn drop_sources(&mut self, paths: &[PathBuf], _: &mut Tx) {
         self.over = false;
-        if self.editable() {
+        if self.editable() && self.page == Page::Queue && !self.keybook.open && !self.keys.open {
             self.add_sources(paths);
         }
     }
@@ -392,6 +438,7 @@ impl State {
                 result: None,
                 destination_override: None,
                 saved_to: None,
+                document_source: None,
             });
         }
         self.queue_notice = Some(if self.accepts_folders() {
@@ -492,6 +539,7 @@ impl State {
             match result {
                 Ok(Some(path)) => {
                     s.output_dir = Some(path);
+                    s.documents_output = None;
                     s.phase = Phase::Idle;
                 }
                 Ok(None) => {}
@@ -506,6 +554,7 @@ impl State {
     pub(crate) fn reset_output_dir(&mut self, _: &mut Tx) {
         if self.editable() {
             self.output_dir = None;
+            self.documents_output = None;
             self.phase = Phase::Idle;
         }
     }
@@ -520,20 +569,22 @@ impl State {
                 if self.packing() {
                     self.archive_destination()
                 } else {
-                    output_path(
-                        &entry.source,
-                        self.output_dir.as_deref(),
-                        self.mode,
-                        self.archive,
-                    )
+                    output_path(&entry.source, self.output_folder(), self.mode, self.archive)
                 }
             })
     }
 
+    /// Resolve the effective general output folder; file-level overrides win.
+    pub(crate) fn output_folder(&self) -> Option<&Path> {
+        self.documents_output
+            .as_ref()
+            .map(|entry| entry.0.as_path())
+            .or(self.output_dir.as_deref())
+    }
+
     pub(crate) fn archive_destination(&self) -> PathBuf {
         self.archive_output.clone().unwrap_or_else(|| {
-            self.output_dir
-                .as_deref()
+            self.output_folder()
                 .or_else(|| {
                     self.queue
                         .iter()
@@ -629,6 +680,20 @@ impl State {
         {
             return;
         }
+        if self.mode == Mode::Decrypt
+            && self.queue.iter().any(|entry| {
+                entry.saved_to.is_none()
+                    && entry
+                        .document_source
+                        .as_ref()
+                        .is_some_and(|source| !source.permits_destination(&self.destination(entry)))
+            })
+        {
+            self.phase = Phase::Error(
+                "Choose an existing output folder outside Documents for plaintext. No files were processed.",
+            );
+            return;
+        }
         let Some(operation) = self.prepare_operation() else {
             return;
         };
@@ -648,12 +713,27 @@ impl State {
             .filter(|(_, entry)| entry.saved_to.is_none());
         let jobs: Vec<_> = if packing {
             let (indices, sources) = pending.map(|(i, e)| (i, e.source.clone())).unzip();
-            vec![(indices, sources, self.archive_destination())]
+            vec![(
+                indices,
+                sources,
+                self.archive_destination(),
+                None,
+                self.archive_output.is_none(),
+            )]
         } else {
             pending
-                .map(|(i, e)| (vec![i], vec![e.source.clone()], self.destination(e)))
+                .map(|(i, e)| {
+                    (
+                        vec![i],
+                        vec![e.source.clone()],
+                        self.destination(e),
+                        e.document_source.clone(),
+                        e.destination_override.is_none(),
+                    )
+                })
                 .collect()
         };
+        let documents_output = self.documents_output.clone();
         let total = jobs.len();
         let close_requested = self.close_requested.clone();
         self.phase = Phase::Working {
@@ -667,7 +747,9 @@ impl State {
             .spawn(move || {
                 let mut saved = 0;
                 let mut failed = 0;
-                for (offset, (indices, mut sources, destination)) in jobs.into_iter().enumerate() {
+                for (offset, (indices, mut sources, destination, document, uses_default)) in
+                    jobs.into_iter().enumerate()
+                {
                     if close_requested.load(Ordering::Relaxed) {
                         break;
                     }
@@ -693,7 +775,13 @@ impl State {
                             }
                         });
                     };
-                    let result = if zip_export {
+                    let result = if uses_default
+                        && documents_output
+                            .as_ref()
+                            .is_some_and(|root| !crate::documents::same_output_root(root))
+                    {
+                        Err(adapter::Failure::DocumentsDestination)
+                    } else if zip_export {
                         adapter::pack_zip(&sources, &destination, operation.clone(), notify)
                     } else if packing {
                         adapter::pack(&sources, &destination, operation.clone(), notify)
@@ -703,7 +791,14 @@ impl State {
                             destination: destination.clone(),
                             operation: operation.clone(),
                         };
-                        if unpacking {
+                        if let Some(document) = document.filter(|_| {
+                            matches!(
+                                operation,
+                                Operation::DecryptPassphrase(_) | Operation::DecryptIdentity { .. }
+                            )
+                        }) {
+                            adapter::run_document(job, &document, unpacking, notify)
+                        } else if unpacking {
                             adapter::unpack(job, notify)
                         } else {
                             adapter::run(job, notify)

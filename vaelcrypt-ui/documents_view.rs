@@ -1,0 +1,139 @@
+//! Local Documents view. List rows expose classification, never a content preview.
+
+use super::{BODY, LABEL, MICRO, Palette, button, filter_bar, ink, list_row, virtual_list};
+use crate::{
+    documents::{Kind, path_text},
+    filter::Pattern,
+    model::State,
+};
+use rune::{El, col, row, tok::TextStyle};
+use std::io::ErrorKind;
+use vaelcrypt_core::{ARCHIVE_OUTPUT_AVAILABLE, PRIVATE_FILE_OUTPUT_AVAILABLE};
+
+pub(super) fn render(s: &State, p: &Palette) -> El {
+    let docs = &s.documents;
+    let enabled = s.editable();
+    let ready = enabled && !docs.loading && docs.problem.is_none() && docs.inventory.is_some();
+    let panel = col()
+        .w_full()
+        .gap(10.0)
+        .padding(14.0)
+        .radius(13.0)
+        .fill(p.surface)
+        .border(1.0, p.border);
+    let status = if docs.loading {
+        Some("Reading Documents…")
+    } else if let Some(problem) = docs.problem {
+        Some(match problem {
+            ErrorKind::NotFound => {
+                "This folder does not exist. Create the folder shown above or choose another location."
+            }
+            ErrorKind::PermissionDenied => {
+                "Access denied. Choose a folder you can read, or check its permissions."
+            }
+            ErrorKind::InvalidData | ErrorKind::NotADirectory => {
+                "This location is not a plain directory or includes a link or junction. Choose a different folder."
+            }
+            ErrorKind::InvalidInput | ErrorKind::Unsupported => {
+                "Choose an absolute local folder. Device paths and network shares are not supported."
+            }
+            _ => "Couldn’t read the Documents location. Check the folder and refresh.",
+        })
+    } else if docs.root.is_none() {
+        Some("No native per-user data location is available. Choose a local folder.")
+    } else {
+        None
+    };
+    col().w_full().gap(10.0)
+        .child(ink("Documents", TextStyle::new(25.0, 650.0), p.ink).role("heading"))
+        .child(ink("Encrypted files only. Filenames, sizes, counts and timestamps are not encrypted; ZIP can also reveal archive metadata.", BODY, p.quiet).wrap())
+        .child(panel
+            .child(ink("LIBRARY LOCATION", MICRO, p.accent))
+            .child(ink(docs.root.as_ref().map(|path| path_text(path.as_os_str())).unwrap_or_else(|| "No location selected".into()), BODY, p.ink).wrap_anywhere().selectable(true))
+            .child(row().w_full().flex_wrap().gap(8.0)
+                .child(button(p, "documents-choose", "Choose location…", false, enabled, State::choose_documents))
+                .child(button(p, "documents-open", "Open folder", false, ready, State::reveal_documents))
+                .child(button(p, "documents-refresh", "Refresh", false, enabled && !docs.loading && docs.root.is_some(), State::refresh_documents))
+                .children((docs.problem == Some(ErrorKind::NotFound)).then(|| button(
+                    p, "documents-create", "Create folder", true, enabled && !docs.loading, State::create_documents))))
+            .children(status.map(|status| ink(status, BODY, p.quiet).wrap().role("status")))
+            .children(docs.notice.map(|notice| ink(notice, BODY, p.warning).wrap().role("status")))
+            .children(docs.inventory.as_ref().map(|inventory| {
+                if let Some(index) = docs.detail
+                    && let Some(item) = inventory.rows.get(index)
+                {
+                    let path = docs.root.as_ref().map(|root| {
+                        if item.kind == Kind::LooseDelivery {
+                            path_text(root.as_os_str())
+                        } else {
+                            path_text(root.join(&item.name).as_os_str())
+                        }
+                    }).unwrap_or_default();
+                    return col().gap(9.0)
+                        .child(button(p, "document-back", "Back to documents", false, enabled, |s, tx| {
+                            if let Some(i) = s.documents.detail.take() {
+                                let key = format!("document-{i}");
+                                tx.scroll_into_view_in("documents-list", &key);
+                                tx.focus_when_shown(key, true);
+                            }
+                        }))
+                        .child(ink(&item.label, LABEL, p.ink).wrap_anywhere())
+                        .child(ink(path, BODY, p.quiet).wrap_anywhere().selectable(true))
+                        .child(ink(item.kind.label(), BODY, p.ink).wrap())
+                        .child(ink(if item.kind.is_age() {
+                            "The marker identifies age, not what is inside. Choose decrypt for a file or extract for a TAR + Zstandard archive. No work starts until you confirm in Queue."
+                        } else if matches!(item.kind, Kind::Delivery | Kind::LooseDelivery) {
+                            "Looks like a recipient ZIP export (archive.zip and password.age). The pairing and integrity have not been verified. Rune does not extract ZIP files."
+                        } else {
+                            "An encryption flag was found in the first ZIP entry. Other entries have not been inspected. Rune does not extract ZIP files."
+                        }, BODY, p.quiet).wrap())
+                        .children(item.kind.is_age().then(|| {
+                            let valid = ready && Pattern::parse(&docs.search.text).is_ok();
+                            row().w_full().flex_wrap().gap(8.0)
+                                .child(button(p, "document-decrypt", "Queue to decrypt…", false, valid && PRIVATE_FILE_OUTPUT_AVAILABLE,
+                                    |s, tx| s.queue_document(false, tx)))
+                                .child(button(p, "document-extract", "Queue to extract…", false, valid && ARCHIVE_OUTPUT_AVAILABLE,
+                                    |s, tx| s.queue_document(true, tx)))
+                        }))
+                        .children((item.kind.is_age() && (!PRIVATE_FILE_OUTPUT_AVAILABLE || !ARCHIVE_OUTPUT_AVAILABLE)).then(|| {
+                            ink("Unavailable actions require private output support on this build and platform.", BODY, p.quiet).wrap()
+                        }));
+                }
+                let results = docs.filter.results(&docs.search.text, docs.revision, |pattern| {
+                    inventory.rows.iter().enumerate().filter_map(|(i, item)| {
+                        (pattern.matches(&item.label, true) || pattern.matches(item.kind.label(), true)).then_some(i)
+                    }).collect()
+                });
+                let valid = ready && results.error.is_none();
+                let revision = docs.revision;
+                let total = inventory.rows.len();
+                col().gap(8.0)
+                    .child(filter_bar(s, "documents-search", "Filter filenames or formats", &docs.search, |s| &mut s.documents.search, &results, enabled))
+                    .child(ink(
+                        if docs.loading || docs.problem.is_some() { "Previous inventory · not current".into() }
+                        else if total == 0 && inventory.unreadable == 0 { "No recognized encrypted documents.".into() }
+                        else if total == 0 { "No readable matches. Some entries could not be inspected.".into() }
+                        else if results.indices.is_empty() { format!("No matches · {total} recognized") }
+                        else { format!("{} of {total} · scroll for more", results.indices.len()) },
+                        BODY, p.quiet,
+                    ).wrap().role("status"))
+                    .children((!results.indices.is_empty()).then(|| virtual_list("documents-list", "Matching encrypted documents",
+                        results.indices, results.generation,
+                        |_, i| format!("document-{i}"),
+                        move |s, i| {
+                            let item = &s.documents.inventory.as_ref().expect("visible inventory").rows[i];
+                            let node = list_row(&s.appearance.palette, &item.label, item.kind.label(), false, valid)
+                                .label(format!("Inspect {}", item.label));
+                            if valid { node.on_press_tx(move |s: &mut State, tx| {
+                                if s.documents.revision == revision {
+                                    s.documents.detail = Some(i);
+                                    tx.focus("document-back", true);
+                                }
+                            }) } else { node }
+                        })))
+                    .children((inventory.skipped + inventory.incomplete + inventory.unreadable > 0).then(|| {
+                        ink(format!("{} skipped (links, staging, or unrecognized) · {} incomplete ZIP pairs · {} unreadable.",
+                            inventory.skipped, inventory.incomplete, inventory.unreadable), BODY, p.quiet).wrap()
+                    }))
+            })))
+}

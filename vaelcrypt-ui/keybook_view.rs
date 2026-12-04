@@ -1,54 +1,82 @@
 //! Keybook page in the desktop palette. Only public metadata enters result rows.
 
-use super::{BODY, LABEL, MICRO, Palette, button, button_node, field, ink};
+use super::{
+    BODY, LABEL, MICRO, Palette, button, button_node, field, filter_bar, ink, list_row,
+    virtual_list,
+};
 use crate::{
+    filter::Pattern,
     keybook::{
         Choice, Fingerprint, ForgeReview, GroupAction, GroupRemoval, LocalReview, SelectionReview,
         Tab,
     },
-    model::State,
+    model::{SenderStatus, State},
 };
-use rune::{El, ScrollSpec, col, row, tok::TextStyle};
+use rune::{El, Key, ScrollSpec, col, row, tok::TextStyle};
+use std::collections::BTreeMap;
 use vaelcrypt_core::{GroupAddition, Member};
 
 pub(super) fn render(s: &State, p: &Palette) -> El {
     let book = &s.keybook;
-    let enabled = s.editable();
-    let tabs = [
-        (Tab::Browse, "book-browse", "Browse cache"),
-        (Tab::Local, "book-local", "Import key"),
-        (Tab::Import, "book-import", "Forge accounts"),
-        (Tab::Groups, "book-groups", "Manage groups"),
-    ];
+    let enabled = s.editable() && !book.catalog_loading;
+    let keys = matches!(book.tab, Tab::Saved | Tab::Local | Tab::Import);
+    let title = if keys {
+        "Keys"
+    } else if book.tab == Tab::Groups {
+        "Groups"
+    } else if book.member_picker {
+        "Add group members"
+    } else {
+        "Choose recipients"
+    };
     col()
         .w_full()
         .gap(12.0)
-        .child(ink("Public keybook", TextStyle::new(22.0, 650.0), p.ink))
+        .child(ink(title, TextStyle::new(25.0, 650.0), p.ink).role("heading"))
+        .children(keys.then(|| {
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(8.0)
+                .children(
+                    [
+                        (Tab::Saved, "book-saved", "Saved public keys"),
+                        (Tab::Local, "book-local", "Add public key…"),
+                        (Tab::Import, "book-import", "Forge accounts"),
+                    ]
+                    .into_iter()
+                    .map(|(tab, key, label)| {
+                        button(p, key, label, book.tab == tab, enabled, move |s, _| {
+                            s.choose_keybook_tab(tab)
+                        })
+                    }),
+                )
+                .child(button(
+                    p,
+                    "keys",
+                    "Identity tools",
+                    false,
+                    enabled,
+                    State::toggle_keys,
+                ))
+        }))
         .child(
-            ink(
-                "Shared with the CLI. Searching, groups and encryption work offline. Only Fetch preview contacts a forge.",
-                BODY,
-                p.quiet,
-            )
-            .wrap(),
-        )
-        .child(row().w_full().flex_wrap().gap(8.0).children(tabs.into_iter().map(|(tab, key, label)| {
-            let node = button_node(p, key, label, book.tab == tab, enabled)
-                .role("radio")
-                .checked(book.tab == tab);
-            if enabled {
-                node.on_press(move |s: &mut State| s.choose_keybook_tab(tab))
-            } else {
-                node
-            }
-        })).focus_group().role("radiogroup").label("Keybook section"))
-        .child(
-            col().w_full().gap(10.0).padding(14.0).radius(13.0).fill(p.surface).border(1.0, p.border)
+            col()
+                .w_full()
+                .gap(10.0)
+                .padding(14.0)
+                .radius(13.0)
+                .fill(p.surface)
+                .border(1.0, p.border)
                 .child(match book.tab {
                     Tab::Browse => match &book.selection_review {
                         Some(review) => selection_review(s, p, review),
-                        None => browse(s, p),
+                        None => match &book.picker_detail {
+                            Some(choice) => picker_detail(s, p, choice),
+                            None => browse(s, p),
+                        },
                     },
+                    Tab::Saved => saved(s, p),
                     Tab::Local => match &book.local_review {
                         Some(review) => local_review(s, p, review),
                         None => local_import(s, p),
@@ -57,77 +85,148 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                         Some(review) => forge_review(s, p, review),
                         None => import(s, p),
                     },
-                    Tab::Groups => match (&book.group_review, &book.group_removal, &book.group_delete) {
-                        (Some(review), _, _) => group_review(s, p, review),
-                        (_, Some(removal), _) => group_removal(s, p, removal),
-                        (_, _, Some(inspection)) => group_delete(s, p, inspection.name()),
-                        _ => groups(s, p),
-                    },
+                    Tab::Groups => {
+                        match (&book.group_review, &book.group_removal, &book.group_delete) {
+                            (Some(review), _, _) => group_review(s, p, review),
+                            (_, Some(removal), _) => group_removal(s, p, removal),
+                            (_, _, Some(inspection)) => group_delete(s, p, inspection),
+                            _ => groups(s, p),
+                        }
+                    }
                 })
-                .children((!book.message.is_empty()).then(|| ink(book.message, BODY, p.quiet).wrap().role("status"))),
+                .children(
+                    (!book.message.is_empty())
+                        .then(|| ink(book.message, BODY, p.quiet).wrap().role("status")),
+                ),
         )
 }
 
 fn browse(s: &State, p: &Palette) -> El {
-    const DISPLAY_LIMIT: usize = 40;
     let book = &s.keybook;
-    let enabled = s.editable();
-    let search = book.search.text.trim();
-    let insensitive = search.to_ascii_lowercase();
-    let mut results = book
-        .catalog
-        .groups
+    let enabled = s.editable() && !book.catalog_loading;
+    let members = book.member_picker;
+    let checks = if members {
+        &book.member_selected
+    } else {
+        &book.selected
+    };
+    let (filter, query, bind): (_, _, fn(&mut State) -> &mut rune::TextEdit) = if members {
+        (&book.member_filter, &book.member_search, |s| {
+            &mut s.keybook.member_search
+        })
+    } else {
+        (&book.picker_filter, &book.search, |s| &mut s.keybook.search)
+    };
+    let results = filter.results(&query.text, book.revision, |pattern| {
+        let groups = group_indices(s, pattern);
+        groups
+            .into_iter()
+            .chain(
+                contact_indices(s, pattern)
+                    .into_iter()
+                    .map(|i| i + book.catalog.groups.len()),
+            )
+            .collect()
+    });
+    let groups = book.picker_groups;
+    let group_count = book.catalog.groups.len();
+    let split = results.indices.partition_point(|&i| i < group_count);
+    let indices = if groups {
+        &results.indices[..split]
+    } else {
+        &results.indices[split..]
+    };
+    let valid = enabled && !book.catalog_failed && results.error.is_none();
+    let total = if groups {
+        group_count
+    } else {
+        book.catalog.contacts.len()
+    };
+    let shown_checked = checks
         .iter()
-        .filter(|name| name.to_ascii_lowercase().contains(&insensitive))
-        .map(|name| (Choice::Group(name.clone()), &[][..]))
-        .chain(
-            book.catalog
-                .contacts
-                .iter()
-                .filter(|contact| {
-                    contact.name.to_ascii_lowercase().contains(&insensitive)
-                        || contact.fingerprints.iter().any(|key| {
-                            key.kind.contains(&insensitive) || key.digest.contains(search)
-                        })
-                })
-                .map(|contact| {
-                    (
-                        Choice::Contact(contact.name.clone()),
-                        contact.fingerprints.as_slice(),
-                    )
-                }),
-        );
-    let rows: Vec<_> = results
-        .by_ref()
-        .take(DISPLAY_LIMIT)
-        .map(|(choice, fingerprints)| choice_row(s, p, choice, fingerprints))
-        .collect();
-    let empty = rows.is_empty();
+        .filter(|choice| {
+            let found = match choice {
+                Choice::Group(name) if groups => book.catalog.groups.binary_search(name).ok(),
+                Choice::Contact(name) if !groups => book
+                    .catalog
+                    .contacts
+                    .binary_search_by(|entry| entry.name.cmp(name))
+                    .ok()
+                    .map(|i| i + group_count),
+                _ => None,
+            };
+            found.is_some_and(|i| indices.binary_search(&i).is_ok())
+        })
+        .count();
+    let indices: std::rc::Rc<[usize]> = if groups {
+        &results.indices[..split]
+    } else {
+        &results.indices[split..]
+    }
+    .into();
+    let result_generation = results.generation;
     col()
         .gap(10.0)
         .child(
             row()
                 .w_full()
                 .flex_wrap()
-                .gap(10.0)
-                .items_center()
-                .child(field(
+                .gap(8.0)
+                .child(button(
                     p,
-                    "book-search",
-                    "Search names, key types or fingerprints",
-                    &book.search,
+                    "picker-groups",
+                    "Groups",
+                    groups,
                     enabled,
-                    |s| &mut s.keybook.search,
+                    |s, _| s.keybook.picker_groups = true,
                 ))
-                .child({
-                    let node = button_node(p, "book-reload", "Reload cache", false, enabled);
-                    if enabled {
-                        node.on_press(State::reload_keybook)
-                    } else {
-                        node
-                    }
-                }),
+                .child(button(
+                    p,
+                    "picker-keys",
+                    "Saved keys",
+                    !groups,
+                    enabled,
+                    |s, _| s.keybook.picker_groups = false,
+                ))
+                .child(reload(s, p)),
         )
+        .child(filter_bar(
+            s,
+            "book-search",
+            "Filter recipients",
+            query,
+            bind,
+            &results,
+            enabled,
+        ))
+        .child(match_count(s, p, indices.len(), total))
+        .children((!indices.is_empty()).then(|| {
+            virtual_list(
+                if groups {
+                    "picker-group-list"
+                } else {
+                    "picker-key-list"
+                },
+                if groups {
+                    "Matching groups"
+                } else {
+                    "Matching saved keys"
+                },
+                indices,
+                (result_generation, groups),
+                move |s, i| {
+                    if groups {
+                        format!("book-group-{}", s.keybook.catalog.groups[i])
+                    } else {
+                        format!(
+                            "book-contact-{}",
+                            s.keybook.catalog.contacts[i - group_count].name
+                        )
+                    }
+                },
+                move |s, i| choice_row(s, i, valid),
+            )
+        }))
         .child(
             row()
                 .w_full()
@@ -136,7 +235,11 @@ fn browse(s: &State, p: &Palette) -> El {
                 .items_center()
                 .child(
                     ink(
-                        format!("{} checked · includes hidden matches", book.selected.len()),
+                        format!(
+                            "{} checked · {} not shown in this list",
+                            checks.len(),
+                            checks.len() - shown_checked
+                        ),
                         BODY,
                         p.quiet,
                     )
@@ -147,98 +250,365 @@ fn browse(s: &State, p: &Palette) -> El {
                     "book-clear",
                     "Clear checks",
                     false,
-                    enabled && !book.selected.is_empty(),
-                    |s, _| s.keybook.selected.clear(),
+                    valid && !checks.is_empty(),
+                    move |s, _| {
+                        if members {
+                            s.keybook.member_selected.clear();
+                        } else {
+                            s.keybook.selected.clear();
+                        }
+                    },
                 ))
-                .children(s.accepts_cached_recipients().then(|| {
-                    button(
-                        p,
-                        "book-review-selection",
-                        "Review selection",
-                        true,
-                        enabled && !book.selected.is_empty(),
-                        State::review_selection,
+                .child(button(
+                    p,
+                    "book-cancel-picker",
+                    "Cancel",
+                    false,
+                    enabled,
+                    if members {
+                        State::close_member_picker
+                    } else {
+                        State::toggle_keybook
+                    },
+                ))
+                .child(button(
+                    p,
+                    if members {
+                        "book-group-review"
+                    } else {
+                        "book-review-selection"
+                    },
+                    if members {
+                        "Review additions"
+                    } else {
+                        "Review selection"
+                    },
+                    true,
+                    valid && !checks.is_empty(),
+                    if members {
+                        State::review_members
+                    } else {
+                        State::review_selection
+                    },
+                )),
+        )
+}
+
+fn choice_row(s: &State, index: usize, valid: bool) -> El {
+    let book = &s.keybook;
+    let (choice, detail) = if let Some(name) = book.catalog.groups.get(index) {
+        (Choice::Group(name.clone()), "Recipient group".into())
+    } else {
+        let entry = &book.catalog.contacts[index - book.catalog.groups.len()];
+        let pins = entry.fingerprints.len();
+        let detail = if pins == 1 {
+            entry.fingerprints[0].digest.clone()
+        } else {
+            format!("{pins} pinned keys")
+        };
+        (Choice::Contact(entry.name.clone()), detail)
+    };
+    let checked = if book.member_picker {
+        &book.member_selected
+    } else {
+        &book.selected
+    }
+    .contains(&choice);
+    let name = choice.label();
+    let node = list_row(&s.appearance.palette, &name, &detail, checked, valid)
+        .role("checkbox")
+        .checked(checked)
+        .label(name);
+    if valid {
+        let details = choice.clone();
+        node.on_key(move |s: &mut State, event, tx| {
+            if event.key != Key::Enter {
+                return false;
+            }
+            s.keybook.picker_detail = Some(details.clone());
+            tx.focus("picker-detail-back", true);
+            true
+        })
+        .on_press(move |s: &mut State| s.toggle_choice(choice.clone()))
+    } else {
+        node
+    }
+}
+
+fn picker_detail(s: &State, p: &Palette, choice: &Choice) -> El {
+    let panel = col()
+        .gap(8.0)
+        .child(button(
+            p,
+            "picker-detail-back",
+            "Back to results",
+            false,
+            s.editable(),
+            State::close_picker_detail,
+        ))
+        .child(ink(choice.label(), LABEL, p.ink).wrap_anywhere());
+    match choice {
+        Choice::Contact(name) => panel.children(s.keybook.catalog.contacts.iter()
+            .find(|entry| &entry.name == name)
+            .map(|entry| scroll("picker-pin-detail", col().gap(5.0)
+                .children(entry.fingerprints.iter().map(|key| fingerprint(p, "", key)))))),
+        Choice::Group(_) => panel.child(ink("A group’s current members resolve to distinct fingerprints at queue review. Inspect its direct members in Groups.", BODY, p.quiet).wrap()),
+    }
+}
+
+fn group_indices(s: &State, pattern: &Pattern) -> Vec<usize> {
+    s.keybook
+        .catalog
+        .groups
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| pattern.matches(name, true).then_some(i))
+        .collect()
+}
+
+fn contact_indices(s: &State, pattern: &Pattern) -> Vec<usize> {
+    s.keybook
+        .catalog
+        .contacts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, contact)| {
+            (pattern.matches(&contact.name, true)
+                || pattern.matches(contact_kind(&contact.name), true)
+                || contact.fingerprints.iter().any(|key| {
+                    pattern.matches(&key.kind, true) || pattern.matches(&key.digest, false)
+                }))
+            .then_some(i)
+        })
+        .collect()
+}
+
+fn contact_kind(name: &str) -> &'static str {
+    if name.contains(':') {
+        "Forge account"
+    } else {
+        "Local public key"
+    }
+}
+
+fn reload(s: &State, p: &Palette) -> El {
+    button(
+        p,
+        "book-reload",
+        "Reload",
+        false,
+        s.editable() && !s.keybook.catalog_loading,
+        |s, _| s.reload_keybook(),
+    )
+}
+
+fn match_count(s: &State, p: &Palette, matches: usize, total: usize) -> El {
+    ink(
+        if s.keybook.catalog_failed {
+            "Could not read current results. Reload to continue.".into()
+        } else if s.keybook.catalog_loading {
+            if s.keybook.catalog_loaded {
+                "Reading local results… Previous results below.".into()
+            } else {
+                "Reading local results…".into()
+            }
+        } else if total == 0 {
+            "No saved entries yet.".into()
+        } else if matches == 0 {
+            format!("No matches · {total} saved")
+        } else {
+            format!("{matches} of {total} · scroll for more")
+        },
+        BODY,
+        p.quiet,
+    )
+    .wrap()
+    .role("status")
+}
+
+fn saved(s: &State, p: &Palette) -> El {
+    let book = &s.keybook;
+    let enabled = s.editable() && !book.catalog_loading;
+    if let Some(review) = &book.contact_removal {
+        let proposal = &review.proposal;
+        return col().gap(10.0)
+            .child(ink(format!("Remove {}?", proposal.name()), LABEL, p.ink).wrap_anywhere())
+            .child(ink("This removes the saved entry and its direct group references, not other copies of these keys, your sender setting or previously approved recipients. Nested groups can lose access in future batches.", BODY, p.warning).wrap())
+            .child(scroll("book-remove-pins", col().gap(5.0)
+                .children(proposal.keys().iter().map(|key| fingerprint(p, "", &key.into())))
+                .child(ink(format!("{} direct group references:", proposal.groups().len()), LABEL, p.ink))
+                .children(proposal.groups().iter().map(|name| ink(name, BODY, p.ink).wrap_anywhere()))))
+            .child(row().w_full().flex_wrap().gap(8.0)
+                .child(button(p, "book-cancel-contact", "Cancel", false, enabled, State::discard_review).autofocus())
+                .child(button(p, "book-confirm-contact", "Remove saved entry", true, enabled, State::apply_contact_removal)));
+    }
+    if let Some(entry) = book.contact_detail.as_ref().and_then(|name| {
+        book.catalog
+            .contacts
+            .iter()
+            .find(|entry| &entry.name == name)
+    }) {
+        let title = &entry.name;
+        return col()
+            .gap(9.0)
+            .child(button(
+                p,
+                "book-contact-back",
+                "Back to saved keys",
+                false,
+                enabled,
+                |s, tx| {
+                    if let Some(name) = s.keybook.contact_detail.take() {
+                        restore_list_row(tx, "saved-key-list", &format!("saved-{name}"));
+                    }
+                },
+            ))
+            .child(ink(title, LABEL, p.ink).wrap_anywhere())
+            .child(
+                ink(
+                    format!(
+                        "{} · {} pinned public keys",
+                        contact_kind(title),
+                        entry.fingerprints.len()
+                    ),
+                    BODY,
+                    p.quiet,
+                )
+                .wrap(),
+            )
+            .child(scroll(
+                "book-pin-detail",
+                col()
+                    .gap(5.0)
+                    .children(entry.fingerprints.iter().map(|key| fingerprint(p, "", key))),
+            ))
+            .child(button(
+                p,
+                "book-review-contact",
+                if title.contains(':') {
+                    "Remove saved account…"
+                } else {
+                    "Remove saved key…"
+                },
+                false,
+                enabled && !book.catalog_failed,
+                State::review_contact_removal,
+            ));
+    }
+    let results = book
+        .key_filter
+        .results(&book.key_search.text, book.revision, |pattern| {
+            contact_indices(s, pattern)
+        });
+    let valid = enabled && !book.catalog_failed && results.error.is_none();
+    col()
+        .gap(10.0)
+        .child(ink("Saved public keys", LABEL, p.ink))
+        .child(filter_bar(
+            s,
+            "saved-key-search",
+            "Filter saved keys",
+            &book.key_search,
+            |s| &mut s.keybook.key_search,
+            &results,
+            enabled,
+        ))
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    match_count(s, p, results.indices.len(), book.catalog.contacts.len()).grow(1.0),
+                )
+                .child(reload(s, p)),
+        )
+        .children((!results.indices.is_empty()).then(|| {
+            virtual_list(
+                "saved-key-list",
+                "Saved public keys",
+                results.indices.clone(),
+                results.generation,
+                |s, i| format!("saved-{}", s.keybook.catalog.contacts[i].name),
+                move |s, i| {
+                    let entry = &s.keybook.catalog.contacts[i];
+                    let name = entry.name.clone();
+                    let node = list_row(
+                        &s.appearance.palette,
+                        &name,
+                        &format!(
+                            "{} · {} pins",
+                            contact_kind(&name),
+                            entry.fingerprints.len()
+                        ),
+                        false,
+                        valid,
                     )
-                })),
-        )
-        .children((!s.accepts_cached_recipients()).then(|| {
-            ink(
-                "To use checked recipients for files, choose Encrypt and Age or SSH key on the queue.",
-                BODY,
-                p.quiet,
+                    .label(format!("Inspect saved key {name}"));
+                    if valid {
+                        node.on_press_tx(move |s: &mut State, tx| {
+                            s.keybook.contact_detail = Some(name.clone());
+                            tx.focus("book-contact-back", true);
+                        })
+                    } else {
+                        node
+                    }
+                },
             )
-            .wrap()
-        }))
-        .children(
-            (empty && !book.busy)
-                .then(|| ink("No matching cached contacts or groups.", BODY, p.quiet)),
-        )
-        .children((!empty).then(|| scroll("book-results", col().gap(6.0).children(rows))))
-        .children(results.next().map(|_| {
-            ink(
-                "Showing the first 40 matches. Narrow the search to find more.",
-                BODY,
-                p.quiet,
-            )
-            .wrap()
         }))
 }
 
-fn choice_row(s: &State, p: &Palette, choice: Choice, fingerprints: &[Fingerprint]) -> El {
-    let (kind, name, detail) = match &choice {
-        Choice::Contact(name) => (
-            "contact",
-            name,
-            format!("{} pinned keys", fingerprints.len()),
-        ),
-        Choice::Group(name) => ("group", name, "Recipient group".into()),
-    };
-    let checked = s.keybook.selected.contains(&choice);
-    let display_name = name.clone();
-    let enabled = s.editable();
-    let toggle = button_node(
-        p,
-        format!("book-{kind}-{name}"),
-        if checked { "Checked" } else { "Check" },
-        checked,
-        enabled,
-    )
-    .role("checkbox")
-    .label(format!("Select {kind} {name}"))
-    .checked(checked);
-    let toggle = if enabled {
-        toggle.on_press(move |s: &mut State| s.toggle_choice(choice.clone()))
-    } else {
-        toggle
-    };
-    row()
-        .w_full()
-        .gap(8.0)
-        .padding(8.0)
-        .radius(8.0)
-        .fill(p.field)
-        .items_center()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(ink(display_name, LABEL, p.ink).wrap_anywhere())
-                .child(ink(detail, BODY, p.quiet))
-                .children(
-                    fingerprints
-                        .iter()
-                        .take(3)
-                        .map(|key| fingerprint(p, "", key)),
-                )
-                .children((fingerprints.len() > 3).then(|| {
-                    ink("Review selection to see all fingerprints.", BODY, p.quiet).wrap()
-                })),
-        )
-        .child(toggle)
+fn restore_list_row(tx: &mut rune::Tx, list: &str, row: &str) {
+    tx.scroll_into_view_in(list, row);
+    tx.focus_when_shown(row, true);
 }
 
 fn selection_review(s: &State, p: &Palette, review: &SelectionReview) -> El {
+    let mut keys = BTreeMap::new();
+    for key in &review.keys {
+        keys.insert(
+            key.recipient.as_str().to_owned(),
+            (
+                Fingerprint::from(&key.recipient),
+                key.source_indices
+                    .iter()
+                    .map(|&index| review.choices[index].label())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+    }
+    let mut pasted = 0;
+    let mut invalid = false;
+    for line in s
+        .recipients
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(129)
+    {
+        pasted += 1;
+        if let Ok(key) = line.parse::<vaelcrypt_core::Recipient>() {
+            let entry = keys
+                .entry(key.as_str().to_owned())
+                .or_insert_with(|| ((&key).into(), Vec::new()));
+            if !entry.1.iter().any(|source| source == "Pasted recipients") {
+                entry.1.push("Pasted recipients".into());
+            }
+        } else {
+            invalid = true;
+        }
+    }
+    let sender = if !s.include_sender {
+        "Include my key is off."
+    } else if let SenderStatus::Configured(key) = &s.sender_status {
+        keys.entry(key.as_str().to_owned())
+            .or_insert_with(|| (key.as_ref().into(), Vec::new()))
+            .1
+            .push("Your configured public key".into());
+        "Include my key is on. A sender setting change will require approval at start."
+    } else {
+        s.sender_status.message()
+    };
     col()
         .gap(10.0)
         .child(ink("REVIEW OFFLINE SELECTION", MICRO, p.accent))
@@ -253,17 +623,22 @@ fn selection_review(s: &State, p: &Palette, review: &SelectionReview) -> El {
             )
             .wrap(),
         )
+        .child(ink(sender, BODY, p.quiet).wrap())
+        .children((invalid || pasted > 128).then(|| ink(
+            "Some pasted recipients are invalid or exceed 128 lines. Correct the pasted keys on Queue before starting.",
+            BODY, p.warning,
+        ).wrap().role("alert")))
         .child(scroll(
             "book-selection-list",
             col().gap(4.0)
                 .child(ink("Checked contacts and groups", LABEL, p.ink))
                 .children(review.choices.iter().map(|choice| ink(choice.label(), BODY, p.ink).wrap_anywhere()))
                 .child(ink("Fingerprints and their sources", LABEL, p.ink))
-                .children(review.keys.iter().map(|key| {
+                .children(keys.into_values().map(|(key, sources)| {
                     col().gap(4.0).padding(8.0).radius(8.0).fill(p.field)
-                        .child(fingerprint(p, "", &(&key.recipient).into()))
-                        .children(key.source_indices.iter().map(|&index| {
-                            ink(format!("From {}", review.choices[index].label()), BODY, p.quiet).wrap_anywhere()
+                        .child(fingerprint(p, "", &key))
+                        .children(sources.into_iter().map(|name| {
+                            ink(format!("From {name}"), BODY, p.quiet).wrap_anywhere()
                         }))
                 })),
         ))
@@ -300,7 +675,7 @@ fn local_import(s: &State, p: &Palette) -> El {
         .child(field(
             p,
             "book-local-key",
-            "Public key text",
+            "Public key text (hidden)",
             &s.keybook.local_key,
             s.editable(),
             |s| &mut s.keybook.local_key,
@@ -428,87 +803,205 @@ fn forge_review(s: &State, p: &Palette, review: &ForgeReview) -> El {
 }
 
 fn groups(s: &State, p: &Palette) -> El {
-    const GROUP_LIST_LIMIT: usize = 40;
     let book = &s.keybook;
-    let enabled = s.editable();
-    col()
-        .gap(10.0)
-        .child(ink("LOCAL RECIPIENT GROUPS", MICRO, p.accent))
-        .child(ink(
-            format!(
-                "{} contacts or groups checked in Browse. Add those members to an existing group, or create a new empty group first.",
-                book.selected.len()
-            ),
-            BODY,
-            p.quiet,
-        ).wrap())
-        .child(field(
-            p,
-            "book-group-name",
-            "Group to create, inspect or edit",
-            &book.group_name,
-            enabled,
-            |s| &mut s.keybook.group_name,
-        ))
-        .child(row().w_full().flex_wrap().gap(8.0).children([
-            ("book-group-create", "Create group", GroupAction::Create, enabled),
-            ("book-group-inspect", "Inspect members", GroupAction::Inspect, enabled),
-            ("book-group-review", "Review checked members", GroupAction::ReviewSelected, enabled && !book.selected.is_empty()),
-        ].into_iter().map(|(id, label, action, enabled)| {
-            let node = button_node(p, id, label, false, enabled);
-            if enabled {
-                node.on_press(move |s: &mut State| s.group_action(action))
-            } else {
-                node
-            }
-        })))
-        .children((!book.catalog.groups.is_empty()).then(|| scroll(
-            "book-group-list",
-            col().gap(6.0)
-                .child(ink("Saved groups", LABEL, p.ink))
-                .children(book.catalog.groups.iter().take(GROUP_LIST_LIMIT).map(|name| {
-                    let node = button_node(p, format!("book-manage-{name}"), "Inspect", false, enabled)
-                        .label(format!("Inspect group {name}"));
-                    let node = if enabled {
-                        let name = name.clone();
-                        node.on_press(move |s: &mut State| s.inspect_listed_group(&name))
-                    } else {
-                        node
-                    };
-                    row().w_full().items_center().gap(8.0)
-                        .child(ink(name, BODY, p.ink).wrap_anywhere().grow(1.0).min_w(0.0))
-                        .child(node)
-                }))
-                .children((book.catalog.groups.len() > GROUP_LIST_LIMIT).then(|| {
-                    ink("Showing the first 40 groups. Enter a name above to inspect any group.", BODY, p.quiet).wrap()
-                })),
-        )))
-        .children(book.inspected_group().map(|group| {
-            let (name, members) = (group.name(), group.members());
-            col().gap(8.0).child(scroll(
+    let enabled = s.editable() && !book.catalog_loading;
+    if book.adding_group {
+        return col()
+            .gap(10.0)
+            .child(field(
+                p,
+                "book-group-name",
+                "New group name",
+                &book.group_name,
+                enabled,
+                |s| &mut s.keybook.group_name,
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .child(button(
+                        p,
+                        "book-group-cancel-create",
+                        "Cancel",
+                        false,
+                        enabled,
+                        |s, tx| {
+                            s.keybook.adding_group = false;
+                            tx.focus("book-group-new", true);
+                        },
+                    ))
+                    .child(button(
+                        p,
+                        "book-group-create",
+                        "Create group",
+                        true,
+                        enabled,
+                        |s, _| s.group_action(GroupAction::Create),
+                    )),
+            );
+    }
+    if let Some(group) = book.inspected_group() {
+        let (name, members) = (group.name(), group.members());
+        return col()
+            .gap(8.0)
+            .child(button(
+                p,
+                "book-group-back",
+                "Back to groups",
+                false,
+                enabled,
+                |s, tx| {
+                    if let Some(group) = s.keybook.group_detail.take() {
+                        restore_list_row(
+                            tx,
+                            "book-group-list",
+                            &format!("book-manage-{}", group.name()),
+                        );
+                    }
+                },
+            ))
+            .child(
+                ink(
+                    format!("{name} · {} direct members", members.len()),
+                    LABEL,
+                    p.ink,
+                )
+                .wrap_anywhere(),
+            )
+            .child(scroll(
                 "book-group-members",
                 col()
                     .gap(5.0)
-                    .child(ink(format!("{name} · {} direct members", members.len()), LABEL, p.ink).wrap_anywhere())
-                    .children(members.is_empty().then(|| ink(
-                        "No members yet. Check contacts or groups in Browse, then review and add them here. This group cannot encrypt files while empty.",
-                        BODY,
-                        p.quiet,
-                    ).wrap()))
+                    .children(members.is_empty().then(|| {
+                        ink(
+                            "No members yet. This group cannot encrypt files while empty.",
+                            BODY,
+                            p.quiet,
+                        )
+                        .wrap()
+                    }))
                     .children(members.iter().enumerate().map(|(index, member)| {
                         let summary = member_summary(member);
-                        let node = button_node(p, format!("book-group-remove-{index}"), "Remove…", false, enabled)
-                            .label(format!("Review removal of {summary}"));
+                        let node = button_node(
+                            p,
+                            format!("book-group-remove-{index}"),
+                            "Remove…",
+                            false,
+                            enabled,
+                        )
+                        .label(format!("Review removal of {summary}"));
                         let node = if enabled {
                             node.on_press(move |s: &mut State| s.review_group_removal(index))
-                        } else { node };
-                        row().w_full().items_center().gap(8.0)
-                            .child(ink(summary, BODY, p.ink).wrap_anywhere().grow(1.0).min_w(0.0))
+                        } else {
+                            node
+                        };
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(8.0)
+                            .child(
+                                ink(summary, BODY, p.ink)
+                                    .wrap_anywhere()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
                             .child(node)
                     })),
-            )).child(row().child(button(
-                p, "book-group-delete", "Delete group…", false, enabled, State::review_group_delete,
-            )))
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .child(button(
+                        p,
+                        "book-group-add",
+                        "Add members…",
+                        false,
+                        enabled && !book.catalog_failed,
+                        State::open_member_picker,
+                    ))
+                    .child(button(
+                        p,
+                        "book-group-delete",
+                        "Delete group…",
+                        false,
+                        enabled && !book.catalog_failed,
+                        State::review_group_delete,
+                    )),
+            );
+    }
+    let results = book
+        .group_filter
+        .results(&book.group_search.text, book.revision, |pattern| {
+            group_indices(s, pattern)
+        });
+    let valid = enabled && !book.catalog_failed && results.error.is_none();
+    col()
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(8.0)
+                .child(reload(s, p))
+                .child(button(
+                    p,
+                    "book-group-new",
+                    "Add group…",
+                    true,
+                    valid,
+                    |s, tx| {
+                        s.keybook.group_name.clear();
+                        s.keybook.adding_group = true;
+                        tx.focus("book-group-name", true);
+                    },
+                )),
+        )
+        .child(filter_bar(
+            s,
+            "group-search",
+            "Filter groups",
+            &book.group_search,
+            |s| &mut s.keybook.group_search,
+            &results,
+            enabled,
+        ))
+        .child(match_count(
+            s,
+            p,
+            results.indices.len(),
+            book.catalog.groups.len(),
+        ))
+        .children((!results.indices.is_empty()).then(|| {
+            virtual_list(
+                "book-group-list",
+                "Saved groups",
+                results.indices.clone(),
+                results.generation,
+                |s, i| format!("book-manage-{}", s.keybook.catalog.groups[i]),
+                move |s, i| {
+                    let name = s.keybook.catalog.groups[i].clone();
+                    let node = list_row(
+                        &s.appearance.palette,
+                        &name,
+                        "Recipient group",
+                        false,
+                        valid,
+                    )
+                    .label(format!("Inspect group {name}"));
+                    if valid {
+                        node.on_press_tx(move |s: &mut State, tx| {
+                            s.inspect_listed_group(&name);
+                            tx.focus_when_shown("book-group-back", true);
+                        })
+                    } else {
+                        node
+                    }
+                },
+            )
         }))
 }
 
@@ -518,7 +1011,7 @@ fn group_review(s: &State, p: &Palette, review: &GroupAddition) -> El {
         .gap(10.0)
         .child(ink(format!("Review additions to {}", review.target()), LABEL, p.ink).wrap_anywhere())
         .child(ink(
-            "This includes checks hidden by search. Uncheck any unwanted members before adding them.",
+            "This includes checks hidden by search. Saved keys and nested groups contribute their current keys the next time you review queue recipients.",
             BODY,
             p.quiet,
         ).wrap())
@@ -540,8 +1033,8 @@ fn group_review(s: &State, p: &Palette, review: &GroupAddition) -> El {
             .children(review.members().is_empty().then(|| ink("No members checked.", BODY, p.quiet))),
         ))
         .child(row().w_full().flex_wrap().gap(8.0)
-            .child(button(p, "book-group-cancel", "Back to groups", false, enabled, State::discard_review))
-            .child(button(p, "book-group-edit-checks", "Edit checks in Browse", false, enabled, |s, _| s.choose_keybook_tab(Tab::Browse)))
+            .child(button(p, "book-group-cancel", "Cancel", false, enabled, State::close_member_picker).autofocus())
+            .child(button(p, "book-group-edit-checks", "Edit checks", false, enabled, |s, _| s.choose_keybook_tab(Tab::Browse)))
             .child(button(p, "book-group-apply", "Add these members", true, enabled && !review.members().is_empty(), State::apply_group_review)))
 }
 
@@ -560,21 +1053,24 @@ fn group_removal(s: &State, p: &Palette, removal: &GroupRemoval) -> El {
             p.quiet,
         ).wrap())
         .child(row().w_full().flex_wrap().gap(8.0)
-            .child(button(p, "book-group-cancel-remove", "Cancel", false, s.editable(), State::discard_review))
+            .child(button(p, "book-group-cancel-remove", "Cancel", false, s.editable(), State::discard_review).autofocus())
             .child(button(p, "book-group-confirm-remove", "Remove this member", true, s.editable(), State::apply_group_removal)))
 }
 
-fn group_delete(s: &State, p: &Palette, name: &str) -> El {
+fn group_delete(s: &State, p: &Palette, group: &vaelcrypt_core::GroupInspection) -> El {
     col()
         .gap(10.0)
-        .child(ink(format!("Delete group {name}?"), LABEL, p.ink).wrap_anywhere())
+        .child(ink(format!("Delete group {}?", group.name()), LABEL, p.ink).wrap_anywhere())
         .child(ink(
             "This also removes references to this group from other groups. Saved public keys, other groups and confirmed queue keys are not deleted.",
             BODY,
             p.warning,
         ).wrap())
+        .children((!group.parents().is_empty()).then(|| scroll("book-group-parents", col().gap(4.0)
+            .child(ink("Groups losing a direct reference:", LABEL, p.ink))
+            .children(group.parents().iter().map(|name| ink(name, BODY, p.ink).wrap_anywhere())))))
         .child(row().w_full().flex_wrap().gap(8.0)
-            .child(button(p, "book-group-cancel-delete", "Cancel", false, s.editable(), State::discard_review))
+            .child(button(p, "book-group-cancel-delete", "Cancel", false, s.editable(), State::discard_review).autofocus())
             .child(button(p, "book-group-confirm-delete", "Delete this group", true, s.editable(), State::apply_group_delete)))
 }
 

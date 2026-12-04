@@ -3,13 +3,16 @@
 use crate::{
     adapter::{Completion, Progress},
     appearance::Palette,
-    model::{Credential, Mode, Phase, SenderStatus, State, display_name},
+    model::{Credential, Mode, Page, Phase, SenderStatus, State, display_name},
 };
 use rune::{
-    Color, Cursor, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input, tok::TextStyle,
+    Color, Cursor, Cx, El, GrowthSpec, Key, ScrollSpec, TextEdit, Tx, col, el, row, text,
+    text_input, tok::TextStyle,
 };
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 
+#[path = "documents_view.rs"]
+mod documents_view;
 #[path = "keybook_view.rs"]
 mod keybook_view;
 
@@ -44,8 +47,8 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 .items_center()
                 .gap(14.0)
                 .child(
-                    el().size(45.0, 45.0)
-                        .radius(14.0)
+                    el().size(37.0, 37.0)
+                        .radius(11.0)
                         .center()
                         .fill(p.accent)
                         .child(ink("V", TextStyle::new(24.0, 700.0), p.on_accent)),
@@ -56,33 +59,13 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            ink("Vaelcrypt", TextStyle::new(31.0, 650.0), p.ink).key("app-title"),
+                            ink("Vaelcrypt", TextStyle::new(27.0, 650.0), p.ink).key("app-title"),
                         )
-                        .child(
-                            ink("LOCAL FILE ENCRYPTION  /  AGE FORMAT", MICRO, p.quiet).truncate(),
-                        ),
+                        .children((s.page == Page::Queue && !s.keybook.open).then(|| {
+                            ink("LOCAL FILE ENCRYPTION  /  AGE FORMAT", MICRO, p.quiet).truncate()
+                        })),
                 ),
         )
-        .child(button(
-            p,
-            "keys",
-            if s.keys.open { "Back to queue" } else { "Keys" },
-            s.keys.open,
-            enabled && !s.keybook.open,
-            State::toggle_keys,
-        ))
-        .child(button(
-            p,
-            "keybook",
-            if s.keybook.open {
-                "Close keybook"
-            } else {
-                "Keybook"
-            },
-            s.keybook.open,
-            enabled,
-            State::toggle_keybook,
-        ))
         .child(
             button(
                 p,
@@ -95,9 +78,42 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             .expanded(s.appearance.open)
             .controls("appearance-panel"),
         );
+    let page_nav = row()
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .role("radiogroup")
+        .label("Main areas")
+        .focus_group()
+        .children(
+            [
+                (Page::Queue, "nav-queue", format!("Queue ({})", s.pending())),
+                (Page::Groups, "nav-groups", "Groups".into()),
+                (Page::Keys, "nav-keys", "Keys".into()),
+                (Page::Documents, "nav-documents", "Documents".into()),
+            ]
+            .into_iter()
+            .map(|(page, key, label)| {
+                let node = button_node(p, key, label, s.page == page, enabled)
+                    .role("radio")
+                    .checked(s.page == page)
+                    .focus_selected(s.page == page);
+                if enabled {
+                    node.on_press_tx(move |s: &mut State, tx| s.navigate(page, tx))
+                } else {
+                    node
+                }
+            }),
+        );
 
     let page = col()
-        .key("vaelcrypt")
+        .key(match s.page {
+            Page::Queue if s.keybook.open => "vaelcrypt-recipient-picker",
+            Page::Queue => "vaelcrypt",
+            Page::Groups => "vaelcrypt-groups",
+            Page::Keys => "vaelcrypt-keys",
+            Page::Documents => "vaelcrypt-documents",
+        })
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -109,16 +125,39 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
     let content = col()
         .w_full()
         .max_w(700.0)
-        .padding(28.0)
-        .gap(13.0)
+        .padding(18.0)
+        .gap(10.0)
         .child(header)
+        .child(page_nav)
         .children((!s.cleanup_parents.is_empty()).then(|| cleanup_notices(s, p)))
         .children(s.appearance.open.then(|| appearance_panel(s, p)));
+    if s.keys.open {
+        return window(
+            s,
+            p,
+            page.child(
+                content
+                    .child(button(
+                        p,
+                        "identity-back",
+                        "Back to saved keys",
+                        false,
+                        enabled,
+                        State::toggle_keys,
+                    ))
+                    .child(key_tools(s, p)),
+            ),
+        );
+    }
     if s.keybook.open {
         return window(s, p, page.child(content.child(keybook_view::render(s, p))));
     }
-    if s.keys.open {
-        return window(s, p, page.child(content.child(key_tools(s, p))));
+    if s.page == Page::Documents {
+        return window(
+            s,
+            p,
+            page.child(content.child(documents_view::render(s, p))),
+        );
     }
 
     let mode = row()
@@ -194,6 +233,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
     let credential = credentials(s, p);
     let destination = row()
         .w_full()
+        .flex_wrap()
         .padding(15.0)
         .items_center()
         .gap(14.0)
@@ -221,8 +261,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                         if s.packing() {
                             path_label(&s.archive_destination())
                         } else {
-                            s.output_dir
-                                .as_deref()
+                            s.output_folder()
                                 .map(path_label)
                                 .unwrap_or_else(|| "Beside each source file".into())
                         },
@@ -232,7 +271,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                     .wrap_anywhere(),
                 ),
         )
-        .children((!s.packing() && s.output_dir.is_some()).then(|| {
+        .children((!s.packing() && s.output_folder().is_some()).then(|| {
             button(
                 p,
                 "reset-output",
@@ -257,7 +296,34 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             } else {
                 State::pick_output_dir
             },
-        ));
+        ))
+        .children(is_encrypt.then(|| {
+            button(
+                p,
+                "documents-output",
+                "Use Documents",
+                s.documents_output.is_some(),
+                enabled,
+                State::use_documents_output,
+            )
+        }))
+        .children(
+            (s.packing() && (s.documents_output.is_some() || s.archive_output.is_some())).then(
+                || {
+                    button(
+                        p,
+                        "archive-output-reset",
+                        "Reset output",
+                        false,
+                        enabled,
+                        |s, tx| {
+                            s.archive_output = None;
+                            s.reset_output_dir(tx);
+                        },
+                    )
+                },
+            ),
+        );
 
     let controls = row()
         .w_full()
@@ -458,6 +524,31 @@ fn window(s: &State, p: &Palette, page: El) -> El {
     col()
         .w_full()
         .h_full()
+        .on_key_preview(|s: &mut State, event, tx| {
+            if !s.editable() {
+                return false;
+            }
+            if event.is_command('f') {
+                let key = if s.keybook.open && !s.keys.open {
+                    match s.keybook.tab {
+                        crate::keybook::Tab::Browse => "book-search",
+                        crate::keybook::Tab::Saved => "saved-key-search",
+                        crate::keybook::Tab::Groups => "group-search",
+                        _ => return false,
+                    }
+                } else if s.page == Page::Documents {
+                    "documents-search"
+                } else {
+                    return false;
+                };
+                tx.focus(key, true);
+                return true;
+            }
+            if event.key == Key::Escape && s.keybook.open {
+                return s.cancel_keybook_review(tx);
+            }
+            false
+        })
         .child(page)
         .children(s.working().then(|| {
             row()
@@ -937,7 +1028,7 @@ fn credentials(s: &State, p: &Palette) -> El {
                     .child(button(
                         p,
                         "choose-cached",
-                        "Choose cached…",
+                        "Choose recipients…",
                         false,
                         enabled,
                         State::toggle_keybook,
@@ -1167,6 +1258,164 @@ fn field(
         )
 }
 
+fn filter_bar(
+    s: &State,
+    id: &'static str,
+    label: &'static str,
+    input: &TextEdit,
+    bind: fn(&mut State) -> &mut TextEdit,
+    results: &crate::filter::Results,
+    enabled: bool,
+) -> El {
+    let p = &s.appearance.palette;
+    let show_help = s.filter_help.contains(id);
+    col()
+        .gap(5.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_end()
+                .child(field(p, id, label, input, enabled, bind))
+                .child(button(
+                    p,
+                    format!("{id}-clear"),
+                    "Clear",
+                    false,
+                    enabled && !input.text.is_empty(),
+                    move |s, tx| {
+                        bind(s).clear();
+                        tx.focus(id, true);
+                    },
+                ))
+                .child(
+                    button(
+                        p,
+                        format!("{id}-help"),
+                        "Syntax",
+                        show_help,
+                        true,
+                        move |s, _| {
+                            if !s.filter_help.remove(id) {
+                                s.filter_help.insert(id);
+                            }
+                        },
+                    )
+                    .expanded(show_help),
+                ),
+        )
+        .children(show_help.then(|| ink(crate::filter::HELP, BODY, p.quiet).wrap()))
+        .children(results.error.map(|error| {
+            ink(
+                format!("Invalid filter. {error} Previous results — fix search or Clear."),
+                BODY,
+                p.warning,
+            )
+            .wrap()
+            .role("alert")
+        }))
+}
+
+fn list_row(p: &Palette, title: &str, detail: &str, checked: bool, enabled: bool) -> El {
+    let node = row()
+        .w_full()
+        .h(46.0)
+        .padding(7.0)
+        .radius(7.0)
+        .items_center()
+        .gap(8.0)
+        .fill(if checked { p.hover } else { p.field })
+        .border(1.0, if checked { p.accent } else { p.border })
+        .child(
+            col()
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(2.0)
+                .child(ink(title, LABEL, p.ink).truncate())
+                .child(ink(detail, MICRO, p.quiet).truncate()),
+        )
+        .children(checked.then(|| ink("Checked", LABEL, p.ink)))
+        .role("button")
+        .label(title)
+        .description(detail)
+        .disabled(!enabled);
+    if enabled {
+        node.focusable(true)
+            .focus_ring(2.0, 0.0, p.accent)
+            .cursor(Cursor::Pointer)
+    } else {
+        node
+    }
+}
+
+fn virtual_list(
+    scope: &'static str,
+    label: &'static str,
+    indices: Rc<[usize]>,
+    version: impl std::hash::Hash,
+    id: impl Fn(&State, usize) -> String + 'static,
+    render: impl Fn(&State, usize) -> El + 'static,
+) -> El {
+    let id = Rc::new(id);
+    let keys = id.clone();
+    let key_indices = indices.clone();
+    let observed_indices = indices.clone();
+    let observed_keys = id.clone();
+    let count = indices.len();
+    col()
+        .key(scope)
+        .w_full()
+        .max_h(242.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .role("list")
+        .label(label)
+        .on_mount(move |s: &mut State, tx| {
+            if let Some(key) = s.list_tops.get(scope) {
+                tx.scroll_key_to(key, 0.0);
+            }
+        })
+        .child(
+            col()
+                .key(format!("{scope}-rows"))
+                .w_full()
+                .gap(3.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    49.0,
+                    move |s, i| keys(s, key_indices[i]).into(),
+                    move |s, i| {
+                        let key = id.clone();
+                        let indices = indices.clone();
+                        render(s, indices[i]).on_key_preview(move |s: &mut State, event, tx| {
+                            let next = match event.key {
+                                Key::Up => i.saturating_sub(1),
+                                Key::Down => (i + 1).min(count - 1),
+                                Key::PageUp => i.saturating_sub(5),
+                                Key::PageDown => (i + 5).min(count - 1),
+                                Key::Home => 0,
+                                Key::End => count - 1,
+                                _ => return false,
+                            };
+                            let target = key(s, indices[next]);
+                            tx.scroll_into_view_in(scope, &target);
+                            tx.focus_when_shown(target, true);
+                            true
+                        })
+                    },
+                )
+                .virtual_rows_version(version)
+                .on_visible_rows(move |s: &mut State, range| {
+                    if let Some(index) = observed_indices.get(range.start) {
+                        s.list_tops.insert(scope, observed_keys(s, *index));
+                    }
+                    false
+                }),
+        )
+}
+
 fn status(s: &State, p: &Palette) -> El {
     let (badge, detail, color, fraction) = match s.phase {
         Phase::Idle => (
@@ -1255,11 +1504,11 @@ fn status(s: &State, p: &Palette) -> El {
 
 fn button(
     p: &Palette,
-    key: &'static str,
+    key: impl Into<String>,
     label: &'static str,
     selected: bool,
     enabled: bool,
-    on_press: fn(&mut State, &mut Tx),
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let node = button_node(p, key, label, selected, enabled);
     if enabled {
@@ -1286,10 +1535,11 @@ fn choice(
 fn button_node(
     p: &Palette,
     key: impl Into<String>,
-    label: &'static str,
+    label: impl Into<String>,
     selected: bool,
     enabled: bool,
 ) -> El {
+    let label = label.into();
     let fill = if selected {
         if enabled { p.accent } else { p.surface }
     } else {
@@ -1305,7 +1555,7 @@ fn button_node(
     let node = el()
         .key(key)
         .role("button")
-        .label(label)
+        .label(label.clone())
         .disabled(!enabled)
         .h(33.0)
         .px(13.0)

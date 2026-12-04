@@ -13,6 +13,10 @@ experimental-private-output = ["vaelcrypt-core/experimental-private-output"]
 experimental-archive-output = ["vaelcrypt-core/experimental-archive-output"]
 
 [dependencies]
+cap-fs-ext = "=4.0.3"
+cap-std = "=4.0.3"
+directories = "6.0.0"
+open = { version = "=5.3.6", features = ["shellexecute-on-windows"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be", default-features = false, features = ["accessibility", "embedded-fonts", "native-file-dialog", "metal-backend"] }
 vaelcrypt-core = { path = "../vaelcrypt-core" }
 

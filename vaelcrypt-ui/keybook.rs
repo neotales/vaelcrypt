@@ -1,11 +1,14 @@
 //! Local keybook browser, reviewed public-key imports, and frozen queue selections.
 
-use crate::model::{Credential, Mode, Phase, State};
+use crate::{
+    filter::Filter,
+    model::{Credential, Mode, Phase, State},
+};
 use rune::{TextEdit, Tx};
 use std::collections::BTreeSet;
 use vaelcrypt_core::{
-    Error, FetchedKeys, GroupAddition, GroupInspection, Keybook, Member, PinUpdate, Recipient,
-    ResolvedRecipient, fetch_keys,
+    ContactRemoval, Error, FetchedKeys, GroupAddition, GroupInspection, Keybook, Member, PinUpdate,
+    Recipient, ResolvedRecipient, fetch_keys,
 };
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,13 +74,6 @@ impl Catalog {
             groups: book.groups()?,
         })
     }
-
-    fn contains(&self, choice: &Choice) -> bool {
-        match choice {
-            Choice::Contact(name) => self.contacts.iter().any(|contact| &contact.name == name),
-            Choice::Group(name) => self.groups.contains(name),
-        }
-    }
 }
 
 pub(crate) struct LocalReview {
@@ -127,9 +123,15 @@ impl ForgeReview {
 pub(crate) enum Tab {
     #[default]
     Browse,
+    Saved,
     Local,
     Import,
     Groups,
+}
+
+pub(crate) struct RemovalReview {
+    book: Keybook,
+    pub(crate) proposal: ContactRemoval,
 }
 
 #[derive(Clone, Copy)]
@@ -160,7 +162,25 @@ pub(crate) struct KeybookPage {
     pub(crate) busy: bool,
     pub(crate) tab: Tab,
     pub(crate) catalog: Catalog,
+    pub(crate) revision: u64,
+    pub(crate) catalog_loaded: bool,
+    pub(crate) catalog_failed: bool,
+    pub(crate) catalog_loading: bool,
     pub(crate) search: TextEdit,
+    pub(crate) picker_filter: Filter,
+    pub(crate) group_search: TextEdit,
+    pub(crate) group_filter: Filter,
+    pub(crate) key_search: TextEdit,
+    pub(crate) key_filter: Filter,
+    pub(crate) member_search: TextEdit,
+    pub(crate) member_filter: Filter,
+    pub(crate) picker_groups: bool,
+    pub(crate) picker_detail: Option<Choice>,
+    pub(crate) member_picker: bool,
+    pub(crate) member_selected: BTreeSet<Choice>,
+    pub(crate) adding_group: bool,
+    pub(crate) contact_detail: Option<String>,
+    pub(crate) contact_removal: Option<RemovalReview>,
     pub(crate) source: TextEdit,
     pub(crate) local_name: TextEdit,
     pub(crate) local_key: TextEdit,
@@ -193,10 +213,28 @@ impl Default for KeybookPage {
             busy: false,
             tab: Tab::Browse,
             catalog: Catalog::default(),
+            revision: 0,
+            catalog_loaded: false,
+            catalog_failed: false,
+            catalog_loading: false,
             search: TextEdit::new(""),
+            picker_filter: Filter::default(),
+            group_search: TextEdit::new(""),
+            group_filter: Filter::default(),
+            key_search: TextEdit::new(""),
+            key_filter: Filter::default(),
+            member_search: TextEdit::new(""),
+            member_filter: Filter::default(),
+            picker_groups: true,
+            picker_detail: None,
+            member_picker: false,
+            member_selected: BTreeSet::new(),
+            adding_group: false,
+            contact_detail: None,
+            contact_removal: None,
             source: TextEdit::new(""),
             local_name: TextEdit::new(""),
-            local_key: TextEdit::new(""),
+            local_key: TextEdit::new("").secure(),
             local_review: None,
             group_name: TextEdit::new(""),
             group_detail: None,
@@ -222,22 +260,23 @@ impl State {
         } else {
             self.keybook.open = true;
             self.keybook.tab = Tab::Browse;
+            self.keybook.picker_groups = true;
             self.primary.clear();
             self.confirmation.clear();
-            self.reload_keybook();
+            self.ensure_catalog();
         }
     }
 
-    fn close_keybook(&mut self) {
+    pub(crate) fn close_keybook(&mut self) {
         self.keybook.open = false;
         self.clear_keybook_reviews();
         self.keybook.source.clear();
         self.keybook.local_name.clear();
         self.keybook.local_key.clear();
-        self.keybook.group_name.clear();
-        self.keybook.group_detail = None;
-        self.keybook.selected.clear();
-        self.keybook.search.clear();
+        self.keybook.adding_group = false;
+        self.keybook.member_picker = false;
+        self.keybook.picker_detail = None;
+        self.keybook.member_selected.clear();
     }
 
     fn clear_keybook_reviews(&mut self) {
@@ -247,6 +286,7 @@ impl State {
         self.keybook.group_review = None;
         self.keybook.group_removal = None;
         self.keybook.group_delete = None;
+        self.keybook.contact_removal = None;
     }
 
     pub(crate) fn choose_keybook_tab(&mut self, tab: Tab) {
@@ -257,30 +297,68 @@ impl State {
         }
     }
 
+    /// Load on first entry; page switches do not discard list filters or checks.
+    pub(crate) fn ensure_catalog(&mut self) {
+        if !self.keybook.catalog_loaded {
+            self.reload_keybook();
+        }
+    }
+
     pub(crate) fn reload_keybook(&mut self) {
-        self.book_task("Reading cached keys and groups…", Catalog::load, |s, result| {
-            match result {
-                Ok(catalog) => {
-                    s.keybook.selected.retain(|choice| catalog.contains(choice));
-                    s.keybook.catalog = catalog;
+        if !self.editable() || !self.keybook.open || self.keybook.catalog_loading {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.keybook.catalog_loading = true;
+        if std::thread::Builder::new().name("keybook-catalog".into()).spawn(move || {
+            let result = Catalog::load();
+            handle.update(move |s, _| {
+                let book = &mut s.keybook;
+                book.catalog_loading = false;
+                match result {
+                    Ok(catalog) => {
+                        book.catalog = catalog;
+                        book.revision = book.revision.wrapping_add(1);
+                        book.catalog_loaded = true;
+                        book.catalog_failed = false;
+                    }
+                    Err(_) => {
+                        book.catalog_failed = true;
+                        book.message = "Couldn’t read the local keybook. Check the data directory and try reloading.";
+                    }
                 }
-                Err(_) => {
-                    s.keybook.catalog = Catalog::default();
-                    s.keybook.selected.clear();
-                    s.keybook.message = "Couldn’t read the local keybook. Check the data directory and try reloading.";
-                }
-            }
-        });
+            });
+        }).is_err() {
+            self.keybook.catalog_loading = false;
+            self.keybook.catalog_failed = true;
+            self.keybook.message = "Couldn’t start the keybook reader. Reload to try again.";
+        }
     }
 
     pub(crate) fn toggle_choice(&mut self, choice: Choice) {
         if self.editable() && self.keybook.open && self.keybook.tab == Tab::Browse {
-            if !self.keybook.selected.remove(&choice) {
-                if self.keybook.selected.len() >= 128 {
+            let (checks, query) = if self.keybook.member_picker {
+                (
+                    &mut self.keybook.member_selected,
+                    &self.keybook.member_search,
+                )
+            } else {
+                (&mut self.keybook.selected, &self.keybook.search)
+            };
+            if self.keybook.catalog_loading
+                || self.keybook.catalog_failed
+                || crate::filter::Pattern::parse(&query.text).is_err()
+            {
+                return;
+            }
+            if !checks.remove(&choice) {
+                if checks.len() >= 128 {
                     self.keybook.message = "Select at most 128 contacts and groups.";
                     return;
                 }
-                self.keybook.selected.insert(choice);
+                checks.insert(choice);
             }
             self.keybook.message = "";
         }
@@ -294,6 +372,9 @@ impl State {
     /// before being copied into the queue. No forge access occurs here.
     pub(crate) fn review_selection(&mut self, _: &mut Tx) {
         if self.keybook.tab != Tab::Browse
+            || self.keybook.member_picker
+            || self.keybook.catalog_failed
+            || crate::filter::Pattern::parse(&self.keybook.search.text).is_err()
             || !self.accepts_cached_recipients()
             || self.keybook.selected.is_empty()
         {
@@ -384,6 +465,7 @@ impl State {
             return;
         }
         let Ok(key) = self.keybook.local_key.text.trim_ascii().parse() else {
+            self.keybook.local_key.clear();
             self.keybook.message =
                 "Paste one age X25519, SSH Ed25519 or SSH RSA ≥ 2048-bit public key.";
             return;
@@ -410,7 +492,8 @@ impl State {
                 Ok(()) => {
                     s.keybook.local_name.clear();
                     s.keybook.local_key.clear();
-                    s.keybook.message = "Public key saved. Find it in Browse cache.";
+                    s.keybook.message = "Public key saved. Find it in Saved public keys.";
+                    s.keybook.tab = Tab::Saved;
                     if !s.closing() {
                         s.reload_keybook();
                     }
@@ -463,6 +546,59 @@ impl State {
         }
     }
 
+    /// Escape backs out of staged changes and restores the control that opened review.
+    pub(crate) fn cancel_keybook_review(&mut self, tx: &mut Tx) -> bool {
+        if self.keybook.picker_detail.is_some() {
+            self.close_picker_detail(tx);
+            return true;
+        }
+        let book = &self.keybook;
+        let target = if book.contact_removal.is_some() {
+            "book-review-contact"
+        } else if book.group_delete.is_some() {
+            "book-group-delete"
+        } else if let Some(review) = &book.group_removal {
+            let target = format!("book-group-remove-{}", review.index);
+            self.discard_review(tx);
+            tx.focus(target, true);
+            return true;
+        } else if book.group_review.is_some() || book.member_picker {
+            self.close_member_picker(tx);
+            tx.focus("book-group-add", true);
+            return true;
+        } else if book.selection_review.is_some() {
+            "book-review-selection"
+        } else if book.local_review.is_some() {
+            "book-local-review"
+        } else if book.forge_review.is_some() {
+            "book-fetch"
+        } else if book.adding_group {
+            self.keybook.adding_group = false;
+            "book-group-new"
+        } else if book.tab == Tab::Browse {
+            self.toggle_keybook(tx);
+            tx.focus("choose-cached", true);
+            return true;
+        } else {
+            return false;
+        };
+        self.discard_review(tx);
+        tx.focus(target, true);
+        true
+    }
+
+    /// Close a read-only picker detail and restore its virtual row.
+    pub(crate) fn close_picker_detail(&mut self, tx: &mut Tx) {
+        if let Some(choice) = self.keybook.picker_detail.take() {
+            let (list, key) = match choice {
+                Choice::Contact(name) => ("picker-key-list", format!("book-contact-{name}")),
+                Choice::Group(name) => ("picker-group-list", format!("book-group-{name}")),
+            };
+            tx.scroll_into_view_in(list, &key);
+            tx.focus_when_shown(key, true);
+        }
+    }
+
     pub(crate) fn trust_preview(&mut self, _: &mut Tx) {
         if !self.editable()
             || !self.keybook.open
@@ -512,11 +648,20 @@ impl State {
         }
         let name = name.to_owned();
         if matches!(action, GroupAction::ReviewSelected) {
-            if !self.keybook.selected.is_empty() {
-                let members = self.keybook.selected.iter().map(Choice::member).collect();
+            if let Some(inspection) = self.keybook.inspected_group().cloned()
+                && !self.keybook.member_selected.is_empty()
+                && !self.keybook.catalog_failed
+                && crate::filter::Pattern::parse(&self.keybook.member_search.text).is_ok()
+            {
+                let members = self
+                    .keybook
+                    .member_selected
+                    .iter()
+                    .map(Choice::member)
+                    .collect();
                 self.book_task(
                     "Checking the target and selected groups…",
-                    move || Keybook::for_user()?.review_add_members(&name, members),
+                    move || Keybook::for_user()?.review_inspected_addition(&inspection, members),
                     |s, result| match result {
                         Ok(review) => {
                             s.keybook.group_review = Some(review);
@@ -536,17 +681,22 @@ impl State {
                 let mut book = Keybook::for_user()?;
                 if created {
                     book.create_group(&name)?;
+                    Ok(book.inspect_group(&name).ok())
+                } else {
+                    book.inspect_group(&name).map(Some)
                 }
-                book.inspect_group(&name)
             },
             move |s, result| match result {
                 Ok(detail) => {
-                    s.keybook.message = if created {
-                        "Group created. Add checked contacts or other groups from Browse."
+                    s.keybook.message = if created && detail.is_none() {
+                        "Group created, but its details could not be read. Reload and inspect it before making further changes."
+                    } else if created {
+                        "Group created. Add saved keys or nested groups from its details."
                     } else {
                         ""
                     };
-                    s.keybook.group_detail = Some(detail);
+                    s.keybook.group_detail = detail;
+                    s.keybook.adding_group = false;
                     if created && !s.closing() {
                         s.reload_keybook();
                     }
@@ -554,6 +704,37 @@ impl State {
                 Err(error) => s.keybook.message = book_error(&error),
             },
         );
+    }
+
+    /// Open an independent member picker scoped to the inspected group.
+    pub(crate) fn open_member_picker(&mut self, _: &mut Tx) {
+        if self.editable() && self.keybook.inspected_group().is_some() {
+            self.keybook.member_picker = true;
+            self.keybook.picker_groups = false;
+            self.keybook.tab = Tab::Browse;
+        }
+    }
+
+    /// Stage all member checks for this target, including filtered-out checks.
+    pub(crate) fn review_members(&mut self, _: &mut Tx) {
+        if self.editable()
+            && self.keybook.member_picker
+            && !self.keybook.catalog_failed
+            && crate::filter::Pattern::parse(&self.keybook.member_search.text).is_ok()
+        {
+            self.keybook.tab = Tab::Groups;
+            self.group_action(GroupAction::ReviewSelected);
+        }
+    }
+
+    /// Return to the group without applying a membership change.
+    pub(crate) fn close_member_picker(&mut self, _: &mut Tx) {
+        if self.editable() {
+            self.keybook.tab = Tab::Groups;
+            self.keybook.member_picker = false;
+            self.keybook.member_selected.clear();
+            self.keybook.group_review = None;
+        }
     }
 
     /// Open a listed group for inspection and subsequent membership changes.
@@ -577,7 +758,7 @@ impl State {
                 Member::Group(name) => Choice::Group(name),
                 Member::Key(_) => return, // Browse does not stage raw keys.
             };
-            self.keybook.selected.remove(&choice);
+            self.keybook.member_selected.remove(&choice);
         }
     }
 
@@ -594,17 +775,25 @@ impl State {
         else {
             return;
         };
-        self.keybook.group_detail = None;
+        self.keybook.member_picker = false;
+        self.keybook.member_selected.clear();
+        let name = review.target().to_owned();
         self.book_task(
             "Adding reviewed group members…",
-            move || Keybook::for_user()?.apply_group_addition(review),
+            move || {
+                let mut book = Keybook::for_user()?;
+                book.apply_group_addition(review)?;
+                Ok::<_, Error>(book.inspect_group(&name))
+            },
             |s, result| {
                 s.keybook.message = match result {
-                    Ok(()) => {
+                    Ok(detail) => {
+                        s.keybook.group_detail = detail.ok();
                         "Reviewed members added. Previously confirmed queue keys have not changed."
                     }
-                    Err(Error::StaleGroup) => {
-                        "The target or a checked group changed since review. Nothing was added. Review the checked members again."
+                    Err(Error::StaleGroup | Error::StaleContact) => {
+                        s.keybook.group_detail = None;
+                        "The target or a checked member changed since review. Nothing was added. Inspect the group and review again."
                     }
                     Err(error) => book_error(&error),
                 };
@@ -638,16 +827,72 @@ impl State {
         };
         self.book_task(
             "Removing reviewed group member…",
-            move || Keybook::for_user()?.remove_inspected_member(&removal.inspection, removal.index),
+            move || {
+                let mut book = Keybook::for_user()?;
+                book.remove_inspected_member(&removal.inspection, removal.index)?;
+                Ok::<_, Error>(book.inspect_group(removal.inspection.name()))
+            },
             |s, result| {
                 s.keybook.group_detail = None;
                 s.keybook.message = match result {
-                    Ok(()) => "Reviewed member removed. Previously confirmed queue keys have not changed. Inspect members to see the updated group.",
-                    Err(Error::NotFound) => "This direct membership no longer exists. Inspect members again.",
+                    Ok(detail) => {
+                        s.keybook.group_detail = detail.ok();
+                        "Reviewed member removed. Previously confirmed queue keys have not changed."
+                    }
+                    Err(Error::NotFound) => {
+                        "This direct membership no longer exists. Inspect members again."
+                    }
                     Err(error) => book_error(&error),
                 };
             },
         );
+    }
+
+    /// Prepare a fresh exact removal review on a dedicated local connection.
+    pub(crate) fn review_contact_removal(&mut self, _: &mut Tx) {
+        if self.keybook.tab != Tab::Saved
+            || self.keybook.catalog_failed
+            || crate::filter::Pattern::parse(&self.keybook.key_search.text).is_err()
+        {
+            return;
+        }
+        let Some(name) = self.keybook.contact_detail.clone() else {
+            return;
+        };
+        self.book_task(
+            "Checking saved pins and group references…",
+            move || {
+                let mut book = Keybook::for_user()?;
+                let proposal = book.review_remove_contact(&name)?;
+                Ok::<_, Error>(RemovalReview { book, proposal })
+            },
+            |s, result| match result {
+                Ok(review) => s.keybook.contact_removal = Some(review),
+                Err(error) => s.keybook.message = book_error(&error),
+            },
+        );
+    }
+
+    /// Remove exactly the approved contact without changing queued recipients.
+    pub(crate) fn apply_contact_removal(&mut self, _: &mut Tx) {
+        if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Saved {
+            return;
+        }
+        let Some(RemovalReview { mut book, proposal }) = self.keybook.contact_removal.take() else {
+            return;
+        };
+        self.book_task("Removing reviewed saved keys…", move || book.remove_reviewed_contact(proposal), |s, result| {
+            s.keybook.contact_detail = None;
+            s.keybook.group_detail = None;
+            s.keybook.message = match result {
+                Ok(()) => "Reviewed entry removed. Other pins, your sender setting and approved queue keys are unchanged.",
+                Err(Error::StaleContact) => "The keybook changed during review. Nothing was removed. Choose the entry and review again.",
+                Err(error) => book_error(&error),
+            };
+            if !s.closing() {
+                s.reload_keybook();
+            }
+        });
     }
 
     /// Review deletion of the inspected group, not whatever is in the name field.
@@ -694,7 +939,7 @@ impl State {
         work: impl FnOnce() -> Result<T, E> + Send + 'static,
         finish: impl FnOnce(&mut Self, Result<T, E>) + Send + 'static,
     ) {
-        if !self.editable() || !self.keybook.open {
+        if !self.editable() || !self.keybook.open || self.keybook.catalog_loading {
             return;
         }
         let Some(handle) = self.handle.clone() else {

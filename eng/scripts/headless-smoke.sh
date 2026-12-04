@@ -48,10 +48,11 @@ fixtures = {
         {"t": 1.4, "type": "tap", "key": "start"},
     ],
     "key": [
-        {"t": 0.1, "type": "tap", "key": "keys"},
-        {"t": 0.3, "type": "tap", "key": "generate-age"},
-        {"t": 0.5, "type": "file-dialog", "path": str(work / "generated.identity")},
-        {"t": 1.2, "type": "tap", "key": "set-sender"},
+        {"t": 0.1, "type": "tap", "key": "nav-keys"},
+        {"t": 0.5, "type": "tap", "key": "keys"},
+        {"t": 0.8, "type": "tap", "key": "generate-age"},
+        {"t": 1.0, "type": "file-dialog", "path": str(work / "generated.identity")},
+        {"t": 1.5, "type": "tap", "key": "set-sender"},
     ],
     "decrypt": [
         {"t": 0.1, "drop_files": {"paths": [str(work / "one.txt.age")], "key": "source-drop"}},
@@ -98,35 +99,40 @@ def manual_key(t, name, key):
         {"t": t + 0.8, "type": "tap", "key": "book-local-review"},
     ]
 fixtures["keybook-manual-preview"] = [
-    {"t": 0.1, "type": "tap", "key": "keybook"},
+    {"t": 0.1, "type": "tap", "key": "nav-keys"},
     {"t": 0.5, "type": "tap", "key": "book-local"},
 ] + manual_key(0.7, "offline-age", sys.argv[2])
 fixtures["keybook-manual-save"] = fixtures["keybook-manual-preview"] + [
     {"t": 1.8, "type": "tap", "key": "book-local-save"},
-] + manual_key(2.5, "offline-ssh", (work / "ssh-identity.pub").read_text().strip()) + [
-    {"t": 3.6, "type": "tap", "key": "book-local-save"},
+    {"t": 2.4, "type": "tap", "key": "book-local"},
+] + manual_key(2.7, "offline-ssh", (work / "ssh-identity.pub").read_text().strip()) + [
+    {"t": 3.8, "type": "tap", "key": "book-local-save"},
 ]
-group_draft = keybook_open + [
-    {"t": 1.1, "type": "tap", "key": "book-contact-bob"},
-    {"t": 1.3, "type": "tap", "key": "book-search"},
-    {"t": 1.5, "paste": "ALI"},
-    {"t": 1.8, "type": "tap", "key": "book-contact-alice"},
-    {"t": 2.0, "type": "tap", "key": "book-groups"},
-    {"t": 2.2, "type": "tap", "key": "book-group-name"},
-    {"t": 2.4, "paste": "team"},
+group_members = [
+    {"t": 1.9, "type": "tap", "key": "book-group-add"},
+    {"t": 2.1, "type": "tap", "key": "book-contact-bob"},
+    {"t": 2.3, "type": "tap", "key": "book-search"},
+    {"t": 2.5, "paste": "ALI*"},
+    {"t": 2.8, "type": "tap", "key": "book-contact-alice"},
+    {"t": 3.1, "type": "tap", "key": "book-group-review"},
 ]
-fixtures["keybook-preview"] = group_draft + [
-    {"t": 2.7, "type": "tap", "key": "book-group-create"},
-    {"t": 3.3, "type": "tap", "key": "book-group-review"},
-]
-fixtures["keybook"] = group_draft + [
-    {"t": 2.7, "type": "tap", "key": "book-group-review"},
-    {"t": 3.0, "type": "tap", "key": "book-group-apply"},
-    {"t": 3.5, "type": "tap", "key": "book-group-inspect"},
+fixtures["keybook-preview"] = [
+    {"t": 0.1, "type": "tap", "key": "nav-groups"},
+    {"t": 0.5, "type": "tap", "key": "book-group-new"},
+    {"t": 0.7, "type": "tap", "key": "book-group-name"},
+    {"t": 0.9, "paste": "team"},
+    {"t": 1.2, "type": "tap", "key": "book-group-create"},
+] + group_members
+fixtures["keybook"] = [
+    {"t": 0.1, "type": "tap", "key": "nav-groups"},
+    {"t": 0.8, "type": "tap", "key": "book-manage-team"},
+] + group_members + [
+    {"t": 3.6, "type": "tap", "key": "book-group-apply"},
 ]
 fixtures["keybook-run"] = keybook_open + [
     {"t": 1.3, "type": "tap", "key": "book-group-team"},
     {"t": 1.5, "type": "tap", "key": "book-group-overlap"},
+    {"t": 1.6, "type": "tap", "key": "picker-keys"},
     {"t": 1.7, "type": "tap", "key": "book-contact-alice"},
     {"t": 1.9, "type": "tap", "key": "book-review-selection"},
     {"t": 2.4, "type": "tap", "key": "book-use-selection"},
@@ -145,19 +151,15 @@ fixtures["keybook-new-file"] = fixtures["keybook-run"] + [
     {"t": 3.6, "type": "tap", "key": "start"},
 ]
 fixtures["keybook-remove-preview"] = [
-    {"t": 0.1, "type": "tap", "key": "keybook"},
-    {"t": 0.6, "type": "tap", "key": "book-groups"},
-    {"t": 0.8, "type": "tap", "key": "book-group-name"},
-    {"t": 1.0, "paste": "team"},
-    {"t": 1.2, "type": "tap", "key": "book-group-inspect"},
+    {"t": 0.1, "type": "tap", "key": "nav-groups"},
+    {"t": 1.0, "type": "tap", "key": "book-manage-team"},
     {"t": 1.8, "type": "tap", "key": "book-group-remove-1"},
 ]
 fixtures["keybook-remove-run"] = fixtures["keybook-remove-preview"] + [
     {"t": 2.1, "type": "tap", "key": "book-group-confirm-remove"},
 ]
 fixtures["keybook-delete-preview"] = [
-    {"t": 0.1, "type": "tap", "key": "keybook"},
-    {"t": 0.6, "type": "tap", "key": "book-groups"},
+    {"t": 0.1, "type": "tap", "key": "nav-groups"},
     {"t": 0.9, "type": "tap", "key": "book-manage-team"},
     {"t": 1.6, "type": "tap", "key": "book-group-delete"},
 ]
@@ -203,6 +205,33 @@ fixtures["archive-extract-missing"] = fixtures["archive-extract"][:-1] + [
     {"t": 1.8, "type": "file-dialog", "path": str(archive / "missing" / "out")},
     {"t": 2.1, "type": "tap", "key": "start"},
 ]
+documents = [{"t": 0.1, "type": "tap", "key": "nav-documents"}]
+fixtures["documents-empty"] = documents
+fixtures["documents-create"] = documents + [{"t": 0.65, "type": "tap", "key": "documents-create"}]
+fixtures["documents-use"] = [
+    drop,
+    {"t": 0.3, "type": "tap", "key": "key-mode"},
+    {"t": 0.5, "type": "tap", "key": "recipient"},
+    {"t": 0.7, "paste": sys.argv[2]},
+    {"t": 1.0, "type": "tap", "key": "documents-output"},
+    {"t": 1.3, "type": "tap", "key": "start"},
+]
+fixtures["documents-browse"] = documents + [
+    {"t": 0.7, "drop_files": {"paths": [str(work / "new.txt")], "key": "documents-list"}},
+]
+fixtures["documents-decrypt"] = documents + [
+    {"t": 0.7, "type": "tap", "key": "documents-search"},
+    {"t": 0.9, "paste": "ONE.TXT*"},
+    {"t": 1.1, "type": "tap", "key": "document-1"},
+    {"t": 1.4, "type": "tap", "key": "document-decrypt"},
+    {"t": 1.7, "type": "tap", "key": "key-mode"},
+    {"t": 1.9, "type": "tap", "key": "identity"},
+    {"t": 2.1, "type": "file-dialog", "path": str(work / "identity")},
+    {"t": 2.3, "type": "tap", "key": "start"},
+    {"t": 2.6, "type": "tap", "key": "destination"},
+    {"t": 2.8, "type": "file-dialog", "path": str(work / "decrypted")},
+    {"t": 3.1, "type": "tap", "key": "start"},
+]
 for name, events in fixtures.items():
     (work / f"{name}.json").write_text(json.dumps(events))
 PY
@@ -247,7 +276,7 @@ if age --decrypt -i "$work/sender" "$work/one.txt.age" >/dev/null 2>&1; then
     exit 1
 fi
 rm "$work/one.txt.age"
-"$binary" --size 390x844 --scale 1 --script "$work/keybook-preview.json" \
+"$binary" --size 600x650 --scale 2 --script "$work/keybook-preview.json" \
     --frames 230 --realtime --tree "$work/keybook-preview-tree.json"
 empty_group="$("$target/debug/vcrypt" group show team)"
 test -z "$empty_group"
@@ -371,4 +400,29 @@ render --script "$work/zip-create.json" --frames 132 --realtime --tree "$work/zi
 grep -q '1 saved. Originals unchanged.' "$work/zip-create-tree.json"
 python3 "$(dirname "$0")/zip-tty-smoke.py" "$target/debug/vcrypt" "$work/identity" \
     "$archive_work" "$work/zip-create-tree.json"
-printf 'Headless smoke: desktop theme persistence, queue, mixed recipients, narrow keybook, reviewed group edits, cached-key batch isolation, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, key configuration, native archive creation and extraction, ZIP desktop export, and CLI foreground TTY isolation passed.\n'
+docs="$XDG_DATA_HOME/vaelcrypt/docs"
+render --script "$work/documents-empty.json" --frames 65 --realtime --tree "$work/documents-empty-tree.json"
+grep -Fq 'This folder does not exist' "$work/documents-empty-tree.json"
+test ! -e "$docs"
+render --script "$work/documents-create.json" --frames 85 --realtime --tree "$work/documents-create-tree.json"
+test "$(stat -c '%a' "$docs")" = 700
+grep -Fq 'No recognized encrypted documents.' "$work/documents-create-tree.json"
+render --script "$work/documents-use.json" --frames 135 --realtime --tree "$work/documents-use-tree.json"
+age --decrypt -i "$work/identity" "$docs/one.txt.age" | cmp "$work/one.txt" -
+cp "$archive_work/archive.tar.zst.age" "$docs/archive.tar.zst.age"
+cp -r "$archive_work/zip-delivery" "$docs/zip-delivery"
+cp "$archive_work/zip-delivery/archive.zip" "$docs/standalone.zip"
+ln -s "$docs/one.txt.age" "$docs/symlink.age"
+printf 'not ciphertext\n' > "$docs/fake.age"
+"$binary" --size 700x1000 --scale 1 --script "$work/documents-browse.json" \
+    --realtime --at 1.3 --tree "$work/documents-tree.json"
+grep -Fq 'age ciphertext · TAR filename hint' "$work/documents-tree.json"
+grep -Fq 'ZIP delivery · ZIP and age pair' "$work/documents-tree.json"
+grep -Fq 'ZIP · encrypted first entry' "$work/documents-tree.json"
+grep -Fq '2 skipped (links, staging, or unrecognized)' "$work/documents-tree.json"
+grep -Fq 'Queue (0)' "$work/documents-tree.json"
+rm "$work/decrypted/one.txt"
+render --script "$work/documents-decrypt.json" --frames 245 --realtime --tree "$work/documents-decrypt-tree.json"
+test ! -e "$docs/one.txt"
+cmp "$work/one.txt" "$work/decrypted/one.txt"
+printf 'Headless smoke: desktop theme persistence, queue, mixed recipients, narrow keybook, reviewed group edits, cached-key batch isolation, sender inclusion and opt-out, age interoperability, locked SSH unlock, conflict recovery, key configuration, native archive creation and extraction, ZIP desktop export, Documents inventory and queue handoff, and CLI foreground TTY isolation passed.\n'

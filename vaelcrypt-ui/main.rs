@@ -3,6 +3,8 @@
 
 mod adapter;
 mod appearance;
+mod documents;
+mod filter;
 mod keybook;
 mod keys;
 mod model;

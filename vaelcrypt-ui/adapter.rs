@@ -57,6 +57,8 @@ impl From<Publication> for Completion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Source,
+    DocumentSource,
+    DocumentsDestination,
     Destination,
     Exists,
     ArchiveExists,
@@ -90,6 +92,12 @@ impl Failure {
     pub(crate) fn message(&self) -> &'static str {
         match self {
             Self::Source => "Couldn’t open the source as a regular file.",
+            Self::DocumentSource => {
+                "The Documents source changed. Remove it from Queue, then refresh Documents and select it again."
+            }
+            Self::DocumentsDestination => {
+                "The Documents output folder changed or is unsafe. Recheck the folder or choose another output."
+            }
             Self::Destination => "Couldn’t save the output. Check the destination and permissions.",
             Self::Exists => "Output already exists. Choose a new path with Output… and retry.",
             Self::ArchiveExists => {
@@ -206,12 +214,25 @@ fn zip_error(error: Error) -> Failure {
 
 /// Run on a worker. No destination is published for an incomplete or invalid stream.
 pub(crate) fn run(job: Job, mut notify: impl FnMut(Progress)) -> Result<Completion, Failure> {
-    run_file(job, false, &mut notify)
+    run_file(job, None, false, &mut notify)
 }
 
 /// Unlocks and extracts one archive via the core, not through a plaintext file or pipe.
 pub(crate) fn unpack(job: Job, mut notify: impl FnMut(Progress)) -> Result<Completion, Failure> {
-    run_file(job, true, &mut notify)
+    run_file(job, None, true, &mut notify)
+}
+
+/// Use the verified directory-relative source, not a later path lookup.
+pub(crate) fn run_document(
+    job: Job,
+    source: &crate::documents::DocumentSource,
+    unpack: bool,
+    notify: impl FnMut(Progress),
+) -> Result<Completion, Failure> {
+    if !source.permits_destination(&job.destination) {
+        return Err(Failure::DocumentsDestination);
+    }
+    run_file(job, Some(source), unpack, notify)
 }
 
 /// Seals pending files and folders together, atomically publishing one ciphertext.
@@ -237,6 +258,7 @@ pub(crate) fn pack(
 
 fn run_file(
     job: Job,
+    document: Option<&crate::documents::DocumentSource>,
     unpack: bool,
     mut notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
@@ -253,7 +275,11 @@ fn run_file(
         return Err(Failure::PrivateOutputUnsupported);
     }
     notify(Progress::Preparing);
-    let file = open_regular(&job.source).map_err(|_| Failure::Source)?;
+    let file = if let Some(document) = document {
+        document.open().map_err(|_| Failure::DocumentSource)?
+    } else {
+        open_regular(&job.source).map_err(|_| Failure::Source)?
+    };
     let total = file.metadata().map_err(|_| Failure::Source)?.len();
     let mut input = Counted {
         inner: file,

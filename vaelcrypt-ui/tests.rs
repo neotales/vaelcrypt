@@ -376,11 +376,12 @@ fn sender_added_rotated_or_removed_requires_explicit_acknowledgment() {
         }
         // The Keys page is allowed to display the current on-disk setting.
         // Returning to the queue must not treat this as approval.
+        click(&mut rt, "nav-keys");
         click(&mut rt, "keys");
         if let Some(key) = replacement {
             assert!(tree(&rt).contains(&key.fingerprint()));
         }
-        click(&mut rt, "keys");
+        click(&mut rt, "nav-queue");
         if let Some(key) = replacement {
             assert!(!tree(&rt).contains(&key.fingerprint()));
         }
@@ -787,17 +788,26 @@ fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
     book.create_group("team").unwrap();
     book.create_group("other-team").unwrap();
     book.create_group("engineering").unwrap();
+    book.add_local(
+        "alice",
+        &age::x25519::Identity::generate()
+            .to_public()
+            .to_string()
+            .parse()
+            .unwrap(),
+    )
+    .unwrap();
     for (width, scale) in [(390.0, 1.0), (600.0, 1.5)] {
         let mut state = State::default();
         state.keybook.open = true;
         state.keybook.tab = Tab::Groups;
         state
             .keybook
-            .selected
+            .member_selected
             .insert(Choice::Contact("alice".into()));
         state
             .keybook
-            .selected
+            .member_selected
             .insert(Choice::Group("engineering".into()));
         state.keybook.group_name = rune::TextEdit::new("team");
         state.keybook.group_detail = Some(book.inspect_group("team").unwrap());
@@ -814,9 +824,9 @@ fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
         for id in [
             "app-title",
             "theme",
-            "keybook",
-            "book-groups",
-            "book-group-review",
+            "nav-groups",
+            "nav-keys",
+            "book-group-add",
         ] {
             within(&rt, id);
         }
@@ -850,7 +860,7 @@ fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
         assert!(
             !rt.state
                 .keybook
-                .selected
+                .member_selected
                 .contains(&Choice::Contact("alice".into()))
         );
         click(&mut rt, "book-group-cancel");
@@ -873,6 +883,79 @@ fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
         assert_eq!(source.value(), Some("gitlab:alice"));
         assert!(format!("{tree:?}").contains("Fetching public keys for review"));
     }
+}
+
+#[test]
+fn large_directory_lists_are_independent_and_keyboard_can_reach_the_last_row() {
+    use crate::keybook::{ContactEntry, Fingerprint};
+    use rune::accesskit::Action;
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 2.0));
+    rt.update(|s, _| {
+        s.keybook.catalog.groups = (0..1_000).map(|i| format!("group-{i:04}")).collect();
+        s.keybook.catalog.contacts = (0..10_000)
+            .map(|i| ContactEntry {
+                name: format!("saved-{i:04}"),
+                fingerprints: vec![Fingerprint {
+                    kind: "age-x25519".into(),
+                    digest: format!("SHA256:Fixture{i:04}"),
+                }],
+            })
+            .collect();
+        s.keybook.catalog_loaded = true;
+    });
+    rt.frame(0.0);
+    click(&mut rt, "nav-groups");
+    assert!(rt.find("book-manage-group-0000").is_some());
+    assert!(rt.find("book-manage-group-0999").is_none());
+    assert!(rt.accessibility_action("book-manage-group-0000", Action::Focus, None));
+    rt.key(KeyEvent {
+        key: Key::End,
+        mods: Mods::default(),
+    });
+    for _ in 0..30 {
+        rt.frame(0.02);
+    }
+    assert!(rt.find("book-manage-group-0999").is_some());
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.paste("GROUP-09?9");
+    rt.frame(0.02);
+    let tree = |rt: &Runtime<State>| format!("{:?}", rt.accessibility_tree());
+    assert!(tree(&rt).contains("10 of 1000"));
+    click(&mut rt, "nav-keys");
+    assert!(rt.find("saved-saved-0000").is_some());
+    assert!(rt.accessibility_action("saved-saved-0000", Action::Focus, None));
+    rt.key(KeyEvent {
+        key: Key::End,
+        mods: Mods::default(),
+    });
+    for _ in 0..30 {
+        rt.frame(0.02);
+    }
+    assert!(rt.find("saved-saved-9999").is_some());
+    click(&mut rt, "saved-key-search");
+    rt.paste("SHA256:Fixture9999");
+    rt.frame(0.02);
+    assert!(tree(&rt).contains("1 of 10000"));
+    rt.paste("\\");
+    rt.frame(0.02);
+    assert!(tree(&rt).contains("Previous results"));
+    assert!(tree(&rt).contains("1 of 10000"));
+    let rows = rt.accessibility_tree();
+    assert!(
+        rows.nodes
+            .iter()
+            .any(|(_, node)| node.author_id() == Some("saved-saved-9999") && node.is_disabled())
+    );
+    click(&mut rt, "nav-groups");
+    assert_eq!(rt.state.keybook.group_search.text, "GROUP-09?9");
+    assert!(tree(&rt).contains("10 of 1000"));
+    assert!(rt.state.queue.is_empty());
 }
 
 #[test]
