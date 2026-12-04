@@ -3,10 +3,16 @@
 #![forbid(unsafe_code)]
 
 mod error;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-archive-output",
+        any(target_os = "macos", windows)
+    )
+))]
 mod extract;
 mod pack;
-mod path;
+pub(crate) mod path;
 #[cfg(all(target_os = "linux", test))]
 mod tests;
 
@@ -71,8 +77,7 @@ pub fn create_archive_with_progress(
     crate::write_new_ciphertext_file(destination, |output| {
         let staging = output.metadata()?;
         crate::crypto::encrypt_with(output, mode, false, &mut progress, |output, progress| {
-            pack::pack(output, &inputs, Some(&staging), progress)
-                .map_err(|error| archive_error(error, false))?;
+            pack::pack(output, &inputs, Some(&staging), progress).map_err(archive_error)?;
             Ok(())
         })
     })
@@ -82,19 +87,20 @@ pub fn create_archive_with_progress(
 /// nonexistent directory. No destination is published until both archive
 /// framing and age authenticate through EOF. This does not verify the sender.
 ///
-/// Linux only: the immediate parent must be user-owned and owner-only. Every
-/// ancestor from `/` must be root- or user-owned, not writable by group/other,
-/// on an approved local filesystem, and not a symlink. Use an administrator-
-/// trusted mount namespace/backing storage; same-UID actors and administrators
-/// are outside the boundary. This is not for arbitrary destination directories.
-/// Creation policy (including the umask) must allow new directories mode 0700.
+/// See [`crate::ARCHIVE_OUTPUT_AVAILABLE`] for build support. The immediate
+/// parent must be private, under trusted local ancestry without links or
+/// untrusted mutation rights. Keep that path stable throughout the call; a
+/// same-user or privileged actor or untrusted backing store is outside the
+/// boundary. On Unix the umask must allow new directories mode 0700.
 /// Destination and initial vacancy are checked before reading or unlocking input.
 ///
 /// One extraction per process. Bounded input, payload, metadata, paths, nodes
 /// and decompressor memory; the 30-minute cooperative deadline cannot interrupt
 /// a blocked reader, syscall, or unlock. Passphrase unlock can use about 512 MiB.
 /// Writes private staging files on disk.
-/// Publication is atomic and no-replace, not crash-durable; a crash or failed
+/// Publication is atomic and no-replace, not a power-loss guarantee.
+/// [`Error::ArchivePublishedNotSynced`] is a completed publication and must
+/// not be retried as an absent destination. A crash or failed
 /// cleanup can leave owner-only plaintext staging behind. [`Error::ArchiveCleanup`]
 /// reports a detected cleanup failure alongside the primary error.
 pub fn extract_archive(input: impl Read, destination: &Path, mode: Credentials<'_>) -> Result<()> {
@@ -103,160 +109,47 @@ pub fn extract_archive(input: impl Read, destination: &Path, mode: Credentials<'
 
 /// Like [`extract_archive`], optionally reporting phases and cumulative member
 /// bytes written to private staging, not bytes published. The observer is
-/// synchronous. On other platforms this fails without reading or observing input.
+/// synchronous. Unsupported builds fail before reading, unlocking, or
+/// calling the observer.
 pub fn extract_archive_with_progress(
     input: impl Read,
     destination: &Path,
     mode: Credentials<'_>,
     observer: Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-archive-output",
+            any(target_os = "macos", windows)
+        )
+    ))]
     {
-        extract_linux(input, destination, mode, &mut Progress::new(observer))
+        extract::checked(input, destination, mode, &mut Progress::new(observer))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-archive-output",
+            any(target_os = "macos", windows)
+        )
+    )))]
     {
         let _ = (input, destination, mode, observer);
         Err(Error::ArchiveUnsupported(
-            "secure directory extraction requires Linux",
+            "directory extraction is disabled in this build",
         ))
     }
 }
 
-#[cfg(target_os = "linux")]
-fn extract_linux(
-    mut input: impl Read,
-    destination: &Path,
-    mode: Credentials<'_>,
-    progress: &mut Progress<'_>,
-) -> Result<()> {
-    use std::sync::{Mutex, TryLockError};
-    use std::time::{Duration, Instant};
-
-    static EXTRACTION: Mutex<()> = Mutex::new(());
-    let _slot = match EXTRACTION.try_lock() {
-        Ok(slot) => slot,
-        Err(TryLockError::WouldBlock) => {
-            return Err(Error::ArchiveLimit(
-                "another extraction is active in this process",
-            ));
-        }
-        // No shared data can be left inconsistent; this mutex is only a slot.
-        Err(TryLockError::Poisoned(error)) => {
-            EXTRACTION.clear_poison();
-            error.into_inner()
-        }
-    };
-    let deadline = Instant::now() + Duration::from_secs(30 * 60);
-    progress.phase(ProgressEvent::Preparing);
-    let destination =
-        extract::Destination::open(destination).map_err(|error| archive_error(error, true))?;
-    let mut prefix = *b"age-encryption.org/v1\n";
-    input
-        .read_exact(&mut prefix)
-        .map_err(|_| Error::ArchiveStream)?;
-    if &prefix != b"age-encryption.org/v1\n" {
-        return Err(Error::ArchiveStream);
-    }
-    let mut budget = InputBudget {
-        input: prefix.as_slice().chain(input),
-        remaining: 10 * 1024 * 1024 * 1024,
-        deadline,
-        exceeded: false,
-    };
-    let result = crate::crypto::with_decrypted(&mut budget, mode, progress, |reader, progress| {
-        destination
-            .extract(
-                reader,
-                &extract::ExtractOptions::default(),
-                progress,
-                || {
-                    if Instant::now() >= deadline {
-                        Err(ArchiveError::LimitExceeded("extraction deadline elapsed"))
-                    } else {
-                        Ok(())
-                    }
-                },
-            )
-            .map_err(|error| archive_error(error, true))?;
-        Ok(())
-    });
-    if budget.exceeded {
-        let limit = Error::ArchiveLimit("ciphertext byte budget or extraction deadline exceeded");
-        match result {
-            Err(Error::ArchiveCleanup { cleanup, .. }) => Err(Error::ArchiveCleanup {
-                primary: Box::new(limit),
-                cleanup,
-            }),
-            _ => Err(limit),
-        }
-    } else {
-        result
-    }
-}
-
-fn archive_error(error: ArchiveError, extracting: bool) -> Error {
+fn archive_error(error: ArchiveError) -> Error {
     match error {
-        ArchiveError::Io(error) if !extracting => Error::Io(error),
-        ArchiveError::Io(_) => Error::ArchiveStream,
-        #[cfg(target_os = "linux")]
-        ArchiveError::DestinationIo(error) => Error::ArchiveDestinationIo(error),
-        #[cfg(target_os = "linux")]
-        ArchiveError::DirectoryPermissions => Error::ArchiveDirectoryPermissions,
-        #[cfg(target_os = "linux")]
-        ArchiveError::Cleanup { primary, cleanup } => Error::ArchiveCleanup {
-            primary: Box::new(archive_error(*primary, extracting)),
-            cleanup,
-        },
+        ArchiveError::Io(error) => Error::Io(error),
         #[cfg(unix)]
         ArchiveError::StagingInInput => Error::ArchiveDestination(
             "ciphertext staging is reachable from a selected tree; avoid mount aliases",
         ),
-        #[cfg(target_os = "linux")]
-        ArchiveError::Malformed { .. } => Error::ArchiveStream,
         ArchiveError::LimitExceeded(reason) => Error::ArchiveLimit(reason),
-        #[cfg(target_os = "linux")]
-        ArchiveError::OutputExists { .. } => Error::OutputExists,
-        #[cfg(target_os = "linux")]
-        ArchiveError::UnsafeDestination { reason, .. } => Error::ArchiveDestination(reason),
-        #[cfg(target_os = "linux")]
-        ArchiveError::UnsupportedPlatform(reason) => Error::ArchiveUnsupported(reason),
         _ => Error::ArchiveEntry,
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct InputBudget<R> {
-    input: R,
-    remaining: u64,
-    deadline: std::time::Instant,
-    exceeded: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl<R: Read> Read for InputBudget<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind};
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        if std::time::Instant::now() >= self.deadline {
-            self.exceeded = true;
-            return Err(Error::from(ErrorKind::TimedOut));
-        }
-        if self.remaining == 0 {
-            // Do not substitute synthetic EOF for the actual age stream EOF.
-            return match self.input.read(&mut [0])? {
-                0 => Ok(0),
-                _ => {
-                    self.exceeded = true;
-                    Err(Error::from(ErrorKind::InvalidData))
-                }
-            };
-        }
-        let len = self.remaining.min(buffer.len() as u64) as usize;
-        let read = self.input.read(&mut buffer[..len])?;
-        self.remaining -= read as u64;
-        Ok(read)
     }
 }

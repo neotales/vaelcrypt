@@ -45,7 +45,13 @@ pub(crate) fn check_component(part: &str) -> Result<(), &'static str> {
 /// Rejects absolute paths, `..`, empty components, backslashes, drive/ADS colons, non-UTF-8
 /// names, and names that Windows cannot represent. Dot components are normalized
 /// away; `tar -C dir .` can emit `./name` entries.
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-archive-output",
+        any(target_os = "macos", windows)
+    )
+))]
 pub(crate) fn validate_archive_path(bytes: &[u8]) -> Result<PathBuf, ArchiveError> {
     let escaped = escape_bytes(bytes);
     let path = std::str::from_utf8(bytes).map_err(|_| ArchiveError::UnsafePath {
@@ -111,7 +117,13 @@ pub(crate) fn collision_key(path: &Path) -> String {
 }
 
 /// Render untrusted archive path bytes without terminal control characters in diagnostics.
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-archive-output",
+        any(target_os = "macos", windows)
+    )
+))]
 pub(crate) fn escape_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).escape_debug().to_string()
 }
@@ -132,11 +144,14 @@ fn is_windows_reserved(part: &str) -> bool {
         .trim_end_matches(' ')
         .to_ascii_uppercase();
 
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(
+            &stem[3..],
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
 }
 
 /// Return the last component of a filesystem path as a validated UTF-8 archive name.

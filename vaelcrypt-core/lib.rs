@@ -47,6 +47,14 @@ mod crypto;
 mod identity;
 mod keybook;
 mod native_archive;
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-archive-output",
+        any(target_os = "macos", windows)
+    )
+))]
+mod platform_tree;
 #[cfg(all(target_os = "macos", feature = "experimental-private-output"))]
 mod private_output_macos;
 #[cfg(any(
@@ -54,7 +62,13 @@ mod private_output_macos;
     all(target_os = "macos", feature = "experimental-private-output")
 ))]
 mod private_output_unix;
-#[cfg(all(windows, feature = "experimental-private-output"))]
+#[cfg(all(
+    windows,
+    any(
+        feature = "experimental-private-output",
+        feature = "experimental-archive-output"
+    )
+))]
 mod private_output_windows;
 mod progress;
 mod remote;
@@ -87,6 +101,17 @@ pub const PRIVATE_FILE_OUTPUT_AVAILABLE: bool = cfg!(any(
     target_os = "linux",
     all(
         feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+));
+
+/// Whether extraction and recipient ZIP export are enabled in this build.
+/// On macOS and Windows the experimental backend still requires a suitable
+/// native local filesystem and explicitly trusted source/destination paths.
+pub const ARCHIVE_OUTPUT_AVAILABLE: bool = cfg!(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-archive-output",
         any(target_os = "macos", windows)
     )
 ));
@@ -173,7 +198,7 @@ pub enum Error {
         "staging directory needs owner read, write, and search access; check the umask or creation policy"
     )]
     ArchiveDirectoryPermissions,
-    /// Rollback also failed; private plaintext staging may remain.
+    /// Rollback also failed; private archive plaintext or ZIP staging may remain.
     #[error("{primary}; staging cleanup also failed ({})", cleanup.kind())]
     ArchiveCleanup {
         /// The error that prevented publication.
@@ -191,15 +216,20 @@ pub enum Error {
     /// Extraction could not finish due to invalid data, late authentication, or input I/O.
     #[error("could not verify the archive (invalid or incomplete stream, or input I/O failure)")]
     ArchiveStream,
-    /// Encrypted ZIP creation is not supported on this platform.
-    #[error("encrypted ZIP creation requires Linux")]
+    /// The complete extraction was published; parent-directory durability is unknown.
+    #[error(
+        "archive was published, but its durability is unconfirmed; verify the requested output and do not retry"
+    )]
+    ArchivePublishedNotSynced,
+    /// Encrypted ZIP creation is not available in this build or on this filesystem.
+    #[error("encrypted ZIP creation is unavailable in this build or on this filesystem")]
     ZipUnsupported,
     /// Invalid ZIP member selection, name collision, or detected source change.
     #[error("ZIP requires stable regular files with distinct portable basenames")]
     ZipInput,
     /// The ZIP destination parent could not be opened safely.
     #[error(
-        "ZIP output needs an existing owner-controlled parent without symlinks, on a supported local Linux filesystem with procfs"
+        "ZIP output needs a new portable directory name under an existing private parent and stable, link-free ancestors on a supported local filesystem"
     )]
     ZipDestination,
     /// ZIP writer could not start or finalize the stream.
@@ -215,7 +245,7 @@ pub enum Error {
     ZipPasswordHandoff,
     /// The bundle is visible, but syncing the destination parent failed.
     #[error(
-        "ZIP bundle was published, but its durability is uncertain; check the output before retrying"
+        "ZIP bundle was published, but its durability is unconfirmed; verify the requested output and do not retry"
     )]
     ZipPublishedNotSynced,
     /// ZIP extraction or decryption was requested through the ZIP command.

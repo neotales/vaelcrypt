@@ -1,32 +1,19 @@
-//! Linux extraction backend.
-//!
-//! Every filesystem operation is relative to an `O_DIRECTORY | O_NOFOLLOW` handle. The
-//! destination is a fresh `0700` staging directory in a private parent; it is published with
-//! `renameat2(RENAME_NOREPLACE)` only after the full zstd/underlying stream has been consumed.
+//! Bounded TAR+zstd framing shared by all extraction hosts.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
-use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use rand_core::{OsRng, RngCore};
-use rustix::fs::{self, AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags};
-use rustix::io::Errno;
-use rustix::process::geteuid;
-
 use super::super::error::ArchiveError;
-use super::super::path::{check_component, collision_key, validate_archive_path};
+use super::super::path::{collision_key, validate_archive_path};
 use super::{ExtractOptions, ExtractSummary};
-use crate::{ProgressEvent, progress::Progress};
+use crate::{Error, ProgressEvent, platform_tree::Stage, progress::Progress};
 
 const BLOCK: u64 = 512;
 
-fn extract<R: Read>(
+pub(super) fn extract<R: Read>(
     reader: R,
-    stage: &Stage,
+    stage: &mut Stage,
     options: &ExtractOptions,
     progress: &mut Progress<'_>,
     check_deadline: impl Fn() -> Result<(), ArchiveError>,
@@ -74,7 +61,9 @@ fn extract<R: Read>(
                 }
                 ensure_parents(stage, &mut seen, &path, options)?;
                 seen.reserve(&path, NodeKind::Directory, options)?;
-                stage.create_dir(&path)?;
+                stage
+                    .create_dir(&path)
+                    .map_err(|e| member_error(&path, e))?;
                 pending.clear();
 
                 summary.entries += 1;
@@ -106,15 +95,17 @@ fn extract<R: Read>(
                 ensure_parents(stage, &mut seen, &path, options)?;
                 seen.reserve(&path, NodeKind::File, options)?;
 
-                let mut file = stage.create_file(&path)?;
+                let mut file = stage
+                    .create_file(&path)
+                    .map_err(|e| member_error(&path, e))?;
                 let copied = copy_exact(&mut entry, &mut file, size, progress, &check_deadline)?;
-                drop(file);
                 if copied != size {
                     return Err(ArchiveError::Malformed {
                         path: display_path(&path),
                         reason: "entry data length does not match header size",
                     });
                 }
+                file.sync_all().map_err(ArchiveError::DestinationIo)?;
                 pending.clear();
 
                 summary.entries += 1;
@@ -385,7 +376,9 @@ fn copy_exact<R: Read, W: io::Write>(
                 reason: "entry data ended before its declared size",
             });
         }
-        writer.write_all(&buffer[..read]).map_err(destination_io)?;
+        writer
+            .write_all(&buffer[..read])
+            .map_err(ArchiveError::DestinationIo)?;
         progress.advance(read);
         remaining -= read as u64;
     }
@@ -504,7 +497,7 @@ impl Seen {
 }
 
 fn ensure_parents(
-    stage: &Stage,
+    stage: &mut Stage,
     seen: &mut Seen,
     path: &Path,
     options: &ExtractOptions,
@@ -530,411 +523,20 @@ fn ensure_parents(
             Some(NodeKind::Directory) => {}
             None => {
                 seen.reserve(&prefix, NodeKind::Directory, options)?;
-                stage.create_dir(&prefix)?;
+                stage
+                    .create_dir(&prefix)
+                    .map_err(|e| member_error(&prefix, e))?;
             }
         }
     }
     Ok(())
 }
 
-struct Stage {
-    parent: OwnedFd,
-    root: OwnedFd,
-    stage_name: CString,
-    dest_name: CString,
-    active: bool,
-}
-
-/// A checked, vacant destination with its parent held open across unlock.
-pub(in crate::native_archive) struct Destination {
-    parent: OwnedFd,
-    dest_name: CString,
-}
-
-impl Destination {
-    /// Check the namespace and initial vacancy without creating anything.
-    pub(in crate::native_archive) fn open(dest: &Path) -> Result<Self, ArchiveError> {
-        let (parent, dest_name) = open_destination_parent(dest)?;
-
-        let stat = fs::fstat(&parent).map_err(destination_io)?;
-        if stat.st_mode & 0o077 != 0 {
-            return Err(ArchiveError::UnsafeDestination {
-                path: dest.to_path_buf(),
-                reason: "parent must be private (no group or other access; use mode 0700)",
-            });
-        }
-        if stat.st_uid != geteuid().as_raw() {
-            return Err(ArchiveError::UnsafeDestination {
-                path: dest.to_path_buf(),
-                reason: "destination parent is not owned by the effective user",
-            });
-        }
-
-        match fs::statat(&parent, &dest_name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => {
-                return Err(ArchiveError::OutputExists {
-                    path: dest.to_path_buf(),
-                });
-            }
-            Err(Errno::NOENT) => {}
-            Err(err) => return Err(destination_io(err)),
-        }
-        Ok(Self { parent, dest_name })
-    }
-
-    /// Stage privately; publish only after TAR, zstd and the underlying reader reach verified EOF.
-    pub(in crate::native_archive) fn extract(
-        self,
-        reader: impl Read,
-        options: &ExtractOptions,
-        progress: &mut Progress<'_>,
-        check_deadline: impl Fn() -> Result<(), ArchiveError>,
-    ) -> Result<ExtractSummary, ArchiveError> {
-        check_deadline()?;
-        let mut stage = Stage::new(self)?;
-        let result = extract(reader, &stage, options, progress, check_deadline)
-            .and_then(|summary| stage.publish().map(|()| summary));
-        match result {
-            Ok(summary) => Ok(summary),
-            Err(primary) => Err(with_cleanup(primary, stage.cleanup())),
-        }
-    }
-}
-
-impl Stage {
-    fn new(Destination { parent, dest_name }: Destination) -> Result<Self, ArchiveError> {
-        for _ in 0..64 {
-            let mut random = [0; 16];
-            OsRng
-                .try_fill_bytes(&mut random)
-                .map_err(|_| destination_io(io::Error::other("staging randomness unavailable")))?;
-            let candidate = format!(".vaelcrypt-stage-{:032x}", u128::from_ne_bytes(random));
-            let candidate = CString::new(candidate).map_err(|_| ArchiveError::Malformed {
-                path: "<stage>".to_owned(),
-                reason: "invalid staging name",
-            })?;
-            if candidate
-                .to_bytes()
-                .eq_ignore_ascii_case(dest_name.to_bytes())
-            {
-                continue;
-            }
-            match fs::mkdirat(&parent, &candidate, Mode::RWXU) {
-                Ok(()) => {
-                    let root = open_new_dir(&parent, &candidate).map_err(|primary| {
-                        with_cleanup(
-                            primary,
-                            fs::unlinkat(&parent, &candidate, AtFlags::REMOVEDIR),
-                        )
-                    })?;
-                    return Ok(Self {
-                        parent,
-                        root,
-                        stage_name: candidate,
-                        dest_name,
-                        active: true,
-                    });
-                }
-                Err(Errno::EXIST) => continue,
-                Err(err) => return Err(destination_io(err)),
-            }
-        }
-        Err(destination_io(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not allocate a unique staging directory",
-        )))
-    }
-
-    fn create_dir(&self, path: &Path) -> Result<(), ArchiveError> {
-        let (parent, name) = self.open_parent(path)?;
-        match fs::mkdirat(&parent, &name, Mode::RWXU) {
-            Ok(()) => {}
-            Err(Errno::EXIST) => {
-                return Err(ArchiveError::PathConflict {
-                    path: display_path(path),
-                });
-            }
-            Err(err) => return Err(destination_io(err)),
-        }
-        open_new_dir(&parent, std::ffi::OsStr::new(&name))?;
-        Ok(())
-    }
-
-    fn create_file(&self, path: &Path) -> Result<File, ArchiveError> {
-        let (parent, name) = self.open_parent(path)?;
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = match fs::openat(&parent, &name, flags, Mode::from_bits_truncate(0o600)) {
-            Ok(fd) => fd,
-            Err(Errno::EXIST) => {
-                return Err(ArchiveError::PathConflict {
-                    path: display_path(path),
-                });
-            }
-            Err(err) => return Err(destination_io(err)),
-        };
-        fs::fchmod(&fd, Mode::from_bits_truncate(0o600)).map_err(destination_io)?;
-        Ok(File::from(fd))
-    }
-
-    fn open_parent(&self, path: &Path) -> Result<(OwnedFd, String), ArchiveError> {
-        let parent = path.parent().unwrap_or(Path::new(""));
-        let name = path.file_name().ok_or_else(|| ArchiveError::UnsafePath {
+fn member_error(path: &Path, error: Error) -> ArchiveError {
+    match error {
+        Error::OutputExists => ArchiveError::PathConflict {
             path: display_path(path),
-            reason: "missing final component",
-        })?;
-        let name = name.to_str().ok_or_else(|| ArchiveError::UnsafePath {
-            path: display_path(path),
-            reason: "non-UTF-8 path component",
-        })?;
-        let mut fd = self.root.try_clone().map_err(destination_io)?;
-        for component in parent.components() {
-            let Component::Normal(name) = component else {
-                return Err(ArchiveError::UnsafePath {
-                    path: display_path(path),
-                    reason: "non-normal parent component",
-                });
-            };
-            fd = open_dir_at(&fd, name, path)?;
-        }
-        Ok((fd, name.to_owned()))
-    }
-
-    fn publish(&mut self) -> Result<(), ArchiveError> {
-        match fs::renameat_with(
-            &self.parent,
-            &self.stage_name,
-            &self.parent,
-            &self.dest_name,
-            RenameFlags::NOREPLACE,
-        ) {
-            Ok(()) => {
-                self.active = false;
-                Ok(())
-            }
-            Err(Errno::EXIST) => Err(ArchiveError::OutputExists {
-                path: PathBuf::from(
-                    String::from_utf8_lossy(self.dest_name.to_bytes()).into_owned(),
-                ),
-            }),
-            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
-                Err(ArchiveError::UnsupportedPlatform(
-                    "destination filesystem lacks renameat2(RENAME_NOREPLACE)",
-                ))
-            }
-            Err(err) => Err(destination_io(err)),
-        }
-    }
-
-    fn cleanup(&mut self) -> Result<(), Errno> {
-        self.active = false;
-        let contents = remove_tree(self.root.as_fd());
-        let directory = fs::unlinkat(&self.parent, &self.stage_name, AtFlags::REMOVEDIR);
-        contents.and(directory)
-    }
-}
-
-impl Drop for Stage {
-    fn drop(&mut self) {
-        if self.active {
-            // Best effort on panic; normal errors report the result explicitly.
-            let _ = self.cleanup();
-        }
-    }
-}
-
-fn destination_io(err: impl Into<io::Error>) -> ArchiveError {
-    ArchiveError::DestinationIo(err.into())
-}
-
-fn with_cleanup(primary: ArchiveError, result: Result<(), Errno>) -> ArchiveError {
-    match result {
-        Ok(()) => primary,
-        Err(cleanup) => ArchiveError::Cleanup {
-            primary: Box::new(primary),
-            cleanup: cleanup.into(),
         },
+        other => other.into(),
     }
-}
-
-fn open_new_dir(
-    parent: &OwnedFd,
-    name: impl rustix::path::Arg + Copy,
-) -> Result<OwnedFd, ArchiveError> {
-    // Diagnose restrictive creation modes before opening a directory that may have mode 000.
-    // Never change the caller's process-wide umask.
-    let stat = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(destination_io)?;
-    if stat.st_mode & 0o700 != 0o700 {
-        return Err(ArchiveError::DirectoryPermissions);
-    }
-    let dir = fs::openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(destination_io)?;
-    fs::fchmod(&dir, Mode::RWXU).map_err(destination_io)?;
-    Ok(dir)
-}
-
-fn open_destination_parent(dest: &Path) -> Result<(OwnedFd, CString), ArchiveError> {
-    if matches!(
-        dest.as_os_str()
-            .as_bytes()
-            .rsplit(|&byte| byte == b'/')
-            .next(),
-        None | Some(b"" | b"." | b"..")
-    ) {
-        return Err(ArchiveError::UnsafeDestination {
-            path: dest.to_path_buf(),
-            reason: "destination must end in a new directory name",
-        });
-    }
-    let name = dest
-        .file_name()
-        .ok_or_else(|| ArchiveError::UnsafeDestination {
-            path: dest.to_path_buf(),
-            reason: "destination has no final component",
-        })?;
-    let name = name
-        .to_str()
-        .ok_or_else(|| ArchiveError::UnsafeDestination {
-            path: dest.to_path_buf(),
-            reason: "destination name is not UTF-8",
-        })?;
-    check_component(name).map_err(|reason| ArchiveError::UnsafeDestination {
-        path: dest.to_path_buf(),
-        reason,
-    })?;
-
-    // A handle to `.` alone cannot prove its ancestors are stable. Anchor
-    // even relative paths at / without resolving caller-supplied symlinks.
-    let absolute = if dest.is_absolute() {
-        dest.to_path_buf()
-    } else {
-        std::env::current_dir().map_err(destination_io)?.join(dest)
-    };
-    let mut fd = fs::openat(
-        CWD,
-        "/",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(destination_io)?;
-    check_namespace_dir(&fd, dest)?;
-
-    if let Some(parent) = absolute.parent() {
-        for component in parent.components() {
-            match component {
-                Component::RootDir | Component::CurDir => {}
-                Component::Normal(part) => {
-                    fd = open_dir_at(&fd, part, dest)?;
-                    check_namespace_dir(&fd, dest)?;
-                }
-                Component::ParentDir | Component::Prefix(_) => {
-                    return Err(ArchiveError::UnsafeDestination {
-                        path: dest.to_path_buf(),
-                        reason: "parent contains `..` or a platform prefix",
-                    });
-                }
-            }
-        }
-    }
-
-    let name = CString::new(name).map_err(|_| ArchiveError::UnsafeDestination {
-        path: dest.to_path_buf(),
-        reason: "destination name contains NUL",
-    })?;
-    Ok((fd, name))
-}
-
-fn check_namespace_dir(dir: &OwnedFd, dest: &Path) -> Result<(), ArchiveError> {
-    // Linux magic.h: ext2/3/4, XFS, Btrfs, tmpfs, overlayfs. Refuse
-    // unreviewed filesystems (including network and userspace filesystems)
-    // rather than assuming reported ownership has local POSIX semantics.
-    let kind = fs::fstatfs(dir).map_err(destination_io)?.f_type as u32;
-    if !matches!(
-        kind,
-        0xEF53 | 0x5846_4653 | 0x9123_683E | 0x0102_1994 | 0x794C_7630
-    ) {
-        return Err(ArchiveError::UnsupportedPlatform(
-            "use a trusted local ext2/3/4, XFS, Btrfs, tmpfs, or overlayfs destination",
-        ));
-    }
-    let stat = fs::fstat(dir).map_err(destination_io)?;
-    if (stat.st_uid != 0 && stat.st_uid != geteuid().as_raw()) || stat.st_mode & 0o022 != 0 {
-        return Err(ArchiveError::UnsafeDestination {
-            path: dest.to_path_buf(),
-            reason: "every ancestor must be root- or user-owned and not group/world-writable",
-        });
-    }
-    Ok(())
-}
-
-fn open_dir_at(
-    dir: &OwnedFd,
-    name: &std::ffi::OsStr,
-    path: &Path,
-) -> Result<OwnedFd, ArchiveError> {
-    match fs::openat(
-        dir,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => Ok(fd),
-        Err(Errno::LOOP) | Err(Errno::NOTDIR) => Err(ArchiveError::UnsafeDestination {
-            path: path.to_path_buf(),
-            reason: "symlink or non-directory in destination path",
-        }),
-        Err(err) => Err(destination_io(err)),
-    }
-}
-
-fn remove_tree(fd: BorrowedFd<'_>) -> Result<(), Errno> {
-    let mut dir = Dir::read_from(fd)?;
-    let mut names = Vec::new();
-    let mut first = Ok(());
-    for entry in &mut dir {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                first = Err(err);
-                break;
-            }
-        };
-        let name = entry.file_name().to_owned();
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
-            continue;
-        }
-        names.push(name);
-    }
-    drop(dir);
-
-    for name in names {
-        first = first.and(remove_child(fd, &name));
-    }
-    first
-}
-
-fn remove_child(parent: BorrowedFd<'_>, name: &std::ffi::CStr) -> Result<(), Errno> {
-    let stat = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        return fs::unlinkat(parent, name, AtFlags::empty());
-    }
-    // Empty directories can be removed even if the umask made them inaccessible.
-    match fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
-        Ok(()) => return Ok(()),
-        Err(Errno::NOTEMPTY | Errno::EXIST) => {}
-        Err(err) => return Err(err),
-    }
-    let child = fs::openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let contents = remove_tree(child.as_fd());
-    contents.and(fs::unlinkat(parent, name, AtFlags::REMOVEDIR))
 }

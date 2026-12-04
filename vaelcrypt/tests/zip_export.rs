@@ -43,6 +43,10 @@ fn check_aes_extra(bytes: &[u8], start: usize) {
 #[test]
 fn recipient_delivery_is_atomic_and_7zip_reads_ae2() {
     let dir = tempfile::tempdir().unwrap();
+    let private = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::home_dir().unwrap())
+        .unwrap();
     let report = dir.path().join("Example.txt");
     let empty = dir.path().join("Empty");
     let contents = b"A synthetic fixture longer than twenty bytes to exercise AE-2.\n";
@@ -50,7 +54,7 @@ fn recipient_delivery_is_atomic_and_7zip_reads_ae2() {
     fs::write(&empty, []).unwrap();
     let alice = age::x25519::Identity::generate();
     let bob = age::x25519::Identity::generate();
-    let bundle = dir.path().join("bundle");
+    let bundle = private.path().join("bundle");
     let create = || {
         cli()
             .args(["zip", "create", "--no-self", "-o"])

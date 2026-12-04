@@ -25,9 +25,16 @@ fn seven_zip_tests(archive: &Path, password: &str) -> bool {
     child.wait().unwrap().success()
 }
 
+fn private_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::home_dir().unwrap())
+        .unwrap()
+}
+
 #[test]
 fn bad_sources_and_destinations_leave_no_output() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let file = dir.path().join("report.txt");
     let duplicate = dir.path().join("REPORT.txt");
     let reserved = dir.path().join("NUL.txt");
@@ -100,8 +107,41 @@ fn bad_sources_and_destinations_leave_no_output() {
 }
 
 #[test]
+fn zip_rejects_shared_ancestry_public_parent_and_nonportable_leaf_before_handoff() {
+    let private = private_dir();
+    let shared = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let public = private.path().join("public");
+    fs::create_dir(&public).unwrap();
+    fs::set_permissions(&public, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut never = |_: &str| panic!("unsafe destination reached handoff");
+    for destination in [
+        shared.path().join("bundle"),
+        public.join("bundle"),
+        private.path().join("CONOUT$.zip"),
+        private.path().join("bad:leaf"),
+        private.path().join("bad."),
+    ] {
+        assert!(matches!(
+            create_encrypted_zip(
+                &["source.txt".into()],
+                &destination,
+                ZipPasswordDelivery::PlaintextHandoff(&mut never)
+            ),
+            Err(Error::ZipDestination)
+        ));
+        assert!(!destination.exists());
+    }
+    assert_eq!(shared.path().read_dir().unwrap().count(), 0);
+    assert_eq!(public.read_dir().unwrap().count(), 0);
+    assert_eq!(private.path().read_dir().unwrap().count(), 1);
+}
+
+#[test]
 fn plaintext_handoff_failure_rolls_back_and_late_contender_is_preserved() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let file = dir.path().join("source.txt");
     let out = dir.path().join("out");
     fs::write(&file, b"fixture").unwrap();
@@ -149,7 +189,7 @@ fn plaintext_handoff_failure_rolls_back_and_late_contender_is_preserved() {
 #[test]
 #[ignore = "streams 4 GiB twice; run in release profile"]
 fn zip64_sparse_member_streams_through_7zip() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let input = dir.path().join("sparse.dat");
     let out = dir.path().join("out");
     let size = (1u64 << 32) + 123;

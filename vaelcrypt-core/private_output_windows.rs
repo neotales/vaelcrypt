@@ -1,16 +1,11 @@
 //! Handle-relative, no-replace NTFS publication with per-link delete-on-close.
 
 use std::{
-    ffi::{OsStr, c_void},
-    fs::{File, OpenOptions},
+    ffi::c_void,
+    fs::File,
     io,
-    mem::{offset_of, size_of, size_of_val},
-    os::windows::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
-    path::{Component, Path, Prefix},
+    mem::{size_of, size_of_val},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
 };
 
@@ -18,47 +13,33 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_LINK_INFORMATION,
-            FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT, FileLinkInformation, NTCREATEFILE_CREATE_DISPOSITION,
-            NTCREATEFILE_CREATE_OPTIONS, NtCreateFile, NtSetInformationFile,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
+            NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
         },
     },
     Win32::{
         Foundation::{
-            GENERIC_ALL, GENERIC_WRITE, HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE,
-            OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_IO_REPARSE_TAG_NOT_HANDLED,
-            STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_REPARSE,
-            STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_REPARSE_POINT_NOT_RESOLVED, UNICODE_STRING,
+            HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+            RtlNtStatusToDosError, STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_NOT_A_DIRECTORY,
+            STATUS_OBJECT_NAME_COLLISION, STATUS_REPARSE, STATUS_REPARSE_POINT_ENCOUNTERED,
+            STATUS_REPARSE_POINT_NOT_RESOLVED, UNICODE_STRING,
         },
         Security::{
-            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+                SDDL_REVISION_1,
             },
-            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
-            GetSecurityDescriptorOwner, GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid,
-            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-            SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
-            WinCreatorOwnerRightsSid, WinLocalSystemSid,
+            GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
+            TOKEN_USER, TokenUser,
         },
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE,
-            FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, GetDriveTypeW,
-            GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-            READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
+            FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, GetDriveTypeW,
+            GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, SYNCHRONIZE,
+            VOLUME_NAME_GUID,
         },
         System::{
             IO::IO_STATUS_BLOCK,
-            SystemServices::{
-                ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS,
-                FILE_SUPPORTS_HARD_LINKS,
-            },
+            SystemServices::{FILE_PERSISTENT_ACLS, FILE_SUPPORTS_HARD_LINKS},
             Threading::{GetCurrentProcess, OpenProcessToken},
             WindowsProgramming::DRIVE_FIXED,
         },
@@ -67,7 +48,47 @@ use windows_sys::{
 
 use crate::{Error, Result};
 
-struct LocalAllocation(*mut c_void);
+#[cfg(feature = "experimental-private-output")]
+use std::{
+    ffi::OsStr,
+    fs::OpenOptions,
+    mem::offset_of,
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Component, Path, Prefix},
+};
+#[cfg(feature = "experimental-private-output")]
+use windows_sys::{
+    Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_LINK_INFORMATION,
+        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FileLinkInformation, NtSetInformationFile,
+    },
+    Win32::{
+        Foundation::{GENERIC_ALL, GENERIC_WRITE},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+            Authorization::{ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
+            GetSecurityDescriptorOwner, INHERIT_ONLY_ACE, IsWellKnownSid,
+            OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, WinBuiltinAdministratorsSid,
+            WinCreatorOwnerRightsSid, WinLocalSystemSid,
+        },
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
+            FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, GetFileInformationByHandle,
+            READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        },
+        System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
+    },
+};
+
+/// Owns a Windows `LocalAlloc` result (or null before allocation).
+pub(crate) struct LocalAllocation(pub(crate) *mut c_void);
 
 impl Drop for LocalAllocation {
     fn drop(&mut self) {
@@ -76,6 +97,7 @@ impl Drop for LocalAllocation {
     }
 }
 
+#[cfg(feature = "experimental-private-output")]
 struct DirectoryPolicy<'a> {
     // Keep the descriptor that owns the process SID alive.
     _descriptor: &'a LocalAllocation,
@@ -83,6 +105,7 @@ struct DirectoryPolicy<'a> {
     installer: LocalAllocation,
 }
 
+#[cfg(feature = "experimental-private-output")]
 impl<'a> DirectoryPolicy<'a> {
     fn new(descriptor: &'a LocalAllocation) -> Result<Self> {
         // Windows Modules Installer, a privileged OS principal.
@@ -190,7 +213,8 @@ impl<'a> DirectoryPolicy<'a> {
     }
 }
 
-fn owner_only_descriptor() -> Result<LocalAllocation> {
+/// Build an explicit owner and protected DACL for the current process user.
+pub(crate) fn owner_only_descriptor() -> Result<LocalAllocation> {
     let mut token = null_mut();
     // SAFETY: the pseudohandle is valid, and token is writable HANDLE storage.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -249,6 +273,7 @@ fn owner_only_descriptor() -> Result<LocalAllocation> {
     Ok(descriptor)
 }
 
+#[cfg(feature = "experimental-private-output")]
 fn verify_stage(file: &File, expected: &LocalAllocation) -> Result<()> {
     let mut actual = LocalAllocation(null_mut());
     let (mut expected_owner, mut owner, mut acl) = (null_mut(), null_mut(), null_mut());
@@ -297,6 +322,7 @@ fn verify_stage(file: &File, expected: &LocalAllocation) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-private-output")]
 fn checked_name(name: &OsStr) -> Result<Vec<u16>> {
     let units: Vec<_> = name.encode_wide().collect();
     let stem = name.to_string_lossy();
@@ -330,7 +356,8 @@ fn checked_name(name: &OsStr) -> Result<Vec<u16>> {
     Ok(units)
 }
 
-fn require_ntfs(root: &File) -> Result<()> {
+/// Require a fixed local NTFS volume root with persistent ACLs and link support.
+pub(crate) fn require_ntfs(root: &File) -> Result<()> {
     const VOLUME_GUID_ROOT_LEN: usize = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".len();
     let mut volume = [0; VOLUME_GUID_ROOT_LEN + 1];
     let mut fs_name = [0; 5];
@@ -383,7 +410,8 @@ fn status_result(status: NTSTATUS) -> Result<()> {
     }
 }
 
-fn open_relative(
+/// Open one validated UTF-16 component without following a reparse point.
+pub(crate) fn open_relative(
     parent: &File,
     name: &mut [u16],
     access: FILE_ACCESS_RIGHTS,
@@ -430,6 +458,7 @@ fn open_relative(
     Ok(unsafe { File::from_raw_handle(file) })
 }
 
+#[cfg(feature = "experimental-private-output")]
 fn opened_parents(path: &Path, policy: &DirectoryPolicy<'_>) -> Result<Vec<File>> {
     let absolute = std::path::absolute(path)?;
     let mut parts = absolute.components();
@@ -470,6 +499,7 @@ fn opened_parents(path: &Path, policy: &DirectoryPolicy<'_>) -> Result<Vec<File>
     Ok(parents)
 }
 
+#[cfg(feature = "experimental-private-output")]
 fn publish_link(file: &File, name: &[u16]) -> Result<()> {
     let offset = offset_of!(FILE_LINK_INFORMATION, FileName);
     let len = size_of_val(name);
@@ -497,6 +527,7 @@ fn publish_link(file: &File, name: &[u16]) -> Result<()> {
     }
 }
 
+#[cfg(feature = "experimental-private-output")]
 pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     // Path::file_name can discard a separator or `.`. Never publish an alias.
     if matches!(

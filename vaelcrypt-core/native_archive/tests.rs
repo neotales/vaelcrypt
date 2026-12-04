@@ -810,37 +810,6 @@ fn refuses_checksum_errors_and_concatenated_zstd_frames() {
     }
 }
 
-// Exact EOF is the critical authentication boundary: exhausting the budget
-// may only return EOF if the reader itself really has no more ciphertext.
-#[test]
-fn ciphertext_budget_does_not_forge_eof() {
-    use super::InputBudget;
-    use std::{
-        io::ErrorKind,
-        time::{Duration, Instant},
-    };
-
-    for (data, should_fail) in [(b"a".as_slice(), false), (b"ab".as_slice(), true)] {
-        let mut reader = InputBudget {
-            input: data,
-            remaining: 1,
-            deadline: Instant::now() + Duration::from_secs(60),
-            exceeded: false,
-        };
-        let mut buffer = [0; 8];
-        assert_eq!(reader.read(&mut buffer).unwrap(), 1);
-        assert_eq!(buffer[0], b'a');
-        let result = reader.read(&mut buffer);
-        if should_fail {
-            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
-            assert!(reader.exceeded);
-        } else {
-            assert_eq!(result.unwrap(), 0);
-            assert!(!reader.exceeded);
-        }
-    }
-}
-
 #[test]
 fn enforces_directory_path_and_trailer_limits() {
     let temp = tempdir().unwrap();

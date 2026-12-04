@@ -6,8 +6,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-archive-output",
+        any(target_os = "macos", windows)
+    )
+))]
+mod write;
 
 /// Delivery for an OS-generated ZIP password; the core does not save it as plaintext.
 pub enum ZipPasswordDelivery<'a> {
@@ -16,7 +22,7 @@ pub enum ZipPasswordDelivery<'a> {
     Recipients(&'a [Recipient]),
     /// Opt-in plaintext handoff to trusted caller code, invoked once after ZIP sync but before
     /// publication. A failed callback prevents publication; a successful callback does not
-    /// guarantee publication. The caller must not log or persist the password.
+    /// guarantee publication. Linux only; the caller must not log or persist the password.
     PlaintextHandoff(&'a mut dyn FnMut(&str) -> io::Result<()>),
 }
 
@@ -24,12 +30,11 @@ pub enum ZipPasswordDelivery<'a> {
 /// distinct portable ASCII basenames (case insensitive, at most 100 bytes); symlinks are
 /// refused. Output is a new directory containing `archive.zip` and, in recipient mode,
 /// `password.age`. Publication never overwrites. `Error::ZipPublishedNotSynced` means
-/// both the completed ZIP and its selected delivery artifacts were already published.
+/// both the completed ZIP and its selected delivery artifacts were already published;
+/// verify the requested destination and do not retry.
 ///
-/// Use stable trusted inputs and destination ancestry. Requires Linux with `openat2`,
-/// `renameat2`, procfs, and a trusted local filesystem. The existing parent must be owned
-/// by the effective user and not group/other writable. A crash or cleanup failure can
-/// leave a private `.vaelcrypt-zip-*` staging directory. The ZIP exposes metadata, and
+/// Use stable trusted inputs and a private parent under verified local ancestry.
+/// A crash or cleanup failure can leave a private staging directory. The ZIP exposes metadata, and
 /// the archive itself does not authenticate that metadata. No extraction is provided.
 pub fn create_encrypted_zip(
     inputs: &[PathBuf],
@@ -41,22 +46,41 @@ pub fn create_encrypted_zip(
 
 /// Like [`create_encrypted_zip`], optionally reporting phases and cumulative
 /// member bytes read. The synchronous observer never receives the password.
+/// Disabled backends and non-Linux plaintext delivery are rejected before
+/// validation, progress, or delivery callbacks.
 pub fn create_encrypted_zip_with_progress(
     inputs: &[PathBuf],
     destination: &Path,
     delivery: ZipPasswordDelivery<'_>,
     observer: Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-archive-output",
+            any(target_os = "macos", windows)
+        )
+    ))]
     {
-        linux::create(
+        if !cfg!(target_os = "linux")
+            && matches!(delivery, ZipPasswordDelivery::PlaintextHandoff(_))
+        {
+            return Err(crate::Error::ZipUnsupported);
+        }
+        write::create(
             inputs,
             destination,
             delivery,
             &mut crate::progress::Progress::new(observer),
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-archive-output",
+            any(target_os = "macos", windows)
+        )
+    )))]
     {
         let _ = (inputs, destination, delivery, observer);
         Err(crate::Error::ZipUnsupported)

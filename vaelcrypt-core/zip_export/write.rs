@@ -1,24 +1,18 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
-use std::fs::{File, Permissions};
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rustix::fs::{
-    AtFlags, CWD, Mode, OFlags, RenameFlags, ResolveFlags, openat, openat2, renameat_with, statat,
-};
-use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 use zip::write::SimpleFileOptions;
 use zip::{AesMode, CompressionMethod, ZipWriter};
 
 use super::ZipPasswordDelivery;
+use crate::platform_tree::{self, Destination};
 use crate::{Error, ProgressEvent, Result, crypto::recipient_encryptor, progress::Progress};
 
 const ARCHIVE: &str = "archive.zip";
@@ -35,32 +29,11 @@ pub(super) fn create(
         ZipPasswordDelivery::Recipients(recipients) => Some(recipient_encryptor(recipients)?),
         ZipPasswordDelivery::PlaintextHandoff(_) => None,
     };
-    if matches!(
-        destination
-            .as_os_str()
-            .as_bytes()
-            .rsplit(|&b| b == b'/')
-            .next(),
-        None | Some(b"" | b"." | b"..")
-    ) {
-        return Err(Error::ZipDestination);
-    }
-    let name = destination.file_name().ok_or(Error::ZipDestination)?;
-    let parent_path = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let parent =
-        open(parent_path, OFlags::RDONLY | OFlags::DIRECTORY).map_err(|_| Error::ZipDestination)?;
-    let meta = parent.metadata()?;
-    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
-        return Err(Error::ZipDestination);
-    }
-    match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => return Err(Error::OutputExists),
-        Err(Errno::NOENT) => {}
-        Err(error) => return Err(io::Error::from(error).into()),
-    }
+    let destination = Destination::open(destination).map_err(|error| match error {
+        Error::OutputExists => error,
+        Error::ArchiveUnsupported(_) => Error::ZipUnsupported,
+        _ => Error::ZipDestination,
+    })?;
 
     let mut random = Zeroizing::new([0u8; 32]);
     getrandom::fill(random.as_mut()).map_err(|_| Error::ZipRandom)?;
@@ -70,81 +43,43 @@ pub(super) fn create(
         .map_err(|_| Error::ZipRandom)?;
     drop(random);
     let password = std::str::from_utf8(&encoded[..len]).map_err(|_| Error::ZipRandom)?;
+    let handoff = match delivery {
+        ZipPasswordDelivery::PlaintextHandoff(deliver) => Some(deliver),
+        ZipPasswordDelivery::Recipients(_) => None,
+    };
 
-    let stage = tempfile::Builder::new()
-        .prefix(".vaelcrypt-zip-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(fd_path(&parent))?;
-    let stage_name = stage.path().file_name().ok_or(Error::ZipDestination)?;
-    let stage_dir = File::from(
-        openat(
-            &parent,
-            stage_name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?,
-    );
-    if stage_dir.metadata()?.mode() & 0o777 != 0o700 {
-        return Err(Error::ArchiveDirectoryPermissions);
-    }
-    progress.phase(ProgressEvent::Streaming);
-    let digest = write_zip(
-        new_file(&stage_dir, ARCHIVE)?,
-        inputs,
-        &names,
-        password,
-        progress,
-    )?;
-    if let Some(encryptor) = encryptor {
-        let file = new_file(&stage_dir, "password.age")?;
-        let mut writer = encryptor.wrap_output(file)?;
-        writeln!(writer, "vaelcrypt-zip-password-v1")?;
-        writeln!(writer, "sha256:{digest:x}")?;
-        writeln!(writer, "password:{password}")?;
-        writer.finish()?.sync_all()?;
-    }
-    stage_dir.sync_all()?;
-    if let ZipPasswordDelivery::PlaintextHandoff(deliver) = delivery {
-        deliver(password).map_err(|_| Error::ZipPasswordHandoff)?;
-    }
-
-    renameat_with(&parent, stage_name, &parent, name, RenameFlags::NOREPLACE).map_err(|error| {
-        if error == Errno::EXIST {
-            Error::OutputExists
-        } else {
-            io::Error::from(error).into()
-        }
-    })?;
-    // The old staging name is gone. Do not unlink anything at that name.
-    let _ = stage.keep();
-    parent.sync_all().map_err(|_| Error::ZipPublishedNotSynced)
-}
-
-fn open(path: &Path, flags: OFlags) -> std::result::Result<File, Errno> {
-    openat2(
-        CWD,
-        path,
-        flags | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    destination.transaction(
+        |stage| {
+            progress.phase(ProgressEvent::Streaming);
+            let digest = write_zip(
+                stage.create_file(Path::new(ARCHIVE))?,
+                inputs,
+                &names,
+                password,
+                progress,
+            )?;
+            if let Some(encryptor) = encryptor {
+                let file = stage.create_file(Path::new("password.age"))?;
+                let mut writer = encryptor.wrap_output(file)?;
+                writeln!(writer, "vaelcrypt-zip-password-v1")?;
+                writeln!(writer, "sha256:{digest:x}")?;
+                writeln!(writer, "password:{password}")?;
+                writer.finish()?.sync_all()?;
+            }
+            Ok(())
+        },
+        || {
+            if let Some(deliver) = handoff {
+                deliver(password).map_err(|_| Error::ZipPasswordHandoff)?;
+            }
+            Ok(())
+        },
+        Error::ZipPublishedNotSynced,
+        |primary, cleanup| Error::ArchiveCleanup {
+            primary: Box::new(primary),
+            cleanup,
+        },
     )
-    .map(File::from)
-}
-
-fn fd_path(file: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
-}
-
-fn new_file(directory: &File, name: &str) -> io::Result<File> {
-    openat(
-        directory,
-        name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map(File::from)
-    .map_err(io::Error::from)
 }
 
 fn input_names(inputs: &[PathBuf]) -> Result<Vec<&str>> {
@@ -214,14 +149,8 @@ fn write_zip(
     // zero CRCs, and records sizes in data descriptors and central records.
     let mut zip = ZipWriter::new_stream(output);
     for (input, &name) in inputs.iter().zip(names) {
-        // Inspect an O_PATH descriptor first so FIFOs and devices aren't opened for read.
-        let handle = open(input, OFlags::PATH).map_err(|_| Error::ZipInput)?;
-        let meta = handle.metadata()?;
-        if !meta.is_file() {
-            return Err(Error::ZipInput);
-        }
-        let mut reader = File::open(fd_path(&handle))?;
-        let size = meta.len();
+        let mut reader = platform_tree::open_regular(input)?;
+        let size = reader.metadata()?.len();
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
             .compression_level(Some(1))
