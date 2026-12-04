@@ -87,7 +87,10 @@ pub use crypto::{
     encrypt, encrypt_with_progress, write_checked_private_file, write_new_ciphertext_file,
     write_new_file, write_new_unnamed_file,
 };
-pub use identity::{KeyKind, generate_identity, generate_identity_unnamed, identity_recipients};
+pub use identity::{
+    KeyKind, generate_checked_identity, generate_identity, generate_identity_unnamed,
+    identity_recipients,
+};
 pub use keybook::{
     Contact, ContactRemoval, GroupAddition, GroupInspection, Keybook, Member, PinUpdate,
     ResolvedRecipient,

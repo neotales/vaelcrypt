@@ -1,5 +1,5 @@
-use std::io::Read;
 use std::path::Path;
+use std::{fs::File, io::Read};
 
 use crate::crypto::{MAX_RECIPIENTS, read_identity_bytes, read_ssh_identity};
 use crate::{Error, Recipient, Result};
@@ -18,20 +18,35 @@ pub enum KeyKind {
 /// Requires a trusted destination directory; files are mode 0600 on Unix.
 /// Uses [`crate::write_new_file`] and its filesystem and feature requirements.
 pub fn generate_identity(path: &Path, kind: KeyKind) -> Result<Recipient> {
-    generate_with(path, kind, false)
+    generate_checked_identity(path, kind, &|_| Ok(()))
+}
+
+/// Generate an identity with a check on the actual retained output ancestry.
+/// A rejected destination is never used for staging or publication.
+pub fn generate_checked_identity(
+    path: &Path,
+    kind: KeyKind,
+    check: &dyn Fn(&[File]) -> Result<()>,
+) -> Result<Recipient> {
+    generate_with(path, kind, false, check)
 }
 
 /// Generates an unencrypted identity like [`generate_identity`], but requires
 /// unnamed plaintext staging. See [`crate::write_new_unnamed_file`] for the
 /// filesystem and publication requirements. Always refuses Windows.
 pub fn generate_identity_unnamed(path: &Path, kind: KeyKind) -> Result<Recipient> {
-    generate_with(path, kind, true)
+    generate_with(path, kind, true, &|_| Ok(()))
 }
 
-fn generate_with(path: &Path, kind: KeyKind, require_unnamed: bool) -> Result<Recipient> {
+fn generate_with(
+    path: &Path,
+    kind: KeyKind,
+    require_unnamed: bool,
+    check: &dyn Fn(&[File]) -> Result<()>,
+) -> Result<Recipient> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
-        use std::{fs::File, io::Write};
+        use std::io::Write;
 
         let mut recipient = None;
         let write = |output: &mut File| {
@@ -66,13 +81,13 @@ fn generate_with(path: &Path, kind: KeyKind, require_unnamed: bool) -> Result<Re
         if require_unnamed {
             crate::write_new_unnamed_file(path, write)?;
         } else {
-            crate::write_new_file(path, write)?;
+            crate::write_checked_private_file(path, check, write)?;
         }
         recipient.ok_or(Error::KeyGeneration)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (path, kind, require_unnamed);
+        let _ = (path, kind, require_unnamed, check);
         Err(Error::KeyGenerationUnsupported)
     }
 }
