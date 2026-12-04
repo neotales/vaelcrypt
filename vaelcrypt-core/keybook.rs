@@ -65,6 +65,32 @@ impl GroupInspection {
     }
 }
 
+/// A snapshot of a target group and the exact members proposed for addition.
+pub struct GroupAddition {
+    target: String,
+    target_revision: [u8; 16],
+    members: Vec<Member>,
+    group_revisions: BTreeMap<String, [u8; 16]>,
+}
+
+impl GroupAddition {
+    /// The group that will receive the reviewed members.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// The proposed members in input order, excluding any unchecked members.
+    pub fn members(&self) -> &[Member] {
+        &self.members
+    }
+
+    /// Drops one proposed member and returns it, or `None` for an invalid index.
+    /// This changes only the proposal and does not read or write the keybook.
+    pub fn uncheck(&mut self, index: usize) -> Option<Member> {
+        (index < self.members.len()).then(|| self.members.remove(index))
+    }
+}
+
 /// A frozen, untrusted proposal for a first import or pin refresh.
 /// Inspect both key sets before choosing whether to apply it to the originating
 /// [`Keybook`] instance.
@@ -110,6 +136,7 @@ impl Keybook {
     /// Opens the shared CLI/desktop keybook in the native per-user data
     /// directory. Creates a missing directory and database, but performs
     /// no network access. The data directory must be under the user's control.
+    /// See [`Self::open`] for migration and mixed-version requirements.
     pub fn for_user() -> Result<Self> {
         let dirs = directories::ProjectDirs::from("", "", "vaelcrypt")
             .ok_or_else(|| Error::Io(io::ErrorKind::NotFound.into()))?;
@@ -118,8 +145,12 @@ impl Keybook {
     }
 
     /// Opens or initializes a keybook at `path` (parent directory must exist).
-    /// Refuses an existing unrecognized schema without rewriting it.
-    /// SQLite waits at most five seconds for a busy database.
+    /// Opening takes an immediate transaction, even for an intended read.
+    /// It upgrades recognized v1 databases in place and refuses unknown
+    /// schemas. SQLite waits at most five seconds for a busy database.
+    /// Close older clients before opening with a newer version: already-open
+    /// clients may keep issuing old SQL. There is no automatic downgrade;
+    /// back up the keybook before opening if rollback is needed.
     pub fn open(path: &Path) -> Result<Self> {
         let flags =
             (OpenFlags::default() - OpenFlags::SQLITE_OPEN_URI) | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -345,8 +376,9 @@ impl Keybook {
         Ok(())
     }
 
-    /// Deletes the inspected group only if its identity and memberships have
-    /// not changed. Otherwise returns [`Error::StaleGroup`] without writing.
+    /// Deletes the inspected group and its direct references from other groups
+    /// only if its revision still matches. Otherwise, including on repeat
+    /// after success, returns [`Error::StaleGroup`] without writing.
     pub fn delete_inspected_group(&mut self, inspection: &GroupInspection) -> Result<()> {
         let transaction = self
             .database
@@ -382,7 +414,10 @@ impl Keybook {
     }
 
     /// Reads the direct members and a revision for a later checked write.
-    /// This is an offline snapshot, not a lock on the group.
+    /// The revision changes on replacement or edits to the group's direct
+    /// members or inbound references, not on descendant edits or pin changes.
+    /// This offline snapshot is not a lock. Use it on the same keybook, which
+    /// can be opened on another connection; copies may have identical revisions.
     pub fn inspect_group(&self, name: &str) -> Result<GroupInspection> {
         check_name(name)?;
         let transaction = self.database.unchecked_transaction()?;
@@ -407,39 +442,57 @@ impl Keybook {
         let transaction = self
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_group(&transaction, group)?;
-        for member in members {
-            let (kind, value) = match member {
-                Member::Contact(value) => {
-                    let value = normalize_contact(value)?;
-                    if contact_revision(&transaction, &value)?.is_none() {
-                        return Err(Error::NotFound);
-                    }
-                    ("contact", value)
-                }
-                Member::Group(value) => {
-                    check_name(value)?;
-                    require_group(&transaction, value)?;
-                    let would_cycle: bool = transaction.query_row(
-                        "WITH RECURSIVE nested(name) AS (
-                             SELECT ?1 UNION SELECT members.value FROM members
-                             JOIN nested ON members.parent = nested.name WHERE kind = 'group'
-                         ) SELECT EXISTS(SELECT 1 FROM nested WHERE name = ?2)",
-                        params![value, group],
-                        |row| row.get(0),
-                    )?;
-                    if would_cycle {
-                        return Err(Error::GroupCycle);
-                    }
-                    ("group", value.clone())
-                }
-                Member::Key(key) => ("key", key.as_str().to_owned()),
-            };
-            transaction.execute(
-                "INSERT OR IGNORE INTO members VALUES (?1, ?2, ?3)",
-                params![group, kind, value],
-            )?;
+        add_member_rows(&transaction, group, members)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Takes a single offline snapshot of the target and each proposed group
+    /// member for review. Missing groups fail; no rows are changed or locked
+    /// for subsequent writes. Contact pins and deeper descendants are not
+    /// frozen (see [`Self::inspect_group`] for revision scope).
+    pub fn review_add_members(&self, target: &str, members: Vec<Member>) -> Result<GroupAddition> {
+        check_name(target)?;
+        if members.len() > MAX_RECIPIENTS {
+            return Err(Error::Limit);
         }
+        let transaction = self.database.unchecked_transaction()?;
+        let target_revision = group_revision(&transaction, target)?.ok_or(Error::NotFound)?;
+        let mut group_revisions = BTreeMap::new();
+        for member in &members {
+            if let Member::Group(name) = member {
+                check_name(name)?;
+                group_revisions
+                    .entry(name.clone())
+                    .or_insert(group_revision(&transaction, name)?.ok_or(Error::NotFound)?);
+            }
+        }
+        transaction.commit()?;
+        Ok(GroupAddition {
+            target: target.to_owned(),
+            target_revision,
+            members,
+            group_revisions,
+        })
+    }
+
+    /// Applies the remaining proposed members on the same logical keybook.
+    /// The target and every still-checked group must match their reviewed
+    /// revisions in the write transaction. If any changed or vanished,
+    /// returns [`Error::StaleGroup`] without adding anything; prepare and
+    /// review a new proposal instead of retrying this one. Missing contacts
+    /// or cycles also reject the whole batch, as in [`Self::add_members`].
+    pub fn apply_group_addition(&mut self, addition: GroupAddition) -> Result<()> {
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_revision(&transaction, &addition.target, addition.target_revision)?;
+        for member in &addition.members {
+            if let Member::Group(name) = member {
+                require_revision(&transaction, name, addition.group_revisions[name])?;
+            }
+        }
+        add_member_rows(&transaction, &addition.target, &addition.members)?;
         transaction.commit()?;
         Ok(())
     }
@@ -637,8 +690,49 @@ fn group_revision(database: &Connection, name: &str) -> Result<Option<[u8; 16]>>
 }
 
 fn require_inspection(database: &Connection, inspection: &GroupInspection) -> Result<()> {
-    if group_revision(database, inspection.name())? != Some(inspection.revision) {
+    require_revision(database, inspection.name(), inspection.revision)
+}
+
+fn require_revision(database: &Connection, name: &str, revision: [u8; 16]) -> Result<()> {
+    if group_revision(database, name)? != Some(revision) {
         return Err(Error::StaleGroup);
+    }
+    Ok(())
+}
+
+fn add_member_rows(database: &Connection, group: &str, members: &[Member]) -> Result<()> {
+    require_group(database, group)?;
+    for member in members {
+        let (kind, value) = match member {
+            Member::Contact(value) => {
+                let value = normalize_contact(value)?;
+                if contact_revision(database, &value)?.is_none() {
+                    return Err(Error::NotFound);
+                }
+                ("contact", value)
+            }
+            Member::Group(value) => {
+                check_name(value)?;
+                require_group(database, value)?;
+                let would_cycle: bool = database.query_row(
+                    "WITH RECURSIVE nested(name) AS (
+                         SELECT ?1 UNION SELECT members.value FROM members
+                         JOIN nested ON members.parent = nested.name WHERE kind = 'group'
+                     ) SELECT EXISTS(SELECT 1 FROM nested WHERE name = ?2)",
+                    params![value, group],
+                    |row| row.get(0),
+                )?;
+                if would_cycle {
+                    return Err(Error::GroupCycle);
+                }
+                ("group", value.clone())
+            }
+            Member::Key(key) => ("key", key.as_str().to_owned()),
+        };
+        database.execute(
+            "INSERT OR IGNORE INTO members VALUES (?1, ?2, ?3)",
+            params![group, kind, value],
+        )?;
     }
     Ok(())
 }

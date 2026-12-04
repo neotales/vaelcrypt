@@ -9,35 +9,133 @@ fn recipient() -> Recipient {
 }
 
 #[test]
-fn version_one_group_edges_survive_migration_and_receive_revisions() {
+fn version_one_pins_inline_keys_and_group_edges_survive_migration() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("keybook.sqlite3");
     let legacy = rusqlite::Connection::open(&path).unwrap();
+    let pinned = recipient();
+    let inline = recipient();
     legacy
         .execute_batch(
             "PRAGMA application_id = 0x56435259;
-         PRAGMA user_version = 1;
-         CREATE TABLE groups (name TEXT PRIMARY KEY) STRICT;
+             PRAGMA user_version = 1;
+             CREATE TABLE contacts (
+                 name TEXT PRIMARY KEY, revision INTEGER NOT NULL, pinned_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE pins (
+                 contact TEXT NOT NULL REFERENCES contacts(name), key TEXT NOT NULL,
+                 kind TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY (contact, key)
+             ) STRICT;
+             CREATE TABLE groups (name TEXT PRIMARY KEY) STRICT;
          CREATE TABLE members (
              parent TEXT NOT NULL REFERENCES groups(name),
              kind TEXT NOT NULL CHECK (kind IN ('contact','group','key')),
              value TEXT NOT NULL,
              PRIMARY KEY (parent, kind, value)
-         ) STRICT;
-         INSERT INTO groups VALUES ('outer'), ('inner');
-         INSERT INTO members VALUES ('outer', 'group', 'inner');",
+             ) STRICT;
+             INSERT INTO contacts VALUES ('alice', 1, 12345);
+             INSERT INTO groups VALUES ('outer'), ('inner');
+             INSERT INTO members VALUES ('outer', 'group', 'inner');",
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "INSERT INTO pins VALUES ('alice', ?1, ?2, ?3)",
+            rusqlite::params![
+                pinned.as_str(),
+                pinned.kind().to_string(),
+                pinned.fingerprint()
+            ],
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "INSERT INTO members VALUES ('inner', 'key', ?1)",
+            [inline.as_str()],
         )
         .unwrap();
     drop(legacy);
     let mut book = Keybook::open(&path).unwrap();
+    let alice = book.contacts(None).unwrap().pop().unwrap();
+    assert_eq!(
+        (alice.name.as_str(), alice.pinned_at_unix),
+        ("alice", 12345)
+    );
+    assert_eq!(alice.keys[0].as_str(), pinned.as_str());
+    assert!(matches!(&book.group_members("inner").unwrap()[..],
+        [Member::Key(key)] if key.as_str() == inline.as_str()));
     let outer = book.inspect_group("outer").unwrap();
     assert!(matches!(outer.members(), [Member::Group(name)] if name == "inner"));
+    let addition = book
+        .review_add_members("outer", vec![Member::Contact("alice".into())])
+        .unwrap();
+    book.apply_group_addition(addition).unwrap();
     book.delete_group("inner").unwrap();
     assert!(matches!(
         book.delete_inspected_group(&outer),
         Err(Error::StaleGroup)
     ));
-    assert!(book.group_members("outer").unwrap().is_empty());
+    assert!(matches!(&book.group_members("outer").unwrap()[..],
+        [Member::Contact(name)] if name == "alice"));
+}
+
+#[test]
+fn checked_additions_reject_identical_target_or_nested_replacements_atomically() {
+    for replacement in ["team", "nested"] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("keybook.sqlite3");
+        let desktop = Keybook::open(&path).unwrap();
+        let mut cli = Keybook::open(&path).unwrap();
+        let inline = Member::Key(recipient());
+        let alice = Member::Contact("alice".into());
+        let inner = Member::Group("nested".into());
+        cli.add_local("alice", &recipient()).unwrap();
+        for name in ["team", "nested", "other"] {
+            cli.create_group(name).unwrap();
+        }
+        for group in ["team", "nested"] {
+            cli.add_members(group, std::slice::from_ref(&inline))
+                .unwrap();
+        }
+        let members = [alice, Member::Group("other".into()), inner];
+        let addition = desktop
+            .review_add_members("team", members.to_vec())
+            .unwrap();
+        cli.delete_group(replacement).unwrap();
+        cli.create_group(replacement).unwrap();
+        cli.add_members(replacement, std::slice::from_ref(&inline))
+            .unwrap();
+
+        // Confirmation uses its own connection, as the desktop worker does.
+        let mut writer = Keybook::open(&path).unwrap();
+        assert!(matches!(
+            writer.apply_group_addition(addition),
+            Err(Error::StaleGroup)
+        ));
+        assert!(matches!(
+            &cli.group_members("team").unwrap()[..],
+            [Member::Key(_)]
+        ));
+        assert!(matches!(
+            &cli.group_members("nested").unwrap()[..],
+            [Member::Key(_)]
+        ));
+
+        let mut corrected = desktop
+            .review_add_members("team", members.to_vec())
+            .unwrap();
+        assert!(matches!(corrected.uncheck(2), Some(Member::Group(name)) if name == "nested"));
+        cli.delete_group("nested").unwrap();
+        cli.create_group("nested").unwrap();
+        writer.apply_group_addition(corrected).unwrap();
+        let result = cli.group_members("team").unwrap();
+        assert_eq!(result.len(), 3);
+        assert!(
+            result
+                .iter()
+                .any(|member| matches!(member, Member::Group(name) if name == "other"))
+        );
+    }
 }
 
 #[test]
