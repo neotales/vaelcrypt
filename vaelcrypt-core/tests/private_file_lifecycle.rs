@@ -35,6 +35,18 @@ fn private_writer_can_rewind_and_read_back_before_publication() {
 }
 
 #[test]
+fn a_failed_writer_leaves_no_final_file_or_private_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("result");
+    let result = write_new_file(&path, |file| {
+        file.write_all(b"unpublished fixture")?;
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+    });
+    assert!(matches!(result, Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::StorageFull));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn current_process_exit_releases_unpublished_stage() {
     const STAGE_TEST: &str = "VAELCRYPT_STAGE_TEST_DIRECTORY";
     if let Some(root) = std::env::var_os(STAGE_TEST) {
@@ -95,6 +107,49 @@ fn current_process_exit_releases_unpublished_stage() {
         "Windows stage must reject shared data reads"
     );
     assert_eq!(fs::read_dir(&private).unwrap().count(), 0);
+}
+
+#[test]
+fn termination_after_publication_keeps_only_the_completed_file() {
+    const STAGE_TEST: &str = "VAELCRYPT_AFTER_COMMIT_TEST_DIRECTORY";
+    if let Some(root) = std::env::var_os(STAGE_TEST) {
+        let root = Path::new(&root);
+        write_new_file(&root.join("result"), |file| {
+            file.write_all(b"completed fixture")?;
+            Ok(())
+        })
+        .unwrap();
+        fs::write(root.join("ready"), []).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "termination_after_publication_keeps_only_the_completed_file",
+        ])
+        .env(STAGE_TEST, root)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ready = loop {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break false;
+        }
+        if root.join("ready").exists() {
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let _ = child.kill();
+    assert!(!child.wait().unwrap().success());
+    assert!(ready, "writer never reached the committed checkpoint");
+    assert_eq!(fs::read(root.join("result")).unwrap(), b"completed fixture");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
 }
 
 #[test]

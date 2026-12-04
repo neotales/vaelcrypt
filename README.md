@@ -540,6 +540,28 @@ its formats, or its builds as a whole.
 
 ## Checks
 
+### Native private-output release gate
+
+Run each lane on its actual OS under a non-administrator account, with a
+trusted writable fixture directory on the indicated filesystem. The script
+refuses an incorrect fixture rather than skipping tests:
+
+```text
+python3 eng/scripts/private-output-native.py ext4 <directory>
+python3 eng/scripts/private-output-native.py apfs-sensitive <directory>
+python3 eng/scripts/private-output-native.py apfs-insensitive <directory>
+python eng/scripts/private-output-native.py ntfs <directory>
+```
+
+Before enabling the experimental backends in a release, collect those
+results, test the actual native file chooser and passphrase terminal, and
+verify from a second ordinary account that stage and published plaintext
+cannot be read. On APFS, also verify refusal of ownership-disabled volumes.
+On NTFS, verify the final link and protected DACL survive process exit and
+that a compatible metadata open can defer deletion of only the staging
+link. Record the OS versions and filesystem configurations tested.
+Cross-compilation and Linux smoke tests do not satisfy the native gate.
+
 Linux workspace tests use `age`, `age-keygen`, `ssh-keygen`, GNU `tar`, `zstd`,
 `7z`, and util-linux `setsid`.
 Archive and vault tests need a home directory with safe ancestors as described
