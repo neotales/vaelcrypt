@@ -942,7 +942,7 @@ fn pending_output_can_be_renamed_without_removing_a_conflicted_entry() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn passphrase_round_trip_and_wrong_credential_leave_originals_untouched() {
     let dir = tempfile::tempdir().unwrap();
