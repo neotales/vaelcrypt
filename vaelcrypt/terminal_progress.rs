@@ -3,9 +3,9 @@
 use vaelcrypt_core::{ProgressEvent, Result};
 
 /// Report completion only after the whole operation, including publication, returns success.
-pub(super) fn track(
-    operation: impl FnOnce(Option<&mut dyn FnMut(ProgressEvent)>) -> Result<()>,
-) -> Result<()> {
+pub(super) fn track<T>(
+    operation: impl FnOnce(Option<&mut dyn FnMut(ProgressEvent)>) -> Result<T>,
+) -> Result<T> {
     #[cfg(target_os = "linux")]
     {
         linux::track(operation)
@@ -32,9 +32,9 @@ mod linux {
     const UPDATE_BYTES: u64 = 1024 * 1024;
     const UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 
-    pub(super) fn track(
-        operation: impl FnOnce(Option<&mut dyn FnMut(ProgressEvent)>) -> Result<()>,
-    ) -> Result<()> {
+    pub(super) fn track<T>(
+        operation: impl FnOnce(Option<&mut dyn FnMut(ProgressEvent)>) -> Result<T>,
+    ) -> Result<T> {
         let Some(terminal) = open_foreground_stderr() else {
             return operation(None);
         };
@@ -44,9 +44,9 @@ mod linux {
             next_check: UPDATE_BYTES,
             last_update: None,
         };
-        operation(Some(&mut |event| progress.observe(event)))?;
+        let result = operation(Some(&mut |event| progress.observe(event)))?;
         progress.line(format_args!("Complete."));
-        Ok(())
+        Ok(result)
     }
 
     fn open_foreground_stderr() -> Option<File> {

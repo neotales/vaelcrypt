@@ -5,7 +5,7 @@
 fn archive_opt_out_does_not_observe_read_or_validate() {
     use std::io;
     use vaelcrypt_core::{
-        Credentials, Error, ZipPasswordDelivery, create_encrypted_zip_with_progress,
+        Credentials, Error, ZipPasswordDelivery, create_encrypted_zip_report_with_progress,
         extract_archive_with_progress,
     };
 
@@ -29,7 +29,7 @@ fn archive_opt_out_does_not_observe_read_or_validate() {
             Err(Error::ArchiveUnsupported(_))
         ));
         assert!(matches!(
-            create_encrypted_zip_with_progress(
+            create_encrypted_zip_report_with_progress(
                 &["source.txt".into()],
                 &destination,
                 ZipPasswordDelivery::PlaintextHandoff(&mut handoff),
@@ -38,7 +38,7 @@ fn archive_opt_out_does_not_observe_read_or_validate() {
             Err(Error::ZipUnsupported)
         ));
         assert!(matches!(
-            create_encrypted_zip_with_progress(
+            create_encrypted_zip_report_with_progress(
                 &[],
                 &destination,
                 ZipPasswordDelivery::Recipients(&[]),

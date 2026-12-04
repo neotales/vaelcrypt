@@ -6,8 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use vaelcrypt_core::{
-    self as core, Callbacks, Credentials, Encryption, Error, Identity, KeyKind, Recipient,
-    SecretString,
+    self as core, Callbacks, Credentials, Encryption, Error, Identity, KeyKind, Publication,
+    Recipient, SecretString,
 };
 
 /// One file's credential. Intentionally not `Debug`.
@@ -37,6 +37,22 @@ pub(crate) enum Progress {
     Saving,
 }
 
+/// Successful queue work. Only tree publication has a parent-sync status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Completion {
+    Saved,
+    DurabilityUnconfirmed,
+}
+
+impl From<Publication> for Completion {
+    fn from(publication: Publication) -> Self {
+        match publication {
+            Publication::Synced => Self::Saved,
+            Publication::DurabilityUnconfirmed => Self::DurabilityUnconfirmed,
+        }
+    }
+}
+
 /// Non-sensitive errors shown by the desktop instead of underlying diagnostic chains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
@@ -64,12 +80,10 @@ pub(crate) enum Failure {
     ArchiveEntry,
     ArchiveLimit,
     ArchiveStream,
-    ArchivePublishedNotSynced,
     ZipInput,
     ZipDestination,
     ZipUnsupported,
     ZipFailed,
-    ZipPublishedNotSynced,
 }
 
 impl Failure {
@@ -138,9 +152,6 @@ impl Failure {
             Self::ArchiveStream => {
                 "Couldn’t verify or extract the binary age archive. No output was published."
             }
-            Self::ArchivePublishedNotSynced => {
-                "Archive published, but durability is unconfirmed. Verify the shown output; do not retry."
-            }
             Self::ZipInput => {
                 "ZIP needs stable regular files with distinct portable names. Remove folders, links, and conflicting or unsupported names."
             }
@@ -151,9 +162,6 @@ impl Failure {
                 "Encrypted ZIP creation is unavailable in this build or on this filesystem."
             }
             Self::ZipFailed => "Couldn’t create the ZIP bundle. No output was published.",
-            Self::ZipPublishedNotSynced => {
-                "ZIP bundle published, but durability is unconfirmed. Verify the shown output; do not retry."
-            }
         }
     }
 }
@@ -164,7 +172,7 @@ pub(crate) fn pack_zip(
     destination: &Path,
     operation: Operation,
     mut notify: impl FnMut(Progress),
-) -> Result<(), Failure> {
+) -> Result<Completion, Failure> {
     if !core::ARCHIVE_OUTPUT_AVAILABLE {
         return Err(Failure::ZipUnsupported);
     }
@@ -172,11 +180,12 @@ pub(crate) fn pack_zip(
     let Operation::EncryptRecipients(recipients) = operation else {
         return Err(Failure::ZipFailed);
     };
-    core::create_encrypted_zip(
+    core::create_encrypted_zip_report(
         inputs,
         destination,
         core::ZipPasswordDelivery::Recipients(&recipients),
     )
+    .map(Completion::from)
     .map_err(zip_error)
 }
 
@@ -188,7 +197,6 @@ fn zip_error(error: Error) -> Failure {
         | Error::ArchiveDirectoryPermissions
         | Error::ArchiveDestination(_) => Failure::ZipDestination,
         Error::ZipUnsupported | Error::ArchiveUnsupported(_) => Failure::ZipUnsupported,
-        Error::ZipPublishedNotSynced => Failure::ZipPublishedNotSynced,
         Error::ArchiveCleanup { primary, .. } => {
             Failure::ArchiveCleanup(zip_error(*primary).message())
         }
@@ -197,12 +205,12 @@ fn zip_error(error: Error) -> Failure {
 }
 
 /// Run on a worker. No destination is published for an incomplete or invalid stream.
-pub(crate) fn run(job: Job, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
+pub(crate) fn run(job: Job, mut notify: impl FnMut(Progress)) -> Result<Completion, Failure> {
     run_file(job, false, &mut notify)
 }
 
 /// Unlocks and extracts one archive via the core, not through a plaintext file or pipe.
-pub(crate) fn unpack(job: Job, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
+pub(crate) fn unpack(job: Job, mut notify: impl FnMut(Progress)) -> Result<Completion, Failure> {
     run_file(job, true, &mut notify)
 }
 
@@ -212,20 +220,26 @@ pub(crate) fn pack(
     destination: &Path,
     operation: Operation,
     mut notify: impl FnMut(Progress),
-) -> Result<(), Failure> {
+) -> Result<Completion, Failure> {
     notify(Progress::Preparing);
     let mode = match &operation {
         Operation::EncryptPassphrase(passphrase) => Encryption::Passphrase(passphrase.clone()),
         Operation::EncryptRecipients(recipients) => Encryption::Recipients(recipients),
         _ => unreachable!("packing requires encryption credentials"),
     };
-    core::create_archive(inputs, destination, mode).map_err(|error| match error {
-        Error::OutputExists => Failure::ArchiveExists,
-        other => output_error(other),
-    })
+    core::create_archive(inputs, destination, mode)
+        .map(|()| Completion::Saved)
+        .map_err(|error| match error {
+            Error::OutputExists => Failure::ArchiveExists,
+            other => output_error(other),
+        })
 }
 
-fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<(), Failure> {
+fn run_file(
+    job: Job,
+    unpack: bool,
+    mut notify: impl FnMut(Progress),
+) -> Result<Completion, Failure> {
     if unpack && !core::ARCHIVE_OUTPUT_AVAILABLE {
         return Err(Failure::ArchiveUnsupported);
     }
@@ -260,6 +274,7 @@ fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<
                 (input.notify)(Progress::Saving);
                 Ok(())
             })
+            .map(|()| Completion::Saved)
         }
         Operation::EncryptRecipients(recipients) => {
             core::write_new_ciphertext_file(&job.destination, |output| {
@@ -272,6 +287,7 @@ fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<
                 (input.notify)(Progress::Saving);
                 Ok(())
             })
+            .map(|()| Completion::Saved)
         }
         operation => {
             let mode = match operation {
@@ -288,13 +304,14 @@ fn run_file(job: Job, unpack: bool, mut notify: impl FnMut(Progress)) -> Result<
                 _ => unreachable!("encryption is handled above"),
             };
             if unpack {
-                core::extract_archive(&mut input, &job.destination, mode)
+                core::extract_archive(&mut input, &job.destination, mode).map(Completion::from)
             } else {
                 core::write_new_file(&job.destination, |output| {
                     core::decrypt(&mut input, output, mode)?;
                     (input.notify)(Progress::Saving);
                     Ok(())
                 })
+                .map(|()| Completion::Saved)
             }
         }
     };
@@ -336,7 +353,6 @@ fn output_error(error: Error) -> Failure {
         Error::ArchiveEntry => Failure::ArchiveEntry,
         Error::ArchiveLimit(_) => Failure::ArchiveLimit,
         Error::ArchiveStream => Failure::ArchiveStream,
-        Error::ArchivePublishedNotSynced => Failure::ArchivePublishedNotSynced,
         _ => Failure::Destination,
     }
 }

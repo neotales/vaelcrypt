@@ -6,7 +6,7 @@ use age::secrecy::ExposeSecret;
 use serde::Deserialize;
 use vaelcrypt_core::{
     ARCHIVE_OUTPUT_AVAILABLE, Callbacks, Credentials, Encryption, Error, Identity, KeyKind,
-    Keybook, Member, PinUpdate, Recipient, Result, SecretString, SenderSettings,
+    Keybook, Member, PinUpdate, Publication, Recipient, Result, SecretString, SenderSettings,
     create_archive_with_progress, decrypt_with_progress, encrypt_bundle_with_progress,
     encrypt_with_progress, extract_archive_with_progress, fetch_keys, generate_identity,
     identity_recipients, write_new_ciphertext_file, write_new_file,
@@ -312,16 +312,7 @@ fn main() {
     }
     let extracting = arguments.cmd_extract && !arguments.cmd_zip;
     let packing = arguments.cmd_archive;
-    if let Err(error) = run(arguments) {
-        if matches!(
-            error,
-            Error::ArchivePublishedNotSynced | Error::ZipPublishedNotSynced
-        ) {
-            // The destination has committed. Do not turn a durability warning
-            // into a failure that a caller may automatically retry.
-            style.report(format_args!("warning: {error}"));
-            return;
-        }
+    if let Err(error) = run(arguments, &style) {
         style.report(format_args!("{error}"));
         if matches!(error, Error::ArchiveCleanup { .. })
             && !(extracting && cfg!(target_os = "linux"))
@@ -365,9 +356,22 @@ fn main() {
     }
 }
 
-fn run(args: Args) -> Result<()> {
+fn report_publication(
+    style: &terminal_theme::TerminalStyle,
+    artifact: &'static str,
+    publication: Publication,
+) {
+    if publication == Publication::DurabilityUnconfirmed {
+        style.report(format_args!(
+            "warning: {artifact} was published, but its durability is unconfirmed; verify the destination passed to -o and do not retry"
+        ));
+    }
+}
+
+fn run(args: Args, style: &terminal_theme::TerminalStyle) -> Result<()> {
     if args.cmd_zip {
-        return zip_command::run(&args);
+        report_publication(style, "ZIP bundle", zip_command::run(&args)?);
+        return Ok(());
     }
     if args.cmd_archive {
         let output = output_path(Path::new("-"), args.flag_output.as_deref(), true)?;
@@ -385,11 +389,13 @@ fn run(args: Args) -> Result<()> {
         }
         let input = args.arg_input.as_deref().ok_or_else(invalid_input)?;
         let dest = output_path(Path::new("-"), args.flag_output.as_deref(), false)?;
-        return with_credentials(&args, |mode| {
+        let publication = with_credentials(&args, |mode| {
             terminal_progress::track(|progress| {
                 extract_archive_with_progress(open_input(input)?, &dest, mode, progress)
             })
-        });
+        })?;
+        report_publication(style, "archive", publication);
+        return Ok(());
     }
     if args.cmd_bundle {
         let output = output_path(Path::new("-"), args.flag_output.as_deref(), true)?;
@@ -537,7 +543,7 @@ fn open_input(path: &Path) -> Result<Box<dyn Read>> {
     }
 }
 
-fn with_credentials(args: &Args, open: impl FnOnce(Credentials<'_>) -> Result<()>) -> Result<()> {
+fn with_credentials<T>(args: &Args, open: impl FnOnce(Credentials<'_>) -> Result<T>) -> Result<T> {
     if args.flag_passphrase {
         open(Credentials::Passphrase(prompt("Passphrase: ")?))
     } else {

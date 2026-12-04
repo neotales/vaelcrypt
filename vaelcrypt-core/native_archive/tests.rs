@@ -1023,7 +1023,7 @@ fn streams_native_archive_larger_than_four_gib() {
     assert_eq!(packed_bytes, size);
     let destination = temp.path().join("out");
     let mut extracted_bytes = 0;
-    extract_archive_with_progress(
+    let publication = extract_archive_with_progress(
         fs::File::open(path).unwrap(),
         &destination,
         Credentials::Identities(&secrets),
@@ -1034,6 +1034,7 @@ fn streams_native_archive_larger_than_four_gib() {
         }),
     )
     .unwrap();
+    assert_eq!(publication, crate::Publication::Synced);
     assert_eq!(extracted_bytes, size);
     let mut restored = fs::File::open(destination.join("large")).unwrap();
     assert_eq!(restored.metadata().unwrap().len(), size);

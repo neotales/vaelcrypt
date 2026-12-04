@@ -289,7 +289,7 @@ impl State {
     fn pending_entry_ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.queue
             .iter()
-            .filter(|entry| entry.result != Some(Ok(())))
+            .filter(|entry| entry.saved_to.is_none())
             .map(|entry| entry.id)
     }
 

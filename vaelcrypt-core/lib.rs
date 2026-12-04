@@ -91,7 +91,8 @@ pub use progress::ProgressEvent;
 pub use remote::{FetchedKeys, RemoteSource, fetch_keys};
 pub use sender::SenderSettings;
 pub use zip_export::{
-    ZipPasswordDelivery, create_encrypted_zip, create_encrypted_zip_with_progress,
+    ZipPasswordDelivery, create_encrypted_zip, create_encrypted_zip_report,
+    create_encrypted_zip_report_with_progress, create_encrypted_zip_with_progress,
 };
 
 /// Whether this build enables a private file publication backend. macOS and
@@ -115,6 +116,17 @@ pub const ARCHIVE_OUTPUT_AVAILABLE: bool = cfg!(any(
         any(target_os = "macos", windows)
     )
 ));
+
+/// The requested tree was published without replacing an existing destination.
+/// Neither state is safe to retry as if publication had failed.
+#[must_use = "inspect the committed publication for an unconfirmed durability warning"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication {
+    /// The destination parent was synced after publication; not a power-loss guarantee.
+    Synced,
+    /// Parent sync failed or was unavailable. Verify the output; do not retry.
+    DurabilityUnconfirmed,
+}
 
 /// Failures returned by the shared core. Messages do not echo user input or secrets.
 #[derive(Debug, thiserror::Error)]
@@ -216,11 +228,6 @@ pub enum Error {
     /// Extraction could not finish due to invalid data, late authentication, or input I/O.
     #[error("could not verify the archive (invalid or incomplete stream, or input I/O failure)")]
     ArchiveStream,
-    /// The complete extraction was published; parent-directory durability is unknown.
-    #[error(
-        "archive was published, but its durability is unconfirmed; verify the requested output and do not retry"
-    )]
-    ArchivePublishedNotSynced,
     /// Encrypted ZIP creation is not available in this build or on this filesystem.
     #[error("encrypted ZIP creation is unavailable in this build or on this filesystem")]
     ZipUnsupported,
@@ -243,7 +250,7 @@ pub enum Error {
         "ZIP password handoff requires a working foreground controlling terminal; nothing was published"
     )]
     ZipPasswordHandoff,
-    /// The bundle is visible, but syncing the destination parent failed.
+    /// Legacy ZIP APIs only: the bundle is visible, but parent sync was not confirmed.
     #[error(
         "ZIP bundle was published, but its durability is unconfirmed; verify the requested output and do not retry"
     )]

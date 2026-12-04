@@ -4,8 +4,8 @@ use std::{fs, os::unix::fs::PermissionsExt, panic};
 
 use age::secrecy::ExposeSecret;
 use vaelcrypt_core::{
-    Credentials, Encryption, Error, Identity, NoCallbacks, ProgressEvent, create_archive,
-    extract_archive, extract_archive_with_progress,
+    Credentials, Encryption, Error, Identity, NoCallbacks, ProgressEvent, Publication,
+    create_archive, extract_archive, extract_archive_with_progress,
 };
 
 // This binary has only one test so a broken extraction slot cannot poison
@@ -63,11 +63,12 @@ fn observer_panic_unwinds_cleans_staging_and_releases_extraction_slot() {
             .starts_with(".vaelcrypt-stage-")
     }));
 
-    extract_archive(
+    let publication = extract_archive(
         ciphertext.as_slice(),
         &destination,
         Credentials::Identities(&load_keys()),
     )
     .unwrap();
+    assert_eq!(publication, Publication::Synced);
     assert_eq!(fs::read(destination.join("source")).unwrap(), b"payload");
 }

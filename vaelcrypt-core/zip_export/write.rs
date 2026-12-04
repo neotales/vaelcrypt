@@ -13,7 +13,9 @@ use zip::{AesMode, CompressionMethod, ZipWriter};
 
 use super::ZipPasswordDelivery;
 use crate::platform_tree::{self, Destination};
-use crate::{Error, ProgressEvent, Result, crypto::recipient_encryptor, progress::Progress};
+use crate::{
+    Error, ProgressEvent, Publication, Result, crypto::recipient_encryptor, progress::Progress,
+};
 
 const ARCHIVE: &str = "archive.zip";
 
@@ -22,7 +24,7 @@ pub(super) fn create(
     destination: &Path,
     delivery: ZipPasswordDelivery<'_>,
     progress: &mut Progress<'_>,
-) -> Result<()> {
+) -> Result<Publication> {
     progress.phase(ProgressEvent::Preparing);
     let names = input_names(inputs)?;
     let encryptor = match &delivery {
@@ -48,7 +50,7 @@ pub(super) fn create(
         ZipPasswordDelivery::Recipients(_) => None,
     };
 
-    destination.transaction(
+    let ((), publication) = destination.transaction(
         |stage| {
             progress.phase(ProgressEvent::Streaming);
             let digest = write_zip(
@@ -74,12 +76,12 @@ pub(super) fn create(
             }
             Ok(())
         },
-        Error::ZipPublishedNotSynced,
         |primary, cleanup| Error::ArchiveCleanup {
             primary: Box::new(primary),
             cleanup,
         },
-    )
+    )?;
+    Ok(publication)
 }
 
 fn input_names(inputs: &[PathBuf]) -> Result<Vec<&str>> {

@@ -19,7 +19,9 @@ mod tests;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::{Credentials, Encryption, Error, ProgressEvent, Result, progress::Progress};
+use crate::{
+    Credentials, Encryption, Error, ProgressEvent, Publication, Result, progress::Progress,
+};
 use error::ArchiveError;
 
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -99,11 +101,38 @@ pub fn create_archive_with_progress(
 /// a blocked reader, syscall, or unlock. Passphrase unlock can use about 512 MiB.
 /// Writes private staging files on disk.
 /// Publication is atomic and no-replace, not a power-loss guarantee.
-/// [`Error::ArchivePublishedNotSynced`] is a completed publication and must
-/// not be retried as an absent destination. A crash or failed
-/// cleanup can leave owner-only plaintext staging behind. [`Error::ArchiveCleanup`]
-/// reports a detected cleanup failure alongside the primary error.
-pub fn extract_archive(input: impl Read, destination: &Path, mode: Credentials<'_>) -> Result<()> {
+/// Both [`Publication`] states mean the directory was committed. In
+/// [`Publication::DurabilityUnconfirmed`], verify the requested output without
+/// retrying. An error means this call did not publish. [`Error::ArchiveCleanup`]
+/// means private plaintext staging may remain; check the original parent once
+/// no extraction is running. A crash can also leave staging behind.
+///
+/// ```
+/// use std::{io::Read, path::Path};
+/// use vaelcrypt_core::{Credentials, Error, Publication, extract_archive};
+///
+/// fn restore(input: impl Read, output: &Path, credentials: Credentials<'_>) -> vaelcrypt_core::Result<()> {
+///     match extract_archive(input, output, credentials) {
+///         Ok(Publication::Synced) => Ok(()),
+///         Ok(Publication::DurabilityUnconfirmed) => {
+///             // Present this warning without treating publication as failed.
+///             use std::io::Write;
+///             let _ = writeln!(std::io::stderr().lock(), "Output published. Verify it; do not retry.");
+///             Ok(())
+///         }
+///         Err(error @ Error::ArchiveCleanup { .. }) => {
+///             // Show the original output parent in the caller's recovery UI.
+///             Err(error)
+///         }
+///         Err(error) => Err(error), // Pre-publication failure.
+///     }
+/// }
+/// ```
+pub fn extract_archive(
+    input: impl Read,
+    destination: &Path,
+    mode: Credentials<'_>,
+) -> Result<Publication> {
     extract_archive_with_progress(input, destination, mode, None)
 }
 
@@ -116,7 +145,7 @@ pub fn extract_archive_with_progress(
     destination: &Path,
     mode: Credentials<'_>,
     observer: Option<&mut dyn FnMut(ProgressEvent)>,
-) -> Result<()> {
+) -> Result<Publication> {
     #[cfg(any(
         target_os = "linux",
         all(

@@ -5,8 +5,14 @@ use std::{
     fs::{self, File},
     os::unix::fs::PermissionsExt,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
+use vaelcrypt_core::{
+    Credentials, Error, Identity, NoCallbacks, Publication, ZipPasswordDelivery,
+    create_encrypted_zip, create_encrypted_zip_report, extract_archive,
+};
+
+const CORE_CHILD: &str = "VAELCRYPT_TEST_CORE_SYNC_FIXTURE";
 
 fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_vcrypt"))
@@ -19,6 +25,11 @@ fn stderr(output: &Output) -> String {
 
 #[test]
 fn failed_precommit_flush_rolls_back_but_failed_parent_flush_is_a_successful_warning() {
+    if let Some(work) = std::env::var_os(CORE_CHILD) {
+        check_core_publication(Path::new(&work));
+        return;
+    }
+
     let work = tempfile::tempdir().unwrap();
     let preload = work.path().join("fail-tree-sync.so");
     let c = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fail-tree-sync.c");
@@ -57,9 +68,28 @@ fn failed_precommit_flush_rolls_back_but_failed_parent_flush_is_a_successful_war
         .unwrap();
     assert!(pack.status.success(), "{}", stderr(&pack));
 
+    // A fresh process lets the test-only fsync fault affect direct core calls
+    // without changing the parent test harness or adding a production hook.
+    let direct = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "failed_precommit_flush_rolls_back_but_failed_parent_flush_is_a_successful_warning",
+        ])
+        .env("LD_PRELOAD", &preload)
+        .env("VAELCRYPT_TEST_SYNC_PARENT", &parent)
+        .env("VAELCRYPT_TEST_SYNC_PHASE", "parent")
+        .env(CORE_CHILD, work.path())
+        .output()
+        .unwrap();
+    assert!(
+        direct.status.success(),
+        "{}",
+        String::from_utf8_lossy(&direct.stdout)
+    );
+
     for (verb, before) in [("extract", "descendant"), ("zip", "root")] {
         let dest = parent.join(verb);
-        let run = |dest: &Path, phase: Option<&str>, stderr_sink: Option<File>| {
+        let run = |dest: &Path, phase: Option<&str>, stderr_sink: Option<Stdio>| {
             let mut command = cli();
             match verb {
                 "extract" => {
@@ -90,21 +120,28 @@ fn failed_precommit_flush_rolls_back_but_failed_parent_flush_is_a_successful_war
         assert!(!dest.exists());
         assert_eq!(parent.read_dir().unwrap().count(), count);
 
-        for (index, fail_stderr) in [false, true].into_iter().enumerate() {
-            let dest = if fail_stderr {
-                parent.join(format!("{verb}-full"))
-            } else {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        let sinks = [
+            ("writable", None),
+            ("full", Some(full.into())),
+            ("closed-pipe", Some(writer.into())),
+        ];
+        for (index, (sink_name, sink)) in sinks.into_iter().enumerate() {
+            let dest = if sink.is_none() {
                 dest.clone()
+            } else {
+                parent.join(format!("{verb}-{sink_name}"))
             };
-            let sink = fail_stderr.then(|| File::options().write(true).open("/dev/full").unwrap());
             let warning = run(&dest, Some("parent"), sink);
             let message = stderr(&warning);
             assert_eq!(
                 warning.status.code(),
                 Some(0),
-                "{verb}, failing stderr={fail_stderr}: {message}"
+                "{verb}, stderr={sink_name}: {message}"
             );
-            if !fail_stderr {
+            if index == 0 {
                 assert!(
                     message.contains("warning:")
                         && message.contains("durability")
@@ -137,4 +174,39 @@ fn failed_precommit_flush_rolls_back_but_failed_parent_flush_is_a_successful_war
             assert_eq!(parent.read_dir().unwrap().count(), expected_count);
         }
     }
+}
+
+fn check_core_publication(work: &Path) {
+    let parent = std::path::PathBuf::from(std::env::var_os("VAELCRYPT_TEST_SYNC_PARENT").unwrap());
+    let identity = Identity::read(File::open(work.join("identity")).unwrap(), NoCallbacks).unwrap();
+    let recipient =
+        vaelcrypt_core::identity_recipients(File::open(work.join("identity")).unwrap()).unwrap();
+    let input = [work.join("tree/nested/file.txt")];
+    let delivery = || ZipPasswordDelivery::Recipients(&recipient);
+    let restore = parent.join("core-restored");
+    let zip = parent.join("core-zip");
+    let legacy_zip = parent.join("legacy-zip");
+    let extraction = extract_archive(
+        File::open(work.join("tree.age")).unwrap(),
+        &restore,
+        Credentials::Identities(&identity),
+    );
+    assert_eq!(extraction.unwrap(), Publication::DurabilityUnconfirmed);
+    assert_eq!(
+        fs::read(restore.join("tree/nested/file.txt")).unwrap(),
+        fs::read(&input[0]).unwrap()
+    );
+    assert_eq!(
+        create_encrypted_zip_report(&input, &zip, delivery()).unwrap(),
+        Publication::DurabilityUnconfirmed
+    );
+    assert!(matches!(
+        create_encrypted_zip(&input, &legacy_zip, delivery()),
+        Err(Error::ZipPublishedNotSynced)
+    ));
+    for destination in [zip, legacy_zip] {
+        assert!(destination.join("archive.zip").is_file());
+        assert!(destination.join("password.age").is_file());
+    }
+    assert_eq!(parent.read_dir().unwrap().count(), 3);
 }

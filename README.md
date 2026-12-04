@@ -155,6 +155,11 @@ and staging directories are synced before publication, and the parent afterward;
 this is not a power-loss guarantee. A parent-sync failure does not undo the
 rename. The CLI exits successfully and warns on stderr when it can; Rune marks
 the output saved with a warning. Verify the requested output; **do not retry**.
+Rust callers of `extract_archive` and `extract_archive_with_progress` now get
+`Result<Publication>` instead of `Result<()>`. Match `Publication::Synced` or
+`Publication::DurabilityUnconfirmed`; both committed, and only `Err` means
+this call did not publish. Code that returned `Result<()>` directly should
+handle or forward the durability status rather than discard it.
 Forced exit, a crash, or a
 cleanup error can leave an owner-only `.vaelcrypt-stage-*` directory containing
 plaintext. Check the extraction parent after an interruption. Remove leftover
@@ -239,6 +244,10 @@ name with a portable UTF-8 leaf. Staging uses `0700`/`0600` permissions
 interruption, private `.vaelcrypt-stage-*` staging with visible ZIP metadata
 may remain. A post-publication sync warning means both recipient-delivery
 files were published together. Verify the requested output; **do not retry**.
+Rust callers can use `create_encrypted_zip_report` or
+`create_encrypted_zip_report_with_progress` for the same `Result<Publication>`
+contract as extraction. The older ZIP functions retain
+`Error::ZipPublishedNotSynced` for compatibility; it still means committed.
 
 Verified with 7-Zip 26.03 on Linux: regular and empty members, wrong-password
 and damaged-tag rejection, and a compressible ZIP64 member of 4,294,967,419

@@ -1,12 +1,12 @@
 use std::path::Path;
 use vaelcrypt_core::{
-    ARCHIVE_OUTPUT_AVAILABLE, Error, Result, ZipPasswordDelivery,
-    create_encrypted_zip_with_progress,
+    ARCHIVE_OUTPUT_AVAILABLE, Error, Publication, Result, ZipPasswordDelivery,
+    create_encrypted_zip_report_with_progress,
 };
 
 use super::{Args, encryption_recipients, output_path, terminal_progress};
 
-pub(super) fn run(args: &Args) -> Result<()> {
+pub(super) fn run(args: &Args) -> Result<Publication> {
     if !args.cmd_create {
         return Err(Error::ZipExtractionDisabled);
     }
@@ -19,7 +19,7 @@ pub(super) fn run(args: &Args) -> Result<()> {
     }
     let recipients = encryption_recipients(args)?;
     terminal_progress::track(|progress| {
-        create_encrypted_zip_with_progress(
+        create_encrypted_zip_report_with_progress(
             &args.arg_file,
             &output,
             ZipPasswordDelivery::Recipients(&recipients),
@@ -29,7 +29,7 @@ pub(super) fn run(args: &Args) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn show_password(inputs: &[std::path::PathBuf], output: &Path) -> Result<()> {
+fn show_password(inputs: &[std::path::PathBuf], output: &Path) -> Result<Publication> {
     use std::{
         fs::OpenOptions,
         io::{self, Write},
@@ -46,7 +46,7 @@ fn show_password(inputs: &[std::path::PathBuf], output: &Path) -> Result<()> {
         return Err(Error::ZipPasswordHandoff);
     }
     terminal_progress::track(|progress| {
-        create_encrypted_zip_with_progress(
+        create_encrypted_zip_report_with_progress(
             inputs,
             output,
             ZipPasswordDelivery::PlaintextHandoff(&mut |password| {
@@ -71,6 +71,6 @@ fn show_password(inputs: &[std::path::PathBuf], output: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn show_password(_: &[std::path::PathBuf], _: &Path) -> Result<()> {
+fn show_password(_: &[std::path::PathBuf], _: &Path) -> Result<Publication> {
     Err(Error::ZipUnsupported)
 }

@@ -85,7 +85,7 @@ pub(crate) enum Phase {
 pub(crate) struct Entry {
     pub(crate) id: u64,
     pub(crate) source: PathBuf,
-    pub(crate) result: Option<Result<(), adapter::Failure>>,
+    pub(crate) result: Option<Result<adapter::Completion, adapter::Failure>>,
     pub(crate) destination_override: Option<PathBuf>,
     pub(crate) saved_to: Option<PathBuf>,
 }
@@ -212,8 +212,7 @@ impl State {
         self.queue.iter().any(|entry| {
             matches!(
                 entry.result,
-                Some(Err(adapter::Failure::ArchivePublishedNotSynced
-                    | adapter::Failure::ZipPublishedNotSynced))
+                Some(Ok(adapter::Completion::DurabilityUnconfirmed))
             )
         })
     }
@@ -709,7 +708,7 @@ impl State {
                             adapter::run(job, notify)
                         }
                     };
-                    let published = is_published(result);
+                    let published = result.is_ok();
                     saved += usize::from(published);
                     failed += usize::from(!published);
                     handle.update(move |s, _| s.record_result(indices, destination, result));
@@ -734,7 +733,7 @@ impl State {
         &mut self,
         indices: Vec<usize>,
         destination: PathBuf,
-        result: Result<(), adapter::Failure>,
+        result: Result<adapter::Completion, adapter::Failure>,
     ) {
         if matches!(result, Err(adapter::Failure::ArchiveCleanup(_))) {
             let parent = destination
@@ -747,7 +746,7 @@ impl State {
         }
         for index in indices {
             let entry = &mut self.queue[index];
-            if is_published(result) {
+            if result.is_ok() {
                 entry.saved_to = Some(destination.clone());
             }
             entry.result = Some(result);
@@ -885,15 +884,6 @@ impl State {
             Phase::Idle
         };
     }
-}
-
-fn is_published(result: Result<(), adapter::Failure>) -> bool {
-    matches!(
-        result,
-        Ok(())
-            | Err(adapter::Failure::ZipPublishedNotSynced
-                | adapter::Failure::ArchivePublishedNotSynced)
-    )
 }
 
 fn dialog(title: &str) -> FileDialogOptions {

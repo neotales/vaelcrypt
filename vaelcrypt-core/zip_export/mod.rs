@@ -1,6 +1,6 @@
 //! Creation-only WinZip AES interoperability, independent of the native archive.
 
-use crate::{ProgressEvent, Recipient, Result};
+use crate::{Error, ProgressEvent, Publication, Recipient, Result};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -26,16 +26,9 @@ pub enum ZipPasswordDelivery<'a> {
     PlaintextHandoff(&'a mut dyn FnMut(&str) -> io::Result<()>),
 }
 
-/// Stream 1–1024 explicit regular files into a flat AES-256 AE-2 ZIP. Names must be
-/// distinct portable ASCII basenames (case insensitive, at most 100 bytes); symlinks are
-/// refused. Output is a new directory containing `archive.zip` and, in recipient mode,
-/// `password.age`. Publication never overwrites. `Error::ZipPublishedNotSynced` means
-/// both the completed ZIP and its selected delivery artifacts were already published;
-/// verify the requested destination and do not retry.
-///
-/// Use stable trusted inputs and a private parent under verified local ancestry.
-/// A crash or cleanup failure can leave a private staging directory. The ZIP exposes metadata, and
-/// the archive itself does not authenticate that metadata. No extraction is provided.
+/// Legacy form of [`create_encrypted_zip_report`]. For compatibility, maps
+/// [`Publication::DurabilityUnconfirmed`] to [`Error::ZipPublishedNotSynced`].
+/// That error means the output was already committed; do not retry.
 pub fn create_encrypted_zip(
     inputs: &[PathBuf],
     destination: &Path,
@@ -44,16 +37,70 @@ pub fn create_encrypted_zip(
     create_encrypted_zip_with_progress(inputs, destination, delivery, None)
 }
 
-/// Like [`create_encrypted_zip`], optionally reporting phases and cumulative
-/// member bytes read. The synchronous observer never receives the password.
-/// Disabled backends and non-Linux plaintext delivery are rejected before
-/// validation, progress, or delivery callbacks.
+/// Like [`create_encrypted_zip`], with the observer of
+/// [`create_encrypted_zip_report_with_progress`] and the same legacy error mapping.
 pub fn create_encrypted_zip_with_progress(
     inputs: &[PathBuf],
     destination: &Path,
     delivery: ZipPasswordDelivery<'_>,
     observer: Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Result<()> {
+    match create_encrypted_zip_report_with_progress(inputs, destination, delivery, observer)? {
+        Publication::Synced => Ok(()),
+        Publication::DurabilityUnconfirmed => Err(Error::ZipPublishedNotSynced),
+    }
+}
+
+/// Stream 1–1024 explicit regular files into a flat AES-256 AE-2 ZIP. Accepts
+/// distinct portable ASCII basenames (case insensitive, at most 100 bytes);
+/// symlinks are refused. Publishes a new directory containing `archive.zip`
+/// and, in recipient mode, `password.age`, without replacing an existing path.
+///
+/// Use stable trusted inputs and a private parent under verified local ancestry.
+/// Both [`Publication`] states are committed; if durability is unconfirmed,
+/// verify the requested output and do not retry. An error means this call did
+/// not publish. [`Error::ArchiveCleanup`] means private staging may remain;
+/// check the original output parent after the job ends. A crash can also leave
+/// staging. ZIP metadata is visible and not authenticated by the ZIP itself.
+/// No extraction is provided.
+///
+/// ```
+/// use std::{path::{Path, PathBuf}, io::Write};
+/// use vaelcrypt_core::{Error, Publication, Recipient, ZipPasswordDelivery, create_encrypted_zip_report};
+///
+/// fn export(inputs: &[PathBuf], output: &Path, recipients: &[Recipient]) -> vaelcrypt_core::Result<()> {
+///     match create_encrypted_zip_report(inputs, output, ZipPasswordDelivery::Recipients(recipients)) {
+///         Ok(Publication::Synced) => Ok(()),
+///         Ok(Publication::DurabilityUnconfirmed) => {
+///             let _ = writeln!(std::io::stderr().lock(), "ZIP bundle published. Verify it; do not retry.");
+///             Ok(())
+///         }
+///         Err(error @ Error::ArchiveCleanup { .. }) => {
+///             // Report possible private residue at the original output parent.
+///             Err(error)
+///         }
+///         Err(error) => Err(error), // This call did not publish.
+///     }
+/// }
+/// ```
+pub fn create_encrypted_zip_report(
+    inputs: &[PathBuf],
+    destination: &Path,
+    delivery: ZipPasswordDelivery<'_>,
+) -> Result<Publication> {
+    create_encrypted_zip_report_with_progress(inputs, destination, delivery, None)
+}
+
+/// Like [`create_encrypted_zip_report`], optionally reporting phases and
+/// cumulative member bytes read. The synchronous observer never receives the
+/// password. Disabled backends and non-Linux plaintext delivery are refused
+/// before validation, progress, or delivery callbacks.
+pub fn create_encrypted_zip_report_with_progress(
+    inputs: &[PathBuf],
+    destination: &Path,
+    delivery: ZipPasswordDelivery<'_>,
+    observer: Option<&mut dyn FnMut(ProgressEvent)>,
+) -> Result<Publication> {
     #[cfg(any(
         target_os = "linux",
         all(

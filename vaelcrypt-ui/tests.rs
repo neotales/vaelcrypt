@@ -1,5 +1,5 @@
 use crate::{
-    adapter::{Failure, Progress},
+    adapter::{Completion, Failure, Progress},
     model::{Mode, Phase, State},
     view::render,
 };
@@ -494,7 +494,7 @@ fn cleanup_warning_keeps_original_parent_after_retarget_and_success_until_acknow
     assert_eq!(rt.state.destination(&rt.state.queue[0]), retry);
     assert_warning(&rt);
 
-    rt.update(|s, _| s.record_result(vec![0], retry, Ok(())));
+    rt.update(|s, _| s.record_result(vec![0], retry, Ok(Completion::Saved)));
     rt.frame(0.02);
     assert_eq!(rt.state.pending(), 0);
     assert_warning(&rt);
@@ -570,14 +570,12 @@ fn published_with_unknown_durability_is_saved_not_retryable_in_the_queue() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("archive.tar.zst.age");
     fs::write(&input, b"synthetic fixture").unwrap();
-    for failure in [
-        Failure::ArchivePublishedNotSynced,
-        Failure::ZipPublishedNotSynced,
-    ] {
+    for zip_export in [false, true] {
         let destination = temp.path().join("published");
         let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
         rt.update(|s, tx| {
             s.add_sources(std::slice::from_ref(&input));
+            s.zip_export = zip_export;
             s.phase = Phase::Working {
                 index: 0,
                 position: 1,
@@ -585,7 +583,11 @@ fn published_with_unknown_durability_is_saved_not_retryable_in_the_queue() {
                 progress: Progress::Saving,
             };
             assert_eq!(s.request_close(tx), CloseResponse::Defer);
-            s.record_result(vec![0], destination.clone(), Err(failure));
+            s.record_result(
+                vec![0],
+                destination.clone(),
+                Ok(Completion::DurabilityUnconfirmed),
+            );
             s.finish_batch(1, 0, tx);
         });
         rt.frame(0.02);
@@ -671,11 +673,11 @@ fn native_desktop_tree_worker_publishes_both_kinds_of_directory() {
     let bundle = dir.path().join("bundle");
     let zip = adapter::pack_zip(inputs, &bundle, mode, |_| {});
     if cfg!(windows) {
-        assert_eq!(extraction, Err(Failure::ArchivePublishedNotSynced));
-        assert_eq!(zip, Err(Failure::ZipPublishedNotSynced));
+        assert_eq!(extraction, Ok(Completion::DurabilityUnconfirmed));
+        assert_eq!(zip, Ok(Completion::DurabilityUnconfirmed));
     } else {
-        extraction.unwrap();
-        zip.unwrap();
+        assert_eq!(extraction, Ok(Completion::Saved));
+        assert_eq!(zip, Ok(Completion::Saved));
     }
     assert_eq!(fs::read(restored.join("file.txt")).unwrap(), bytes);
     assert!(bundle.join("archive.zip").is_file() && bundle.join("password.age").is_file());

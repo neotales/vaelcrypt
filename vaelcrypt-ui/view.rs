@@ -1,7 +1,7 @@
 //! The Rune view, using the active desktop palette.
 
 use crate::{
-    adapter::Progress,
+    adapter::{Completion, Progress},
     appearance::Palette,
     model::{Credential, Mode, Phase, SenderStatus, State, display_name},
 };
@@ -752,7 +752,11 @@ fn queue(s: &State, p: &Palette) -> El {
             let (detail, color) = match &entry.result {
                 _ if working => ("Working…", p.accent),
                 None => ("Queued", p.quiet),
-                Some(Ok(())) => ("Saved", p.accent),
+                Some(Ok(Completion::Saved)) => ("Saved", p.accent),
+                Some(Ok(Completion::DurabilityUnconfirmed)) => (
+                    "Published, but durability is unconfirmed. Verify the shown output; do not retry.",
+                    p.warning,
+                ),
                 Some(Err(error)) => (error.message(), p.warning),
             };
             let remove = button_node(p, format!("remove-{id}"), "Remove", false, enabled)

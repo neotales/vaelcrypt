@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::error::ArchiveError;
-use crate::{Credentials, Error, ProgressEvent, platform_tree, progress::Progress};
+use crate::{Credentials, Error, ProgressEvent, Publication, platform_tree, progress::Progress};
 
 #[path = "parser.rs"]
 mod parser;
@@ -17,7 +17,7 @@ pub(super) fn checked(
     destination: &Path,
     mode: Credentials<'_>,
     progress: &mut Progress<'_>,
-) -> crate::Result<()> {
+) -> crate::Result<Publication> {
     static EXTRACTION: Mutex<()> = Mutex::new(());
     let _slot = match EXTRACTION.try_lock() {
         Ok(slot) => slot,
@@ -57,8 +57,8 @@ pub(super) fn checked(
                     Ok(())
                 }
             })
-            .map_err(extract_error)?;
-        Ok(())
+            .map(|(_, publication)| publication)
+            .map_err(extract_error)
     });
     if budget.exceeded {
         let limit = Error::ArchiveLimit("ciphertext byte budget or extraction deadline exceeded");
@@ -67,7 +67,9 @@ pub(super) fn checked(
                 primary: Box::new(limit),
                 cleanup,
             }),
-            _ => Err(limit),
+            Err(_) => Err(limit),
+            // Once committed, never replace success with a precommit error.
+            Ok(publication) => Ok(publication),
         }
     } else {
         result
@@ -162,7 +164,7 @@ impl Destination {
         options: &ExtractOptions,
         progress: &mut Progress<'_>,
         check_deadline: impl Fn() -> Result<(), ArchiveError>,
-    ) -> Result<ExtractSummary, ArchiveError> {
+    ) -> Result<(ExtractSummary, Publication), ArchiveError> {
         check_deadline()?;
         self.0.transaction(
             |stage| {
@@ -171,7 +173,6 @@ impl Destination {
                 Ok(summary)
             },
             &check_deadline,
-            Error::ArchivePublishedNotSynced,
             |primary, cleanup| ArchiveError::Cleanup {
                 primary: Box::new(primary),
                 cleanup,
@@ -236,10 +237,11 @@ pub(super) fn extract<R: Read>(
     options: &ExtractOptions,
     check_deadline: impl Fn() -> Result<(), ArchiveError>,
 ) -> Result<ExtractSummary, ArchiveError> {
-    Destination::open(dest)?.extract(
+    let (summary, _) = Destination::open(dest)?.extract(
         reader,
         options,
         &mut crate::progress::Progress::new(None),
         check_deadline,
-    )
+    )?;
+    Ok(summary)
 }

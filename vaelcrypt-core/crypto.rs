@@ -405,12 +405,12 @@ pub fn decrypt_with_progress(
     })
 }
 
-pub(crate) fn with_decrypted(
+pub(crate) fn with_decrypted<T>(
     mut input: impl Read,
     mode: Credentials<'_>,
     progress: &mut Progress<'_>,
-    consume: impl FnOnce(&mut dyn Read, &mut Progress<'_>) -> Result<()>,
-) -> Result<()> {
+    consume: impl FnOnce(&mut dyn Read, &mut Progress<'_>) -> Result<T>,
+) -> Result<T> {
     const MARKER: &[u8; 34] = b"-----BEGIN AGE ENCRYPTED FILE-----";
     let mut prefix = [0; MARKER.len()];
     input.read_exact(&mut prefix)?;

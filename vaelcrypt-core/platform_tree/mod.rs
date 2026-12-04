@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::{Error, Result, native_archive::path::check_component};
+use crate::{Error, Publication, Result, native_archive::path::check_component};
 
 #[cfg(unix)]
 #[path = "unix.rs"]
@@ -88,9 +88,8 @@ impl Destination {
         self,
         write: impl FnOnce(&mut Stage) -> std::result::Result<T, E>,
         before_publish: impl FnOnce() -> std::result::Result<(), E>,
-        not_synced: Error,
         cleanup_failed: impl FnOnce(E, io::Error) -> E,
-    ) -> std::result::Result<T, E> {
+    ) -> std::result::Result<(T, Publication), E> {
         let (root, stage_name) = self.reserve_stage()?;
         let mut stage = Stage {
             destination: self,
@@ -125,10 +124,12 @@ impl Destination {
             // The no-replace rename committed. Even a failed parent sync must
             // not roll it back, retry it, or touch the now-vacant stage name.
             stage.active = false;
-            if os::sync_published_parent(stage.destination.parent()).is_err() {
-                return Err(not_synced.into());
-            }
-            Ok(result)
+            let publication = if os::sync_published_parent(stage.destination.parent()).is_ok() {
+                Publication::Synced
+            } else {
+                Publication::DurabilityUnconfirmed
+            };
+            Ok((result, publication))
         })();
         attempt.map_err(|primary| {
             if stage.active

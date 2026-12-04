@@ -16,9 +16,9 @@ use std::{
 use age::secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use vaelcrypt_core::{
-    Credentials, Encryption, Error, Identity, NoCallbacks, ProgressEvent, Recipient,
-    ZipPasswordDelivery, create_encrypted_zip_with_progress, decrypt, encrypt,
-    extract_archive_with_progress,
+    Credentials, Encryption, Error, Identity, NoCallbacks, ProgressEvent, Publication, Recipient,
+    ZipPasswordDelivery, create_encrypted_zip_report, create_encrypted_zip_report_with_progress,
+    decrypt, encrypt, extract_archive_with_progress,
 };
 use zeroize::Zeroizing;
 
@@ -79,14 +79,13 @@ fn archive(recipient: &Recipient, paths: &[(&str, tar::EntryType, &[u8])]) -> Ve
     )
 }
 
-fn assert_published(result: vaelcrypt_core::Result<()>, windows: fn(Error) -> bool) {
-    if cfg!(windows) {
-        assert!(windows(
-            result.expect_err("NTFS parent durability is unconfirmed")
-        ));
+fn assert_published(result: vaelcrypt_core::Result<Publication>) {
+    let expected = if cfg!(windows) {
+        Publication::DurabilityUnconfirmed
     } else {
-        result.unwrap();
-    }
+        Publication::Synced
+    };
+    assert_eq!(result.unwrap(), expected);
 }
 
 #[test]
@@ -164,9 +163,7 @@ fn authenticated_archive_transactions_are_no_clobber_and_leave_no_partial_tree()
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     fs::remove_dir_all(&dest).unwrap();
 
-    assert_published(extract(&sealed, None), |e| {
-        matches!(e, Error::ArchivePublishedNotSynced)
-    });
+    assert_published(extract(&sealed, None));
     assert_eq!(fs::read(dest.join("root/Café.txt")).unwrap(), b"payload");
     assert!(dest.join("root/empty").is_dir());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -216,7 +213,7 @@ fn zip_pair_commit_and_late_collision_have_no_partial_output() {
         }
     };
     let (recipient, keys) = keys();
-    let result = create_encrypted_zip_with_progress(
+    let result = create_encrypted_zip_report_with_progress(
         &inputs,
         &destination,
         ZipPasswordDelivery::Recipients(std::slice::from_ref(&recipient)),
@@ -227,14 +224,11 @@ fn zip_pair_commit_and_late_collision_have_no_partial_output() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     fs::remove_file(&destination).unwrap();
 
-    assert_published(
-        vaelcrypt_core::create_encrypted_zip(
-            &inputs,
-            &destination,
-            ZipPasswordDelivery::Recipients(&[recipient]),
-        ),
-        |e| matches!(e, Error::ZipPublishedNotSynced),
-    );
+    assert_published(create_encrypted_zip_report(
+        &inputs,
+        &destination,
+        ZipPasswordDelivery::Recipients(&[recipient]),
+    ));
     assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     let zip = destination.join("archive.zip");
@@ -323,7 +317,7 @@ fn inherited_allow_acl_and_linked_directory_are_refused() {
 fn native_opt_in_still_refuses_plaintext_zip_delivery_before_work() {
     let dir = fixture();
     assert!(matches!(
-        create_encrypted_zip_with_progress(
+        create_encrypted_zip_report_with_progress(
             &["source.txt".into()],
             &dir.path().join("out"),
             ZipPasswordDelivery::PlaintextHandoff(&mut |_| panic!("unexpected password handoff")),
