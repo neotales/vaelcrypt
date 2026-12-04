@@ -138,7 +138,7 @@ member names are rejected. The existing `bundle` command still creates flat
 bundles; `decrypt` still outputs a file, not a tree. `extract` does not accept
 ASCII-armored, raw TAR, or ZIP input.
 
-Extraction is Linux-only. The new directory must not already exist. Its
+Extraction is enabled by default on Linux. The new directory must not already exist. Its
 existing parent must be owned by your effective user, with no group/other
 access (`0700` recommended). Every ancestor from `/` must be owned by root or
 your user, not writable by group/other, and not symlinked. `/tmp` and writable
@@ -150,13 +150,18 @@ defend against the same user, administrators, or an untrusted mount namespace.
 Files (`0600`) and directories (`0700`) are staged privately on disk. Nothing
 is published at the requested path until the archive and age stream finish
 validation. Age protects integrity and confidentiality, not sender identity.
-Publication is atomic but not crash-durable. Forced exit, a crash, or a
+Publication is atomic and does not replace existing output. On Linux the files
+and staging directories are synced before publication, and the parent afterward;
+this is not a power-loss guarantee. A parent-sync failure does not undo the
+rename. The CLI exits successfully with a warning and Rune marks the output
+saved with a warning. Verify the requested output; **do not retry**.
+Forced exit, a crash, or a
 cleanup error can leave an owner-only `.vaelcrypt-stage-*` directory containing
 plaintext. Check the extraction parent after an interruption. Remove leftover
 staging only after verifying no extraction is running. This is not a
 disk-encryption or secure-deletion guarantee.
 
-If Rune reports a cleanup failure, check the **original extraction parent**
+If Rune reports a cleanup failure, check the **original output parent**
 listed in the warning, even if you changed the output and a retry succeeded.
 For the rest of the app session, the warning stays visible across desktop
 pages until you acknowledge that location.
@@ -169,18 +174,20 @@ cooperative deadline; blocked reads, filesystem calls, and credential unlock
 cannot be interrupted by that deadline. This is an interactive local tool,
 not a service for unattended or concurrently submitted archives.
 
-### Encrypted ZIP export (Linux)
+### Encrypted ZIP export
 
 Use ZIP export only when the recipient needs a ZIP reader. Otherwise prefer
 native age archives, which also hide archive metadata. ZIP export is
 creation-only. Vaelcrypt does not open or extract encrypted ZIPs; a ZIP
 reader's successful integrity check does not make an untrusted archive safe.
 
-In a trusted working directory, with your recipient’s verified public key:
+On Linux, in a trusted working directory, with your recipient’s verified
+public key:
 
 ```sh
-vcrypt zip create --to "$RECIPIENT" -o delivery report.txt summary.txt
-ls delivery
+mkdir -m 700 export
+vcrypt zip create --to "$RECIPIENT" -o export/delivery report.txt summary.txt
+ls export/delivery
 # archive.zip  password.age
 ```
 
@@ -223,13 +230,15 @@ case-insensitive portable ASCII basenames up to 100 bytes. It does not take
 folders, symlinks, special files, or stdin. Use stable trusted inputs and
 trusted destination ancestors. ZIP export does not confine input paths to a
 root, snapshot contents, or impose a total byte, disk, or time budget. Use
-a trusted local filesystem with `openat2`, `renameat2(RENAME_NOREPLACE)`, and
-procfs. The destination parent must exist, be owned by the effective user,
-and not be group/other writable. Staging uses `0700`/`0600` permissions (the
-umask must permit `0700`), and publication never overwrites. After an
-interruption, private `.vaelcrypt-zip-*` staging with visible ZIP metadata
-may remain. If the app reports that publication succeeded but syncing failed,
-check the destination rather than retrying blindly.
+a trusted local filesystem. On Linux, ZIP inputs require `openat2` and
+procfs; outputs use the same owner-only parent, stable ancestry, filesystem
+allowlist, and exclusive rename as extraction. A `0755` parent and a
+private parent under `/tmp` are no longer accepted. Choose a new directory
+name with a portable UTF-8 leaf. Staging uses `0700`/`0600` permissions
+(the umask must permit `0700`), and publication never overwrites. After an
+interruption, private `.vaelcrypt-stage-*` staging with visible ZIP metadata
+may remain. A post-publication sync warning means both recipient-delivery
+files were published together. Verify the requested output; **do not retry**.
 
 Verified with 7-Zip 26.03 on Linux: regular and empty members, wrong-password
 and damaged-tag rejection, and a compressible ZIP64 member of 4,294,967,419
@@ -562,8 +571,45 @@ that a compatible metadata open can defer deletion of only the staging
 link. Record the OS versions and filesystem configurations tested.
 Cross-compilation and Linux smoke tests do not satisfy the native gate.
 
+### Experimental native extraction and ZIP export
+
+On macOS and Windows, build the CLI and Rune desktop with
+`--features experimental-archive-output` to test extraction and
+recipient-only ZIP export. This flag is off by default and does not enable
+private-file output or key generation. ZIP plaintext handoff remains
+Linux-only.
+
+Use an unsynchronized test fixture on local APFS with ownership enabled or
+fixed local NTFS, with stable, trusted ancestors and an owner-private parent.
+Symlinks, junctions and unsafe ACLs are refused; even ordinary system-volume
+paths may be ineligible. The output leaf must start with an ASCII letter or
+digit. A stopped operation can leave a private staging directory with a short
+name alongside the requested output, containing extracted plaintext or ZIP
+metadata. Windows reports directory durability as unconfirmed after every
+successful publication; verify the requested output without retrying.
+
+Before enabling the feature by default, run the default-off and opt-in tests
+on both case modes of APFS and on fixed local NTFS, and test actual CLI/UI
+round trips. Verify no-clobber, cleanup and post-publication behavior through
+native sharing contention, namespace aliases, filesystem errors, and process
+termination. Use two ordinary accounts to verify access to ancestry, stage
+and published tree. Test cross-host artifact exchange. Cross-linking is not
+native acceptance or a power-loss guarantee.
+
+```sh
+cargo test --locked -p vaelcrypt-core --test portable_opt_out
+cargo test --locked -p vaelcrypt --test native_tree
+cargo test --locked -p vaelcrypt-ui default_desktop_tree_adapter
+# Set VAELCRYPT_TEST_PRIVATE_ROOT to the disposable fixture and ensure 7z is on PATH.
+cargo test --locked -p vaelcrypt-core --features experimental-archive-output --test portable_tree --test portable_opt_out
+cargo test --locked -p vaelcrypt --features experimental-archive-output --test native_tree
+cargo test --locked -p vaelcrypt-ui --features experimental-archive-output native_desktop_tree_worker
+```
+
+### Linux verification
+
 Linux workspace tests use `age`, `age-keygen`, `ssh-keygen`, GNU `tar`, `zstd`,
-`7z`, and util-linux `setsid`.
+`7z`, and util-linux `setsid`. The GNU/Linux sync fault test needs `cc`.
 Archive and vault tests need a home directory with safe ancestors as described
 above. The headless smoke test also needs Python 3 with the standard `sqlite3`
 module and a working headless GPU backend (a software Vulkan device is sufficient).
