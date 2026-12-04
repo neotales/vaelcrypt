@@ -1611,7 +1611,7 @@ mod tests {
     #[test]
     fn regular_file_blocking_default_does_not_block_separate_ciphertext_output() {
         use crate::adapter::{self, Completion, Failure, Job, Operation, OutputPolicy};
-        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::PermissionsExt;
         let home = directories::BaseDirs::new().unwrap();
         let fixture = tempfile::tempdir_in(home.home_dir()).unwrap();
         let blocker = fixture.path().join("blocked");
@@ -1655,12 +1655,14 @@ mod tests {
             )
         };
         fs::create_dir(&parent).unwrap();
+        // Set the test mode after creation so the umask cannot hide group/other access.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             run(&parent, "file.age"),
             Err(Failure::CiphertextDestination)
         );
-        fs::remove_dir(&parent).unwrap();
-        fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        assert!(!parent.join("file.age").exists());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             run(&parent, "bad:name.age"),
             Err(Failure::CiphertextDestination)
