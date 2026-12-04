@@ -10,6 +10,7 @@ use crate::remote::valid_slug;
 use crate::{Error, FetchedKeys, Recipient, RemoteSource, Result};
 
 const APPLICATION_ID: i64 = 0x5643_5259;
+const KEYBOOK_VERSION: i64 = 2;
 const MAX_GROUP_DEPTH: usize = 32;
 const MAX_RESOLUTION_STEPS: usize = 8192;
 
@@ -32,6 +33,36 @@ pub enum Member {
     Key(Recipient),
     /// A nested group by name.
     Group(String),
+}
+
+/// One distinct key and the top-level selections through which it was found.
+pub struct ResolvedRecipient {
+    /// The canonical recipient to review and use for encryption.
+    pub recipient: Recipient,
+    /// Zero-based indices into the input to [`Keybook::resolve_with_sources`],
+    /// in input order. A selection is listed once even if several nested paths
+    /// lead from it to the same key.
+    pub source_indices: Vec<usize>,
+}
+
+/// An inspected group's direct members and a revision used for checked writes.
+#[derive(Clone)]
+pub struct GroupInspection {
+    name: String,
+    revision: [u8; 16],
+    members: Vec<Member>,
+}
+
+impl GroupInspection {
+    /// The exact group name that was inspected.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Direct members, in the order used by checked membership removal.
+    pub fn members(&self) -> &[Member] {
+        &self.members
+    }
 }
 
 /// A frozen, untrusted proposal for a first import or pin refresh.
@@ -99,7 +130,7 @@ impl Keybook {
         let app_id: i64 = transaction.pragma_query_value(None, "application_id", |v| v.get(0))?;
         let version: i64 = transaction.pragma_query_value(None, "user_version", |v| v.get(0))?;
         match (app_id, version) {
-            (APPLICATION_ID, 1) => {}
+            (APPLICATION_ID, 1 | KEYBOOK_VERSION) => {}
             (0, 0) => {
                 let objects: i64 =
                     transaction
@@ -125,9 +156,26 @@ impl Keybook {
                      ) STRICT;",
                 )?;
                 transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-                transaction.pragma_update(None, "user_version", 1)?;
             }
             _ => return Err(Error::Schema),
+        }
+        if version < KEYBOOK_VERSION {
+            // Renew both ends of a nested group edge so deletion reviews also
+            // refuse changes to incoming references, not just direct members.
+            transaction.execute_batch(
+                "ALTER TABLE groups ADD COLUMN revision BLOB NOT NULL DEFAULT X''
+                    CHECK(length(revision) IN (0, 16));
+                 UPDATE groups SET revision = randomblob(16);
+                 CREATE TRIGGER members_insert_revision AFTER INSERT ON members BEGIN
+                     UPDATE groups SET revision = randomblob(16)
+                         WHERE name = NEW.parent OR (NEW.kind = 'group' AND name = NEW.value);
+                 END;
+                 CREATE TRIGGER members_delete_revision AFTER DELETE ON members BEGIN
+                     UPDATE groups SET revision = randomblob(16)
+                         WHERE name = OLD.parent OR (OLD.kind = 'group' AND name = OLD.value);
+                 END;",
+            )?;
+            transaction.pragma_update(None, "user_version", KEYBOOK_VERSION)?;
         }
         transaction.commit()?;
         Ok(Self {
@@ -139,7 +187,7 @@ impl Keybook {
     /// Pins one manually supplied recipient under a new local name.
     /// Repeating the call fails with [`Error::AlreadyExists`]; nothing is overwritten.
     pub fn add_local(&mut self, name: &str, key: &Recipient) -> Result<()> {
-        check_contact_name(name)?;
+        Self::validate_local_name(name)?;
         let transaction = self
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -147,6 +195,12 @@ impl Keybook {
         insert_pin(&transaction, name, key)?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Checks the name syntax accepted by [`Self::add_local`], including the
+    /// case-insensitive reserved `age1` prefix. Does not check for duplicates.
+    pub fn validate_local_name(name: &str) -> Result<()> {
+        check_contact_name(name)
     }
 
     /// Lists contacts by name. `search` is an optional literal substring of a name,
@@ -266,9 +320,10 @@ impl Keybook {
     /// Creates an empty group. Repeating the call fails without modifying it.
     pub fn create_group(&mut self, name: &str) -> Result<()> {
         check_name(name)?;
-        let inserted = self
-            .database
-            .execute("INSERT OR IGNORE INTO groups VALUES (?1)", [name])?;
+        let inserted = self.database.execute(
+            "INSERT OR IGNORE INTO groups (name, revision) VALUES (?1, randomblob(16))",
+            [name],
+        )?;
         if inserted == 0 {
             Err(Error::AlreadyExists)
         } else {
@@ -285,11 +340,19 @@ impl Keybook {
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_group(&transaction, name)?;
-        transaction.execute(
-            "DELETE FROM members WHERE parent = ?1 OR (kind = 'group' AND value = ?1)",
-            [name],
-        )?;
-        transaction.execute("DELETE FROM groups WHERE name = ?1", [name])?;
+        delete_group_rows(&transaction, name)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Deletes the inspected group only if its identity and memberships have
+    /// not changed. Otherwise returns [`Error::StaleGroup`] without writing.
+    pub fn delete_inspected_group(&mut self, inspection: &GroupInspection) -> Result<()> {
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_inspection(&transaction, inspection)?;
+        delete_group_rows(&transaction, inspection.name())?;
         transaction.commit()?;
         Ok(())
     }
@@ -316,6 +379,21 @@ impl Keybook {
         let members = group_members(&transaction, name)?;
         transaction.commit()?;
         Ok(members)
+    }
+
+    /// Reads the direct members and a revision for a later checked write.
+    /// This is an offline snapshot, not a lock on the group.
+    pub fn inspect_group(&self, name: &str) -> Result<GroupInspection> {
+        check_name(name)?;
+        let transaction = self.database.unchecked_transaction()?;
+        let revision = group_revision(&transaction, name)?.ok_or(Error::NotFound)?;
+        let members = group_members(&transaction, name)?;
+        transaction.commit()?;
+        Ok(GroupInspection {
+            name: name.to_owned(),
+            revision,
+            members,
+        })
     }
 
     /// Adds existing contacts/groups and/or public keys in one transaction.
@@ -372,21 +450,24 @@ impl Keybook {
     /// if no matching direct membership exists, including on repeat calls.
     pub fn remove_member(&mut self, group: &str, member: &Member) -> Result<()> {
         check_name(group)?;
-        let (kind, value) = match member {
-            Member::Contact(name) => ("contact", normalize_contact(name)?),
-            Member::Group(name) => {
-                check_name(name)?;
-                ("group", name.clone())
-            }
-            Member::Key(key) => ("key", key.as_str().to_owned()),
-        };
-        let removed = self.database.execute(
-            "DELETE FROM members WHERE parent = ?1 AND kind = ?2 AND value = ?3",
-            params![group, kind, value],
-        )?;
-        if removed == 0 {
-            return Err(Error::NotFound);
-        }
+        remove_member_row(&self.database, group, member)
+    }
+
+    /// Removes the direct member at `index` in the inspection. An invalid
+    /// index returns [`Error::NotFound`]; a changed or replaced group returns
+    /// [`Error::StaleGroup`]. Neither error writes to the keybook.
+    pub fn remove_inspected_member(
+        &mut self,
+        inspection: &GroupInspection,
+        index: usize,
+    ) -> Result<()> {
+        let member = inspection.members().get(index).ok_or(Error::NotFound)?;
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_inspection(&transaction, inspection)?;
+        remove_member_row(&transaction, inspection.name(), member)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -394,24 +475,57 @@ impl Keybook {
     /// Returns distinct recipients sorted by canonical key. Missing contacts,
     /// empty groups (even nested ones), or overlarge graphs fail closed.
     pub fn resolve(&self, members: &[Member]) -> Result<Vec<Recipient>> {
+        Ok(self
+            .resolve_members(members)?
+            .keys
+            .into_values()
+            .map(|key| key.recipient)
+            .collect())
+    }
+
+    /// Like [`Self::resolve`], but also reports every top-level selection
+    /// that contributes each key. Keys and attribution come from the same
+    /// offline database snapshot; this does not enumerate internal paths.
+    pub fn resolve_with_sources(&self, members: &[Member]) -> Result<Vec<ResolvedRecipient>> {
+        let resolution = self.resolve_members(members)?;
+        Ok(resolution
+            .keys
+            .into_values()
+            .map(|key| ResolvedRecipient {
+                recipient: key.recipient,
+                source_indices: resolution
+                    .selections
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, keys)| (keys & key.bit != 0).then_some(index))
+                    .collect(),
+            })
+            .collect())
+    }
+
+    fn resolve_members(&self, members: &[Member]) -> Result<Resolution> {
         if members.is_empty() {
             return Err(Error::NoKeys);
+        }
+        if members.len() > MAX_RESOLUTION_STEPS {
+            return Err(Error::Limit);
         }
         let transaction = self.database.unchecked_transaction()?;
         let mut resolver = Resolver {
             database: &transaction,
             keys: BTreeMap::new(),
             active_groups: BTreeSet::new(),
-            resolved_groups: BTreeSet::new(),
-            resolved_contacts: BTreeSet::new(),
+            resolved_groups: BTreeMap::new(),
+            resolved_contacts: BTreeMap::new(),
             steps: 0,
         };
+        let mut selections = Vec::with_capacity(members.len());
         for member in members {
-            resolver.visit(member, 0)?;
+            selections.push(resolver.visit(member, 0)?);
         }
-        let keys = resolver.keys.into_values().collect();
+        let keys = resolver.keys;
         transaction.commit()?;
-        Ok(keys)
+        Ok(Resolution { keys, selections })
     }
 }
 
@@ -512,6 +626,51 @@ fn require_group(database: &Connection, name: &str) -> Result<()> {
     }
 }
 
+fn group_revision(database: &Connection, name: &str) -> Result<Option<[u8; 16]>> {
+    Ok(database
+        .query_row(
+            "SELECT revision FROM groups WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn require_inspection(database: &Connection, inspection: &GroupInspection) -> Result<()> {
+    if group_revision(database, inspection.name())? != Some(inspection.revision) {
+        return Err(Error::StaleGroup);
+    }
+    Ok(())
+}
+
+fn delete_group_rows(database: &Connection, name: &str) -> Result<()> {
+    database.execute(
+        "DELETE FROM members WHERE parent = ?1 OR (kind = 'group' AND value = ?1)",
+        [name],
+    )?;
+    database.execute("DELETE FROM groups WHERE name = ?1", [name])?;
+    Ok(())
+}
+
+fn remove_member_row(database: &Connection, group: &str, member: &Member) -> Result<()> {
+    let (kind, value) = match member {
+        Member::Contact(name) => ("contact", normalize_contact(name)?),
+        Member::Group(name) => {
+            check_name(name)?;
+            ("group", name.clone())
+        }
+        Member::Key(key) => ("key", key.as_str().to_owned()),
+    };
+    let removed = database.execute(
+        "DELETE FROM members WHERE parent = ?1 AND kind = ?2 AND value = ?3",
+        params![group, kind, value],
+    )?;
+    if removed == 0 {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
 fn group_members(database: &Connection, name: &str) -> Result<Vec<Member>> {
     require_group(database, name)?;
     let mut statement = database.prepare(
@@ -540,50 +699,76 @@ fn group_members(database: &Connection, name: &str) -> Result<Vec<Member>> {
     Ok(members)
 }
 
+// There is at most one bit per distinct key. Caching sets, rather than paths,
+// bounds traversal and storage even when many groups share the same subgroups.
+type RecipientSet = u128;
+const _: () = assert!(MAX_RECIPIENTS <= RecipientSet::BITS as usize);
+
+struct IndexedRecipient {
+    recipient: Recipient,
+    bit: RecipientSet,
+}
+
+struct Resolution {
+    keys: BTreeMap<String, IndexedRecipient>,
+    selections: Vec<RecipientSet>,
+}
+
 struct Resolver<'a> {
     database: &'a Connection,
-    keys: BTreeMap<String, Recipient>,
+    keys: BTreeMap<String, IndexedRecipient>,
     active_groups: BTreeSet<String>,
-    resolved_groups: BTreeSet<String>,
-    resolved_contacts: BTreeSet<String>,
+    resolved_groups: BTreeMap<String, RecipientSet>,
+    resolved_contacts: BTreeMap<String, RecipientSet>,
     steps: usize,
 }
 
 impl Resolver<'_> {
-    fn insert(&mut self, key: &Recipient) -> Result<()> {
-        self.keys
-            .entry(key.as_str().to_owned())
-            .or_insert_with(|| key.clone());
-        if self.keys.len() > MAX_RECIPIENTS {
+    fn insert(&mut self, key: &Recipient) -> Result<RecipientSet> {
+        if let Some(indexed) = self.keys.get(key.as_str()) {
+            return Ok(indexed.bit);
+        }
+        if self.keys.len() == MAX_RECIPIENTS {
             return Err(Error::Limit);
         }
-        Ok(())
+        let bit = 1 << self.keys.len();
+        self.keys.insert(
+            key.as_str().to_owned(),
+            IndexedRecipient {
+                recipient: key.clone(),
+                bit,
+            },
+        );
+        Ok(bit)
     }
 
-    fn visit(&mut self, member: &Member, depth: usize) -> Result<()> {
+    fn visit(&mut self, member: &Member, depth: usize) -> Result<RecipientSet> {
         self.steps += 1;
         if self.steps > MAX_RESOLUTION_STEPS || depth > MAX_GROUP_DEPTH {
             return Err(Error::Limit);
         }
         match member {
-            Member::Key(key) => self.insert(key)?,
+            Member::Key(key) => self.insert(key),
             Member::Contact(name) => {
                 let name = normalize_contact(name)?;
-                if !self.resolved_contacts.contains(&name) {
-                    let keys = pinned_keys(self.database, &name)?;
-                    if keys.is_empty() {
-                        return Err(Error::NotFound);
-                    }
-                    for key in &keys {
-                        self.insert(key)?;
-                    }
-                    self.resolved_contacts.insert(name);
+                if let Some(&keys) = self.resolved_contacts.get(&name) {
+                    return Ok(keys);
                 }
+                let keys = pinned_keys(self.database, &name)?;
+                if keys.is_empty() {
+                    return Err(Error::NotFound);
+                }
+                let mut set = 0;
+                for key in &keys {
+                    set |= self.insert(key)?;
+                }
+                self.resolved_contacts.insert(name, set);
+                Ok(set)
             }
             Member::Group(name) => {
                 check_name(name)?;
-                if self.resolved_groups.contains(name) {
-                    return Ok(());
+                if let Some(&keys) = self.resolved_groups.get(name) {
+                    return Ok(keys);
                 }
                 if !self.active_groups.insert(name.clone()) {
                     return Err(Error::GroupCycle);
@@ -592,13 +777,14 @@ impl Resolver<'_> {
                 if members.is_empty() {
                     return Err(Error::EmptyGroup);
                 }
+                let mut set = 0;
                 for nested in &members {
-                    self.visit(nested, depth + 1)?;
+                    set |= self.visit(nested, depth + 1)?;
                 }
                 self.active_groups.remove(name);
-                self.resolved_groups.insert(name.clone());
+                self.resolved_groups.insert(name.clone(), set);
+                Ok(set)
             }
         }
-        Ok(())
     }
 }

@@ -83,7 +83,7 @@ pub use crypto::{
     write_new_unnamed_file,
 };
 pub use identity::{KeyKind, generate_identity, generate_identity_unnamed, identity_recipients};
-pub use keybook::{Contact, Keybook, Member, PinUpdate};
+pub use keybook::{Contact, GroupInspection, Keybook, Member, PinUpdate, ResolvedRecipient};
 pub use native_archive::{
     create_archive, create_archive_with_progress, extract_archive, extract_archive_with_progress,
 };
@@ -300,6 +300,9 @@ pub enum Error {
     /// The pins have changed since the diff was prepared.
     #[error("pins changed since preview; fetch and review again")]
     StaleUpdate,
+    /// A reviewed group or its memberships changed before a checked write.
+    #[error("group changed since inspection; inspect and review it again")]
+    StaleGroup,
     /// The proposal was prepared by another open keybook instance.
     #[error("pin proposal belongs to a different keybook instance; preview and review again")]
     WrongKeybook,
