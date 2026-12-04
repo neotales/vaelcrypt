@@ -309,6 +309,11 @@ pub enum Error {
     /// A reviewed group or its memberships changed before a checked write.
     #[error("group changed since review; review again")]
     StaleGroup,
+    /// The default Unix keybook exposes metadata outside the owning account.
+    #[error(
+        "default keybook must be owned by you: use mode 0700 for its directory and 0600 for its database and sidecars; close other clients first"
+    )]
+    KeybookNotPrivate,
     /// The proposal was prepared by another open keybook instance.
     #[error("proposal belongs to a different keybook instance; preview and review again")]
     WrongKeybook,

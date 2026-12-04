@@ -171,13 +171,23 @@ pub struct Keybook {
 impl Keybook {
     /// Opens the shared CLI/desktop keybook in the native per-user data
     /// directory. Creates a missing directory and database, but performs
-    /// no network access. The data directory must be under the user's control.
+    /// no network access. On Unix, the app directory and database (including
+    /// SQLite sidecars) must be owned by the current user and have no group
+    /// or other permissions. Existing permissions are not silently changed.
+    /// On other platforms the data directory and ACLs must be under the
+    /// user's control. The database includes recipient relationship metadata,
+    /// not just public keys. Deletion does not securely erase storage.
     /// See [`Self::open`] for migration and mixed-version requirements.
     pub fn for_user() -> Result<Self> {
         let dirs = directories::ProjectDirs::from("", "", "vaelcrypt")
             .ok_or_else(|| Error::Io(io::ErrorKind::NotFound.into()))?;
-        fs::create_dir_all(dirs.data_local_dir())?;
-        Self::open(&dirs.data_local_dir().join("keybook.sqlite3"))
+        let dir = dirs.data_local_dir();
+        let path = dir.join("keybook.sqlite3");
+        #[cfg(unix)]
+        prepare_private_keybook(dir, &path)?;
+        #[cfg(not(unix))]
+        fs::create_dir_all(dir)?;
+        Self::open(&path)
     }
 
     /// Opens or initializes a keybook at `path` (parent directory must exist).
@@ -731,6 +741,56 @@ impl Keybook {
         let keys = resolver.keys;
         transaction.commit()?;
         Ok(Resolution { keys, selections })
+    }
+}
+
+#[cfg(unix)]
+fn prepare_private_keybook(dir: &Path, path: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    let audit = |metadata: &fs::Metadata, directory: bool| {
+        if metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0
+            && if directory {
+                metadata.is_dir()
+            } else {
+                metadata.is_file() && metadata.nlink() == 1
+            }
+        {
+            Ok(())
+        } else {
+            Err(Error::KeybookNotPrivate)
+        }
+    };
+    fs::create_dir_all(dir.parent().ok_or(Error::KeybookNotPrivate)?)?;
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    audit(&fs::symlink_metadata(dir)?, true)?;
+    for name in [
+        "keybook.sqlite3-journal",
+        "keybook.sqlite3-wal",
+        "keybook.sqlite3-shm",
+    ] {
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(metadata) => audit(&metadata, false)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(file) => audit(&file.metadata()?, false),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            audit(&fs::symlink_metadata(path)?, false)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

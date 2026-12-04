@@ -29,6 +29,43 @@ fn cli(directory: &Path, args: &[&str]) -> Command {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn default_keybook_protects_metadata_without_changing_existing_permissions() {
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let app = root.join("data/vaelcrypt");
+    let book = app.join("keybook.sqlite3");
+    ok(&mut cli(root, &["group", "create", "synthetic-team"]));
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&app), 0o700);
+    assert_eq!(mode(&book), 0o600);
+    fs::set_permissions(&book, fs::Permissions::from_mode(0o644)).unwrap();
+    let before = fs::read(&book).unwrap();
+    let refused = cli(root, &["group", "delete", "synthetic-team"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("mode 0700"));
+    assert_eq!(fs::read(&book).unwrap(), before);
+    assert_eq!(mode(&book), 0o644);
+    fs::set_permissions(&book, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !cli(root, &["group", "list"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(mode(&app), 0o755);
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        ok(&mut cli(root, &["group", "list"])).stdout,
+        b"synthetic-team\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn configured_sender_uses_ordinary_age_recipients_for_files_and_bundles() {
     let root = tempdir().unwrap();
     let root = root.path();
