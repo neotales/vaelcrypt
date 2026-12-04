@@ -84,7 +84,8 @@ pub use crypto::{
 };
 pub use identity::{KeyKind, generate_identity, generate_identity_unnamed, identity_recipients};
 pub use keybook::{
-    Contact, GroupAddition, GroupInspection, Keybook, Member, PinUpdate, ResolvedRecipient,
+    Contact, ContactRemoval, GroupAddition, GroupInspection, Keybook, Member, PinUpdate,
+    ResolvedRecipient,
 };
 pub use native_archive::{
     create_archive, create_archive_with_progress, extract_archive, extract_archive_with_progress,
@@ -302,11 +303,14 @@ pub enum Error {
     /// The pins have changed since the diff was prepared.
     #[error("pins changed since preview; fetch and review again")]
     StaleUpdate,
+    /// A contact removal review was invalidated before its checked write.
+    #[error("keybook changed since contact review; review again")]
+    StaleContact,
     /// A reviewed group or its memberships changed before a checked write.
     #[error("group changed since review; review again")]
     StaleGroup,
     /// The proposal was prepared by another open keybook instance.
-    #[error("pin proposal belongs to a different keybook instance; preview and review again")]
+    #[error("proposal belongs to a different keybook instance; preview and review again")]
     WrongKeybook,
     /// Groups cannot reference themselves, directly or indirectly.
     #[error("group membership would form a cycle")]

@@ -9,6 +9,107 @@ fn recipient() -> Recipient {
 }
 
 #[test]
+fn reviewed_removal_unlinks_many_groups_but_not_equivalent_pins_or_approved_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keybook.sqlite3");
+    let mut desktop = Keybook::open(&path).unwrap();
+    let mut cli = Keybook::open(&path).unwrap();
+    let shared = recipient();
+    cli.add_local("alice", &shared).unwrap();
+    cli.add_local("independent", &shared).unwrap();
+    for name in ["north", "south", "all"] {
+        cli.create_group(name).unwrap();
+    }
+    let alice = Member::Contact("alice".into());
+    for group in ["north", "south"] {
+        cli.add_members(group, std::slice::from_ref(&alice))
+            .unwrap();
+    }
+    let north = Member::Group("north".into());
+    cli.add_members("all", std::slice::from_ref(&north))
+        .unwrap();
+    let approval = cli
+        .resolve_with_sources(&[north.clone(), alice.clone()])
+        .unwrap();
+    assert_eq!(approval.len(), 1);
+    assert_eq!(approval[0].source_indices, [0, 1]);
+
+    let old = desktop.review_remove_contact("alice").unwrap();
+    assert_eq!(old.groups(), ["north", "south"]);
+    cli.remove_member("south", &alice).unwrap();
+    assert!(matches!(
+        desktop.remove_reviewed_contact(old),
+        Err(Error::StaleContact)
+    ));
+    assert_eq!(cli.contacts(None).unwrap().len(), 2);
+    assert_eq!(cli.group_members("north").unwrap().len(), 1);
+    cli.add_members("south", std::slice::from_ref(&alice))
+        .unwrap();
+
+    let old = desktop.review_remove_contact("alice").unwrap();
+    let current = cli.review_remove_contact("alice").unwrap();
+    cli.remove_reviewed_contact(current).unwrap();
+    cli.add_local("alice", &shared).unwrap();
+    for group in ["north", "south"] {
+        cli.add_members(group, std::slice::from_ref(&alice))
+            .unwrap();
+    }
+    assert!(matches!(
+        desktop.remove_reviewed_contact(old),
+        Err(Error::StaleContact)
+    ));
+    let confirmed = desktop.review_remove_contact("alice").unwrap();
+    assert_eq!(confirmed.name(), "alice");
+    assert_eq!(confirmed.keys()[0].as_str(), shared.as_str());
+    desktop.remove_reviewed_contact(confirmed).unwrap();
+    assert!(
+        matches!(cli.group_members("all").unwrap().as_slice(), [Member::Group(name)] if name == "north")
+    );
+    for group in ["north", "south"] {
+        assert!(cli.group_members(group).unwrap().is_empty());
+    }
+    assert!(matches!(cli.resolve(&[north]), Err(Error::EmptyGroup)));
+    let surviving = cli.contacts(None).unwrap();
+    assert_eq!(surviving.len(), 1);
+    assert_eq!(surviving[0].name, "independent");
+    assert_eq!(
+        surviving[0].keys[0].as_str(),
+        approval[0].recipient.as_str()
+    );
+}
+
+#[test]
+fn inspected_addition_refuses_an_edited_target_and_replaced_contact() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keybook.sqlite3");
+    let desktop = Keybook::open(&path).unwrap();
+    let mut cli = Keybook::open(&path).unwrap();
+    cli.create_group("team").unwrap();
+    let key = recipient();
+    cli.add_local("alice", &key).unwrap();
+    let proposed = vec![Member::Contact("alice".into())];
+    let inspection = desktop.inspect_group("team").unwrap();
+    cli.add_members("team", &[Member::Key(key.clone())])
+        .unwrap();
+    assert!(matches!(
+        desktop.review_inspected_addition(&inspection, proposed.clone()),
+        Err(Error::StaleGroup)
+    ));
+    let addition = desktop.review_add_members("team", proposed).unwrap();
+    let removal = cli.review_remove_contact("alice").unwrap();
+    cli.remove_reviewed_contact(removal).unwrap();
+    cli.add_local("alice", &key).unwrap();
+    assert!(matches!(
+        cli.apply_group_addition(addition),
+        Err(Error::StaleContact)
+    ));
+    assert!(matches!(
+        cli.group_members("team").unwrap().as_slice(),
+        [Member::Key(_)]
+    ));
+}
+
+#[test]
 fn version_one_pins_inline_keys_and_group_edges_survive_migration() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("keybook.sqlite3");

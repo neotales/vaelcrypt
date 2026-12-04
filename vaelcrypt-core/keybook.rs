@@ -51,6 +51,7 @@ pub struct GroupInspection {
     name: String,
     revision: [u8; 16],
     members: Vec<Member>,
+    parents: Vec<String>,
 }
 
 impl GroupInspection {
@@ -63,6 +64,38 @@ impl GroupInspection {
     pub fn members(&self) -> &[Member] {
         &self.members
     }
+
+    /// Groups with a direct reference to this group, in name order.
+    pub fn parents(&self) -> &[String] {
+        &self.parents
+    }
+}
+
+/// Exact pins and references for a proposed saved-contact removal.
+pub struct ContactRemoval {
+    origin: Arc<()>,
+    token: Arc<()>,
+    change: i64,
+    name: String,
+    keys: Vec<Recipient>,
+    groups: Vec<String>,
+}
+
+impl ContactRemoval {
+    /// The exact stored contact name (local name or canonical forge account).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Every pin that would be removed from this contact.
+    pub fn keys(&self) -> &[Recipient] {
+        &self.keys
+    }
+
+    /// Groups that would lose their direct reference to this contact, in name order.
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
 }
 
 /// A snapshot of a target group and the exact members proposed for addition.
@@ -71,6 +104,7 @@ pub struct GroupAddition {
     target_revision: [u8; 16],
     members: Vec<Member>,
     group_revisions: BTreeMap<String, [u8; 16]>,
+    contact_revisions: BTreeMap<String, i64>,
 }
 
 impl GroupAddition {
@@ -98,6 +132,7 @@ pub struct PinUpdate {
     origin: Arc<()>,
     fetched: FetchedKeys,
     revision: Option<i64>,
+    change: i64,
     previous: Vec<Recipient>,
     added: Vec<Recipient>,
     removed: Vec<Recipient>,
@@ -130,6 +165,7 @@ impl PinUpdate {
 pub struct Keybook {
     database: Connection,
     origin: Arc<()>,
+    removal_review: Option<Arc<()>>,
 }
 
 impl Keybook {
@@ -212,12 +248,71 @@ impl Keybook {
         Ok(Self {
             database,
             origin: Arc::new(()),
+            removal_review: None,
         })
+    }
+
+    /// Inspect a saved contact and its direct references without changing them.
+    /// Use a dedicated connection: any write, or another removal review on
+    /// this connection, invalidates the proposal. The short transaction
+    /// serializes the snapshot against writers without holding a review lock.
+    pub fn review_remove_contact(&mut self, name: &str) -> Result<ContactRemoval> {
+        let name = normalize_contact(name)?;
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if contact_revision(&transaction, &name)?.is_none() {
+            return Err(Error::NotFound);
+        }
+        let change = data_version(&transaction)?;
+        let keys = pinned_keys(&transaction, &name)?;
+        let groups = inbound_groups(&transaction, "contact", &name)?;
+        transaction.commit()?;
+        // One outstanding proposal per connection. Rotate the capability
+        // separately from forge pin proposals.
+        let token = Arc::new(());
+        self.removal_review = Some(token.clone());
+        Ok(ContactRemoval {
+            origin: self.origin.clone(),
+            token,
+            change,
+            name,
+            keys,
+            groups,
+        })
+    }
+
+    /// Remove one reviewed contact, all its pins and its incoming group
+    /// references atomically. Never changes equivalent pins at other contacts.
+    /// Refuses a proposal from another connection or after a concurrent commit,
+    /// including a delete/recreate with identical pins. Prepare a fresh review.
+    pub fn remove_reviewed_contact(&mut self, review: ContactRemoval) -> Result<()> {
+        if !Arc::ptr_eq(&self.origin, &review.origin) {
+            return Err(Error::WrongKeybook);
+        }
+        let old = self.removal_review.take();
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !old.is_some_and(|token| Arc::ptr_eq(&token, &review.token))
+            || data_version(&transaction)? != review.change
+        {
+            return Err(Error::StaleContact);
+        }
+        transaction.execute(
+            "DELETE FROM members WHERE kind = 'contact' AND value = ?1",
+            [&review.name],
+        )?;
+        transaction.execute("DELETE FROM pins WHERE contact = ?1", [&review.name])?;
+        transaction.execute("DELETE FROM contacts WHERE name = ?1", [&review.name])?;
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Pins one manually supplied recipient under a new local name.
     /// Repeating the call fails with [`Error::AlreadyExists`]; nothing is overwritten.
     pub fn add_local(&mut self, name: &str, key: &Recipient) -> Result<()> {
+        self.removal_review = None;
         Self::validate_local_name(name)?;
         let transaction = self
             .database
@@ -284,7 +379,9 @@ impl Keybook {
 
     fn preview(&self, fetched: FetchedKeys, refresh: bool) -> Result<PinUpdate> {
         let name = fetched.source().to_string();
-        let transaction = self.database.unchecked_transaction()?;
+        let transaction =
+            rusqlite::Transaction::new_unchecked(&self.database, TransactionBehavior::Immediate)?;
+        let change = data_version(&transaction)?;
         let revision = contact_revision(&transaction, &name)?;
         match (refresh, revision.is_some()) {
             (false, true) => return Err(Error::AlreadyExists),
@@ -299,6 +396,7 @@ impl Keybook {
             origin: Arc::clone(&self.origin),
             fetched,
             revision,
+            change,
             previous,
             added,
             removed,
@@ -309,9 +407,11 @@ impl Keybook {
     /// must obtain explicit user approval first. Only the same open instance
     /// that produced the preview can apply it, even if another instance opens
     /// the same path. A mismatch returns [`Error::WrongKeybook`]. Fails
-    /// atomically if the old revision or keys no longer match. An unchanged
+    /// atomically if the old revision or keys no longer match or another
+    /// connection committed a write since preview. An unchanged
     /// proposal is a no-op.
     pub fn apply_pins(&mut self, approved: PinUpdate) -> Result<()> {
+        self.removal_review = None;
         if !Arc::ptr_eq(&self.origin, &approved.origin) {
             return Err(Error::WrongKeybook);
         }
@@ -321,7 +421,8 @@ impl Keybook {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision = contact_revision(&transaction, &name)?;
         let keys = pinned_keys(&transaction, &name)?;
-        if revision != approved.revision
+        if data_version(&transaction)? != approved.change
+            || revision != approved.revision
             || !keys
                 .iter()
                 .map(Recipient::as_str)
@@ -350,6 +451,7 @@ impl Keybook {
 
     /// Creates an empty group. Repeating the call fails without modifying it.
     pub fn create_group(&mut self, name: &str) -> Result<()> {
+        self.removal_review = None;
         check_name(name)?;
         let inserted = self.database.execute(
             "INSERT OR IGNORE INTO groups (name, revision) VALUES (?1, randomblob(16))",
@@ -366,6 +468,7 @@ impl Keybook {
     /// pinned contacts and other groups intact. Returns [`Error::NotFound`]
     /// if the group does not exist. Parent groups may become empty.
     pub fn delete_group(&mut self, name: &str) -> Result<()> {
+        self.removal_review = None;
         check_name(name)?;
         let transaction = self
             .database
@@ -380,6 +483,7 @@ impl Keybook {
     /// only if its revision still matches. Otherwise, including on repeat
     /// after success, returns [`Error::StaleGroup`] without writing.
     pub fn delete_inspected_group(&mut self, inspection: &GroupInspection) -> Result<()> {
+        self.removal_review = None;
         let transaction = self
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -423,11 +527,13 @@ impl Keybook {
         let transaction = self.database.unchecked_transaction()?;
         let revision = group_revision(&transaction, name)?.ok_or(Error::NotFound)?;
         let members = group_members(&transaction, name)?;
+        let parents = inbound_groups(&transaction, "group", name)?;
         transaction.commit()?;
         Ok(GroupInspection {
             name: name.to_owned(),
             revision,
             members,
+            parents,
         })
     }
 
@@ -435,6 +541,7 @@ impl Keybook {
     /// Duplicate membership is a no-op. Missing references or cycles reject the
     /// entire batch. Newly created empty groups may be referenced.
     pub fn add_members(&mut self, group: &str, members: &[Member]) -> Result<()> {
+        self.removal_review = None;
         check_name(group)?;
         if members.len() > MAX_RECIPIENTS {
             return Err(Error::Limit);
@@ -449,22 +556,54 @@ impl Keybook {
 
     /// Takes a single offline snapshot of the target and each proposed group
     /// member for review. Missing groups fail; no rows are changed or locked
-    /// for subsequent writes. Contact pins and deeper descendants are not
-    /// frozen (see [`Self::inspect_group`] for revision scope).
+    /// for subsequent writes. Direct contact revisions are checked, but
+    /// deeper descendants are not frozen (see [`Self::inspect_group`]).
     pub fn review_add_members(&self, target: &str, members: Vec<Member>) -> Result<GroupAddition> {
+        self.review_addition(target, None, members)
+    }
+
+    /// Prepare an addition only if the target still matches the displayed inspection.
+    pub fn review_inspected_addition(
+        &self,
+        target: &GroupInspection,
+        members: Vec<Member>,
+    ) -> Result<GroupAddition> {
+        self.review_addition(target.name(), Some(target.revision), members)
+    }
+
+    fn review_addition(
+        &self,
+        target: &str,
+        expected: Option<[u8; 16]>,
+        members: Vec<Member>,
+    ) -> Result<GroupAddition> {
         check_name(target)?;
         if members.len() > MAX_RECIPIENTS {
             return Err(Error::Limit);
         }
         let transaction = self.database.unchecked_transaction()?;
+        if let Some(expected) = expected {
+            require_revision(&transaction, target, expected)?;
+        }
         let target_revision = group_revision(&transaction, target)?.ok_or(Error::NotFound)?;
         let mut group_revisions = BTreeMap::new();
+        let mut contact_revisions = BTreeMap::new();
         for member in &members {
-            if let Member::Group(name) = member {
-                check_name(name)?;
-                group_revisions
-                    .entry(name.clone())
-                    .or_insert(group_revision(&transaction, name)?.ok_or(Error::NotFound)?);
+            match member {
+                Member::Group(name) => {
+                    check_name(name)?;
+                    group_revisions
+                        .entry(name.clone())
+                        .or_insert(group_revision(&transaction, name)?.ok_or(Error::NotFound)?);
+                }
+                Member::Contact(name) => {
+                    let canonical = normalize_contact(name)?;
+                    contact_revisions.insert(
+                        name.clone(),
+                        contact_revision(&transaction, &canonical)?.ok_or(Error::NotFound)?,
+                    );
+                }
+                Member::Key(_) => {}
             }
         }
         transaction.commit()?;
@@ -473,23 +612,34 @@ impl Keybook {
             target_revision,
             members,
             group_revisions,
+            contact_revisions,
         })
     }
 
     /// Applies the remaining proposed members on the same logical keybook.
-    /// The target and every still-checked group must match their reviewed
+    /// The target and every still-checked group or contact must match their reviewed
     /// revisions in the write transaction. If any changed or vanished,
     /// returns [`Error::StaleGroup`] without adding anything; prepare and
     /// review a new proposal instead of retrying this one. Missing contacts
     /// or cycles also reject the whole batch, as in [`Self::add_members`].
     pub fn apply_group_addition(&mut self, addition: GroupAddition) -> Result<()> {
+        self.removal_review = None;
         let transaction = self
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_revision(&transaction, &addition.target, addition.target_revision)?;
         for member in &addition.members {
-            if let Member::Group(name) = member {
-                require_revision(&transaction, name, addition.group_revisions[name])?;
+            match member {
+                Member::Group(name) => {
+                    require_revision(&transaction, name, addition.group_revisions[name])?
+                }
+                Member::Contact(name)
+                    if contact_revision(&transaction, &normalize_contact(name)?)?
+                        != Some(addition.contact_revisions[name]) =>
+                {
+                    return Err(Error::StaleContact);
+                }
+                _ => {}
             }
         }
         add_member_rows(&transaction, &addition.target, &addition.members)?;
@@ -502,6 +652,7 @@ impl Keybook {
     /// through a nested group is not a direct member. Returns [`Error::NotFound`]
     /// if no matching direct membership exists, including on repeat calls.
     pub fn remove_member(&mut self, group: &str, member: &Member) -> Result<()> {
+        self.removal_review = None;
         check_name(group)?;
         remove_member_row(&self.database, group, member)
     }
@@ -514,6 +665,7 @@ impl Keybook {
         inspection: &GroupInspection,
         index: usize,
     ) -> Result<()> {
+        self.removal_review = None;
         let member = inspection.members().get(index).ok_or(Error::NotFound)?;
         let transaction = self
             .database
@@ -612,7 +764,7 @@ fn check_contact_name(name: &str) -> Result<()> {
 
 fn create_contact(database: &Connection, name: &str) -> Result<()> {
     if database.execute(
-        "INSERT OR IGNORE INTO contacts VALUES (?1, 1, unixepoch())",
+        "INSERT OR IGNORE INTO contacts VALUES (?1, (random() & 4611686018427387903) + 1, unixepoch())",
         [name],
     )? == 0
     {
@@ -629,6 +781,18 @@ fn contact_revision(database: &Connection, name: &str) -> Result<Option<i64>> {
             |row| row.get(0),
         )
         .optional()?)
+}
+
+fn data_version(database: &Connection) -> Result<i64> {
+    Ok(database.pragma_query_value(None, "data_version", |row| row.get(0))?)
+}
+
+fn inbound_groups(database: &Connection, kind: &str, name: &str) -> Result<Vec<String>> {
+    let mut statement = database
+        .prepare("SELECT parent FROM members WHERE kind = ?1 AND value = ?2 ORDER BY parent")?;
+    Ok(statement
+        .query_map(params![kind, name], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn insert_pin(database: &Connection, name: &str, key: &Recipient) -> Result<()> {
