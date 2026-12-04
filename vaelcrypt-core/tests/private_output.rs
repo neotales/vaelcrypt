@@ -35,6 +35,17 @@ fn plaintext_staging_has_no_name_and_a_late_collision_wins() {
     assert!(destination.symlink_metadata().unwrap().is_symlink());
     assert_eq!(fs::read(&unrelated).unwrap(), b"unchanged");
     assert_eq!(listed(), 2);
+
+    let dangling = dir.path().join("dangling");
+    let absent = dir.path().join("must-not-exist");
+    let result = write_new_unnamed_file(&dangling, |output| {
+        output.write_all(b"unpublished fixture")?;
+        symlink(&absent, &dangling)?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::OutputExists)));
+    assert!(dangling.symlink_metadata().unwrap().is_symlink());
+    assert!(!absent.exists());
 }
 
 #[test]

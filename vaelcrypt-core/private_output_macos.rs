@@ -65,13 +65,18 @@ pub(crate) fn publish(
     if unsafe { libc::fstatfs(directory.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    // SAFETY: fstatfs succeeded and writes a NUL-terminated filesystem type.
+    // SAFETY: fstatfs succeeded and initialized fs.
     let fs = unsafe { fs.assume_init() };
-    let kind = unsafe { CStr::from_ptr(fs.f_fstypename.as_ptr()) };
+    let is_apfs = CStr::from_bytes_until_nul(
+        // SAFETY: c_char is byte-sized, and the array was initialized above.
+        unsafe {
+            std::slice::from_raw_parts(fs.f_fstypename.as_ptr().cast(), fs.f_fstypename.len())
+        },
+    ) == Ok(c"apfs");
     let fs_mask = (libc::MNT_LOCAL | libc::MNT_IGNORE_OWNERSHIP) as u32;
     let stat = fstat(&directory).map_err(io::Error::from)?;
     // APFS clones inherit destination ACLs even with a mode-0600 source.
-    if kind != c"apfs"
+    if !is_apfs
         || fs.f_flags & fs_mask != libc::MNT_LOCAL as u32
         || stat.st_uid != geteuid().as_raw()
         || stat.st_mode & 0o022 != 0
@@ -79,7 +84,6 @@ pub(crate) fn publish(
         return Err(Error::PrivateOutputMacDestination);
     }
     require_no_acl(&directory)?;
-
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|_| io::Error::other("OS randomness unavailable"))?;
     let stage = format!(".vaelcrypt-empty-{:032x}", u128::from_ne_bytes(random));
@@ -105,10 +109,18 @@ pub(crate) fn publish(
     pending.sync_all()?;
 
     require_no_acl(&directory)?;
+    // Darwin sys/clonefile.h. Keep even a dangling destination symlink occupied.
+    const CLONE_NOFOLLOW: u32 = 1;
     // SAFETY: both descriptors are live, and name is a NUL-terminated leaf.
     // Darwin fclonefileat(2) never replaces an existing destination entry.
-    if unsafe { libc::fclonefileat(pending.as_raw_fd(), directory.as_raw_fd(), name.as_ptr(), 0) }
-        == 0
+    if unsafe {
+        libc::fclonefileat(
+            pending.as_raw_fd(),
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            CLONE_NOFOLLOW,
+        )
+    } == 0
     {
         return Ok(());
     }
