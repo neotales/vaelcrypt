@@ -302,7 +302,9 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 p,
                 "documents-output",
                 "Use Documents",
-                s.documents_output.is_some(),
+                s.documents_output
+                    .as_ref()
+                    .is_some_and(|(path, _)| s.documents.root.as_ref() == Some(path)),
                 enabled,
                 State::use_documents_output,
             )

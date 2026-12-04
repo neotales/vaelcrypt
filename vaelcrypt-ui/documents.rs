@@ -703,6 +703,55 @@ mod tests {
             (found.incomplete, found.skipped, found.unreadable),
             (1, 5, 0)
         );
+        fs::write(path.join(ARCHIVE), ZIP).unwrap();
+        fs::write(path.join(PASSWORD), AGE).unwrap();
+        let found = inventory(&path, false).unwrap();
+        assert_eq!(found.rows.len(), 6);
+        assert!(found.rows.iter().any(|row| row.kind == Kind::LooseDelivery));
+        assert!(!found.rows.iter().any(|row| row.name == PASSWORD));
+    }
+
+    #[test]
+    fn library_inventory_and_filter_reach_the_last_of_ten_thousand_documents() {
+        use rune::{Env, Key, KeyEvent, Mods, Runtime, accesskit::Action};
+        let temp = fixture_root();
+        for n in 0..10_000 {
+            fs::write(temp.path().join(format!("report-{n:04}.age")), AGE).unwrap();
+        }
+        let state = State {
+            page: Page::Documents,
+            documents: Documents {
+                root: Some(temp.path().into()),
+                inventory: Some(inventory(temp.path(), false).unwrap()),
+                ..Documents::default()
+            },
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, crate::view::render, (700.0, 900.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("document-0").is_some());
+        assert!(rt.find("document-9999").is_none());
+        assert!(rt.accessibility_action("document-0", Action::Focus, None));
+        rt.key(KeyEvent {
+            key: Key::End,
+            mods: Mods::default(),
+        });
+        for _ in 0..30 {
+            rt.frame(0.02);
+        }
+        assert!(rt.find("document-9999").is_some());
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.paste("REPORT-999?.age");
+        rt.frame(0.02);
+        let tree = format!("{:?}", rt.accessibility_tree());
+        assert!(tree.contains("10 of 10000"));
+        assert!(rt.state.queue.is_empty());
     }
 
     #[test]
