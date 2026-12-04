@@ -76,11 +76,15 @@ impl<'a> Destination<'a> {
             Error::PrivateOutputMacDestination => error,
             _ => Error::PrivateOutputUntrustedParent,
         })?;
-        let current = fstat(current.last().expect("the walk always includes root"))
-            .map_err(io::Error::from)?;
-        let pinned = fstat(self.directory()).map_err(io::Error::from)?;
-        if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino) {
+        if current.len() != self.directories.len() {
             return Err(Error::PrivateOutputUntrustedParent);
+        }
+        for (current, pinned) in current.iter().zip(&self.directories) {
+            let current = fstat(current).map_err(io::Error::from)?;
+            let pinned = fstat(pinned).map_err(io::Error::from)?;
+            if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino) {
+                return Err(Error::PrivateOutputUntrustedParent);
+            }
         }
         Ok(())
     }

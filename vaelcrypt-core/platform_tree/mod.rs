@@ -75,6 +75,33 @@ impl Destination {
         Ok(destination)
     }
 
+    /// Acquire an extraction target whose ancestry is rechecked before
+    /// allocating a plaintext stage and again before committing it.
+    #[cfg(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-archive-output",
+            any(target_os = "macos", windows)
+        )
+    ))]
+    pub(crate) fn open_extraction(path: &Path) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let absolute = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map_err(Error::ArchiveDestinationIo)?
+                    .join(path)
+            };
+            let mut destination = Self::open(&absolute)?;
+            destination.spelling = absolute.parent().map(Path::to_path_buf);
+            Ok(destination)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::open(path)
+    }
+
     fn parent(&self) -> &File {
         self.parents.last().expect("checked root")
     }
@@ -235,8 +262,8 @@ impl VerifiedCiphertextTarget {
         let policy = os::Policy::new()?;
         let parents = policy.parents(base, false)?;
         let mut current = parents.last().expect("base").try_clone()?;
-        require_library_filesystem(&current)?;
         for component in [app_name, docs] {
+            require_library_filesystem(&current)?;
             let created = match policy.create(&current, component, Kind::Directory) {
                 Ok(dir) => {
                     policy.private(&dir, Kind::Directory)?;
@@ -248,7 +275,11 @@ impl VerifiedCiphertextTarget {
             os::require_private_parent(&created)?;
             current = created;
         }
-        policy.parents(path, true)?;
+        require_library_filesystem(&current)?;
+        let verified = policy.parents(path, true)?;
+        if os::id(verified.last().expect("checked root"))? != os::id(&current)? {
+            return Err(Error::ArchiveDestination("the created directory changed"));
+        }
         Ok(())
     }
 
@@ -278,6 +309,7 @@ impl VerifiedCiphertextTarget {
     /// Explicitly gate use as the automatic library destination to the
     /// filesystem verified by the initial Linux desktop acceptance lane.
     pub fn require_library_filesystem(&self) -> Result<()> {
+        os::require_private_parent(self.0.parent())?;
         require_library_filesystem(self.0.parent())
     }
 

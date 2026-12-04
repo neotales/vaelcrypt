@@ -156,7 +156,7 @@ pub(super) struct Destination(platform_tree::Destination);
 impl Destination {
     /// Validate the destination before consuming untrusted input.
     pub(super) fn open(path: &Path) -> Result<Self, ArchiveError> {
-        Ok(Self(platform_tree::Destination::open(path)?))
+        Ok(Self(platform_tree::Destination::open_extraction(path)?))
     }
 
     /// Stage privately and publish only after framing and underlying EOF verification.
