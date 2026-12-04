@@ -251,12 +251,13 @@ impl Default for KeybookPage {
 }
 
 impl State {
-    pub(crate) fn toggle_keybook(&mut self, _: &mut Tx) {
+    pub(crate) fn toggle_keybook(&mut self, tx: &mut Tx) {
         if !self.editable() {
             return;
         }
         if self.keybook.open {
             self.close_keybook();
+            tx.focus_when_shown("choose-cached", true);
         } else {
             self.keybook.open = true;
             self.keybook.tab = Tab::Browse;
@@ -264,6 +265,7 @@ impl State {
             self.primary.clear();
             self.confirmation.clear();
             self.ensure_catalog();
+            tx.scroll_to_instant("vaelcrypt", 0.0, 0.0);
         }
     }
 
@@ -395,7 +397,7 @@ impl State {
         );
     }
 
-    pub(crate) fn use_selection(&mut self, _: &mut Tx) {
+    pub(crate) fn use_selection(&mut self, tx: &mut Tx) {
         if self.editable()
             && self.keybook.open
             && self.keybook.tab == Tab::Browse
@@ -408,6 +410,7 @@ impl State {
             });
             self.keys.open = false;
             self.close_keybook();
+            tx.focus_when_shown("choose-cached", true);
             if matches!(self.phase, Phase::Error(_)) {
                 self.phase = Phase::Idle;
             }

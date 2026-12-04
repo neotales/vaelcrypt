@@ -107,13 +107,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
         );
 
     let page = col()
-        .key(match s.page {
-            Page::Queue if s.keybook.open => "vaelcrypt-recipient-picker",
-            Page::Queue => "vaelcrypt",
-            Page::Groups => "vaelcrypt-groups",
-            Page::Keys => "vaelcrypt-keys",
-            Page::Documents => "vaelcrypt-documents",
-        })
+        .key("vaelcrypt")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1343,6 +1337,7 @@ fn list_row(p: &Palette, title: &str, detail: &str, checked: bool, enabled: bool
         .disabled(!enabled);
     if enabled {
         node.focusable(true)
+            .press_on_return()
             .focus_ring(2.0, 0.0, p.accent)
             .cursor(Cursor::Pointer)
     } else {
@@ -1568,6 +1563,7 @@ fn button_node(
         .child(ink(label, LABEL, fg));
     if enabled {
         node.focusable(true)
+            .press_on_return()
             .cursor(Cursor::Pointer)
             .focus_ring(2.0, 2.0, p.accent)
             .hover(if selected { p.accent } else { p.hover })

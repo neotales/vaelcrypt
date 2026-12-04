@@ -198,6 +198,7 @@ impl State {
         self.keys.open = false;
         self.over = false;
         self.page = page;
+        tx.scroll_to_instant("vaelcrypt", 0.0, 0.0);
         tx.focus(page.control(), tx.focus_visible());
         if matches!(page, Page::Groups | Page::Keys) {
             self.keybook.open = true;
