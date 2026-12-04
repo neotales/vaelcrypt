@@ -252,20 +252,35 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 ))
                 .child(
                     ink(
-                        if s.packing() {
+                        if s.defaults_to_library() && s.documents.root.is_none() {
+                            "No native Documents location. Choose a different output.".into()
+                        } else if s.packing() {
                             path_label(&s.archive_destination())
                         } else {
                             s.output_folder()
                                 .map(path_label)
-                                .unwrap_or_else(|| "Beside each source file".into())
+                                .unwrap_or_else(|| {
+                                    if s.mode == Mode::Encrypt {
+                                        "Using entry overrides".into()
+                                    } else {
+                                        "Beside each source file".into()
+                                    }
+                                })
                         },
                         BODY,
                         p.ink,
                     )
                     .wrap_anywhere(),
-                ),
+                )
+                .children((s.defaults_to_library() || !cfg!(target_os = "linux")).then(|| ink(
+                    if cfg!(target_os = "linux") {
+                        "Active Documents is the ciphertext default. Create or verify the folder in Documents first. Automated library output currently requires local Btrfs."
+                    } else {
+                        "Verified Queue publication is not enabled on this platform."
+                    }, BODY, p.quiet,
+                ).wrap())),
         )
-        .children((!s.packing() && s.output_folder().is_some()).then(|| {
+        .children((!s.packing() && s.output_dir.is_some()).then(|| {
             button(
                 p,
                 "reset-output",
@@ -329,6 +344,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             action,
             true,
             enabled
+                && cfg!(target_os = "linux")
                 && s.pending() > 0
                 && (is_encrypt
                     || if s.archive {
@@ -879,7 +895,15 @@ fn queue(s: &State, p: &Palette) -> El {
                             )
                             .child(
                                 ink(
-                                    format!("Output: {}", path_label(&s.destination(entry))),
+                                    if s.defaults_to_library()
+                                        && s.documents.root.is_none()
+                                        && entry.saved_to.is_none()
+                                        && entry.destination_override.is_none()
+                                    {
+                                        "Output: choose a destination".into()
+                                    } else {
+                                        format!("Output: {}", path_label(&s.destination(entry)))
+                                    },
                                     TextStyle::new(11.0, 400.0),
                                     p.quiet,
                                 )

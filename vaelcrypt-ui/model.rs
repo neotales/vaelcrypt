@@ -592,7 +592,28 @@ impl State {
 
     /// Resolve the effective general output folder; file-level overrides win.
     pub(crate) fn output_folder(&self) -> Option<&Path> {
-        self.output_dir.as_deref()
+        self.output_dir.as_deref().or_else(|| {
+            if self.mode == Mode::Encrypt {
+                self.documents.root.as_deref()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Pending jobs needing an output selection use the active library for encryption only.
+    pub(crate) fn defaults_to_library(&self) -> bool {
+        self.mode == Mode::Encrypt
+            && self.output_dir.is_none()
+            && if self.packing() {
+                self.archive_output.is_none()
+            } else {
+                self.queue.is_empty()
+                    || self
+                        .queue
+                        .iter()
+                        .any(|e| e.saved_to.is_none() && e.destination_override.is_none())
+            }
     }
 
     pub(crate) fn archive_destination(&self) -> PathBuf {
@@ -693,13 +714,18 @@ impl State {
         {
             return;
         }
-        if self.mode == Mode::Encrypt
-            && self.queue.iter().any(|entry| {
-                entry.saved_to.is_none() && self.targets_documents(&self.destination(entry))
-            })
+        if self.defaults_to_library() && self.documents.root.is_none() {
+            self.phase = Phase::Error(
+                "No native Documents path is available. Choose another output; no files were processed.",
+            );
+            return;
+        }
+        if self.defaults_to_library()
+            && self.documents.root != self.documents.native_root
+            && (self.documents.inventory.is_none() || self.documents.problem.is_some())
         {
             self.phase = Phase::Error(
-                "Rune cannot safely publish into Documents. Choose a different output. No files were processed.",
+                "Refresh the selected Documents location or choose another output. No files were processed.",
             );
             return;
         }
@@ -712,7 +738,7 @@ impl State {
                 entry
                     .document_source
                     .as_ref()
-                    .is_some_and(|source| !source.permits_destination(&destination))
+                    .is_some_and(|source| source.lexically_contains(&destination))
                     || self.targets_documents(&destination)
             })
         {
@@ -727,6 +753,17 @@ impl State {
         let Some(handle) = self.handle.clone() else {
             return;
         };
+        if !cfg!(target_os = "linux") {
+            self.phase = Phase::Error(
+                "Verified desktop output is unavailable on this platform; no files were processed.",
+            );
+            return;
+        }
+        let review = crate::documents::LibraryReview::for_documents(&self.documents);
+        let implicit = self
+            .defaults_to_library()
+            .then(|| self.documents.root.clone())
+            .flatten();
         self.primary.clear();
         self.confirmation.clear();
         self.over = false;
@@ -740,7 +777,13 @@ impl State {
             .filter(|(_, entry)| entry.saved_to.is_none());
         let jobs: Vec<_> = if packing {
             let (indices, sources) = pending.map(|(i, e)| (i, e.source.clone())).unzip();
-            vec![(indices, sources, self.archive_destination(), None)]
+            vec![(
+                indices,
+                sources,
+                self.archive_destination(),
+                None,
+                self.defaults_to_library(),
+            )]
         } else {
             pending
                 .map(|(i, e)| {
@@ -749,6 +792,9 @@ impl State {
                         vec![e.source.clone()],
                         self.destination(e),
                         e.document_source.clone(),
+                        self.mode == Mode::Encrypt
+                            && self.output_dir.is_none()
+                            && e.destination_override.is_none(),
                     )
                 })
                 .collect()
@@ -764,9 +810,25 @@ impl State {
         if std::thread::Builder::new()
             .name("age-files".into())
             .spawn(move || {
+                let fence = review.inspect().map_err(|_| "The Documents boundary could not be verified. Resolve its location before starting; no files were processed.")
+                    .and_then(|fence| {
+                        if implicit.as_ref().is_some_and(|root| fence.configured_root(root) != Some(true)) {
+                            Err("Create the Documents folder or choose another output. No files were processed.")
+                        } else { Ok(fence) }
+                    });
+                let fence = match fence {
+                    Ok(fence) => fence,
+                    Err(message) => {
+                        handle.update(move |s, tx| {
+                            s.phase = Phase::Error(message);
+                            s.finish_closing(tx);
+                        });
+                        return;
+                    }
+                };
                 let mut saved = 0;
                 let mut failed = 0;
-                for (offset, (indices, mut sources, destination, document)) in
+                for (offset, (indices, mut sources, destination, document, use_library)) in
                     jobs.into_iter().enumerate()
                 {
                     if close_requested.load(Ordering::Relaxed) {
@@ -794,28 +856,36 @@ impl State {
                             }
                         });
                     };
-                    let result = if zip_export {
-                        adapter::pack_zip(&sources, &destination, operation.clone(), notify)
-                    } else if packing {
-                        adapter::pack(&sources, &destination, operation.clone(), notify)
+                    let result = if packing {
+                        adapter::pack_checked(
+                            &sources,
+                            &destination,
+                            operation.clone(),
+                            &fence,
+                            use_library,
+                            zip_export,
+                            notify,
+                        )
                     } else {
                         let job = Job {
                             source: sources.pop().expect("single-source job"),
                             destination: destination.clone(),
                             operation: operation.clone(),
                         };
-                        if let Some(document) = document.filter(|_| {
+                        let document = document.filter(|_| {
                             matches!(
                                 operation,
                                 Operation::DecryptPassphrase(_) | Operation::DecryptIdentity { .. }
                             )
-                        }) {
-                            adapter::run_document(job, &document, unpacking, notify)
-                        } else if unpacking {
-                            adapter::unpack(job, notify)
-                        } else {
-                            adapter::run(job, notify)
-                        }
+                        });
+                        adapter::run_checked(
+                            job,
+                            document.as_ref(),
+                            &fence,
+                            use_library,
+                            unpacking,
+                            notify,
+                        )
                     };
                     let published = result.is_ok();
                     saved += usize::from(published);
@@ -834,12 +904,12 @@ impl State {
         let docs = &self.documents;
         docs.root
             .as_ref()
-            .is_some_and(|root| crate::documents::targets_library(root, path))
+            .is_some_and(|root| path.starts_with(root))
             || docs.native_root != docs.root
                 && docs
                     .native_root
                     .as_ref()
-                    .is_some_and(|root| crate::documents::targets_library(root, path))
+                    .is_some_and(|root| path.starts_with(root))
     }
 
     /// Settle the batch after all results (including any cleanup failures) have been recorded.

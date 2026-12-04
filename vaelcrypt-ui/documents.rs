@@ -7,7 +7,7 @@ use crate::{
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
-    fs::{Dir, DirBuilder, File, Metadata, OpenOptions},
+    fs::{Dir, File, Metadata, OpenOptions},
     time::SystemTime,
 };
 use rune::{FileDialogOptions, TextEdit, Tx};
@@ -24,16 +24,6 @@ use std::{
 const ARCHIVE: &str = "archive.zip";
 const PASSWORD: &str = "password.age";
 const SCAN_LIMIT: usize = 16_384;
-#[derive(Debug)]
-struct InsideLibrary;
-
-impl std::fmt::Display for InsideLibrary {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("destination is inside Documents")
-    }
-}
-
-impl std::error::Error for InsideLibrary {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -91,6 +81,7 @@ impl Stamp {
 pub(crate) struct DocumentSource {
     root: PathBuf,
     root_object: Object,
+    root_handle: Arc<Dir>,
     name: OsString,
     stamp: Stamp,
 }
@@ -98,33 +89,159 @@ pub(crate) struct DocumentSource {
 impl DocumentSource {
     /// Open the same regular document for the worker or refuse a stale or linked source.
     pub(crate) fn open(&self) -> io::Result<std::fs::File> {
-        let directory = open_root(&self.root, false)?;
+        let directory = open_root(&self.root)?;
         if Object::of(&directory.dir_metadata()?) != self.root_object {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let file = regular(&directory, &self.name)?;
+        let file = regular(&self.root_handle, &self.name)?;
         if Stamp::of(&file.metadata()?)? != self.stamp {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(file.into_std())
     }
 
-    /// Permit plaintext output only to an existing, separate directory.
-    pub(crate) fn permits_destination(&self, destination: &Path) -> bool {
-        destination
-            .parent()
-            .is_some_and(|parent| open_path(parent, false, Some(self.root_object)).is_ok())
+    /// Fast UI hint; the publisher checks the actual opened ancestry.
+    pub(crate) fn lexically_contains(&self, destination: &Path) -> bool {
+        destination.starts_with(&self.root)
     }
 
     fn matches_queued_source(&self, path: &Path) -> bool {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return false;
         };
-        open_root(parent, false)
+        open_root(parent)
             .and_then(|dir| dir.symlink_metadata(name))
             .is_ok_and(|meta| {
                 !linked(&meta) && meta.is_file() && Object::of(&meta) == self.stamp.object
             })
+    }
+}
+
+pub(crate) struct LibraryFence {
+    libraries: Vec<(PathBuf, LibraryLocation)>,
+}
+
+enum LibraryLocation {
+    Present(Dir),
+    Missing { ancestor: Dir, next: OsString },
+}
+
+pub(crate) struct LibraryReview {
+    native: Option<PathBuf>,
+    active: Option<PathBuf>,
+    held: Option<(Object, Arc<Dir>)>,
+}
+
+impl LibraryReview {
+    /// Freeze the chosen paths and a previously inspected object without I/O.
+    pub(crate) fn for_documents(docs: &Documents) -> Self {
+        Self {
+            native: docs.native_root.clone(),
+            active: docs.root.clone(),
+            held: docs
+                .inventory
+                .as_ref()
+                .map(|previous| (previous.root_object, previous.root_handle.clone())),
+        }
+    }
+
+    /// Pin both libraries, or establish absence through the no-follow walk.
+    /// This can block and runs on the file worker, not the UI thread.
+    pub(crate) fn inspect(self) -> io::Result<LibraryFence> {
+        let mut libraries = Vec::new();
+        for path in [self.native.as_ref(), self.active.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if libraries.iter().any(|(known, _)| known == path) {
+                continue;
+            }
+            let mut location = locate_root(path)?;
+            if self.active.as_ref() == Some(path)
+                && let Some((identity, previous)) = &self.held
+            {
+                if !matches!(&location, LibraryLocation::Present(dir)
+                    if dir.dir_metadata().is_ok_and(|meta| Object::of(&meta) == *identity))
+                {
+                    return Err(io::Error::other("the reviewed library changed"));
+                }
+                location = LibraryLocation::Present(previous.try_clone()?);
+            }
+            libraries.push((path.clone(), location));
+        }
+        Ok(LibraryFence { libraries })
+    }
+}
+
+impl LibraryFence {
+    /// Identify an explicit spelling of a library, including an absent one.
+    pub(crate) fn configured_root(&self, root: &Path) -> Option<bool> {
+        self.libraries
+            .iter()
+            .find(|(path, _)| path == root)
+            .map(|(_, held)| matches!(held, LibraryLocation::Present(_)))
+    }
+
+    /// Revalidate roots against snapshots and compare the actual backend's
+    /// ancestry, not a reconstruction of the requested output pathname.
+    pub(crate) fn check(
+        &self,
+        ancestry: &[std::fs::File],
+        document: Option<&DocumentSource>,
+        output: &Path,
+        ciphertext: bool,
+    ) -> vaelcrypt_core::Result<()> {
+        use vaelcrypt_core::Error::LibraryOutputBoundary;
+        let ids = ancestry
+            .iter()
+            .map(|file| {
+                file.try_clone()
+                    .and_then(|file| Dir::from_std_file(file).dir_metadata())
+                    .map(|meta| Object::of(&meta))
+            })
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|_| LibraryOutputBoundary)?;
+        if ids.is_empty() || document.is_some_and(|source| ids.contains(&source.root_object)) {
+            return Err(LibraryOutputBoundary);
+        }
+        let identity = |dir: &Dir| {
+            dir.dir_metadata()
+                .map(|meta| Object::of(&meta))
+                .map_err(|_| LibraryOutputBoundary)
+        };
+        for (root, held) in &self.libraries {
+            match (held, locate_root(root)) {
+                (LibraryLocation::Present(held), Ok(LibraryLocation::Present(current))) => {
+                    let held = identity(held)?;
+                    if held != identity(&current)? {
+                        return Err(LibraryOutputBoundary);
+                    }
+                    let direct = ciphertext && output.parent() == Some(root.as_path());
+                    if (direct && ids.last() != Some(&held)) || (!direct && ids.contains(&held)) {
+                        return Err(LibraryOutputBoundary);
+                    }
+                }
+                (
+                    LibraryLocation::Missing { ancestor, next },
+                    Ok(LibraryLocation::Missing {
+                        ancestor: current,
+                        next: current_next,
+                    }),
+                ) => {
+                    let held = identity(ancestor)?;
+                    if held != identity(&current)?
+                        || next != &current_next
+                        || (ids.last() == Some(&held)
+                            && output.file_name() == Some(next.as_os_str()))
+                        || output.starts_with(root)
+                    {
+                        return Err(LibraryOutputBoundary);
+                    }
+                }
+                _ => return Err(LibraryOutputBoundary),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -142,6 +259,7 @@ pub(crate) struct Inventory {
     pub(crate) unreadable: usize,
     pub(crate) limited: bool,
     root_object: Object,
+    root_handle: Arc<Dir>,
 }
 
 pub(crate) struct Documents {
@@ -183,11 +301,14 @@ fn default_root() -> Option<PathBuf> {
     root.is_absolute().then_some(root)
 }
 
-fn open_root(path: &Path, create: bool) -> io::Result<Dir> {
-    open_path(path, create, None)
+fn open_root(path: &Path) -> io::Result<Dir> {
+    match locate_root(path)? {
+        LibraryLocation::Present(dir) => Ok(dir),
+        LibraryLocation::Missing { .. } => Err(io::ErrorKind::NotFound.into()),
+    }
 }
 
-fn open_path(path: &Path, create: bool, excluded: Option<Object>) -> io::Result<Dir> {
+fn locate_root(path: &Path) -> io::Result<LibraryLocation> {
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -217,55 +338,21 @@ fn open_path(path: &Path, create: bool, excluded: Option<Object>) -> io::Result<
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut dir = Dir::open_ambient_dir(anchor, ambient_authority())?;
-    for part in parts.map(Some).chain([None]) {
-        if let Some(excluded) = excluded
-            && Object::of(&dir.dir_metadata()?) == excluded
-        {
-            return Err(io::Error::other(InsideLibrary));
-        }
-        let Some(part) = part else { break };
+    for part in parts {
         let name = part.as_os_str();
-        dir = match child_dir(&dir, name) {
-            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                #[cfg(unix)]
-                let options = {
-                    use cap_std::fs::DirBuilderExt;
-                    let mut options = DirBuilder::new();
-                    options.mode(0o700);
-                    options
-                };
-                #[cfg(not(unix))]
-                let options = DirBuilder::new();
-                match dir.create_dir_with(name, &options) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
-                }
-                child_dir(&dir, name)?
+        let before = match dir.symlink_metadata(name) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(LibraryLocation::Missing {
+                    ancestor: dir,
+                    next: name.to_owned(),
+                });
             }
-            result => result?,
+            Err(error) => return Err(error),
         };
+        dir = checked_child_dir(&dir, name, before)?;
     }
-    Ok(dir)
-}
-
-/// Identify plaintext output aimed into the active library even for ordinary Queue entries.
-pub(crate) fn targets_library(root: &Path, destination: &Path) -> bool {
-    if destination.starts_with(root) {
-        return true;
-    }
-    let Some(parent) = destination.parent() else {
-        return false;
-    };
-    open_root(root, false)
-        .and_then(|dir| dir.dir_metadata())
-        .is_ok_and(|meta| {
-            open_path(parent, false, Some(Object::of(&meta))).is_err_and(|error| {
-                error
-                    .get_ref()
-                    .is_some_and(|reason| reason.is::<InsideLibrary>())
-            })
-        })
+    Ok(LibraryLocation::Present(dir))
 }
 
 fn linked(meta: &Metadata) -> bool {
@@ -282,7 +369,10 @@ fn linked(meta: &Metadata) -> bool {
 }
 
 fn child_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
-    let before = parent.symlink_metadata(name)?;
+    checked_child_dir(parent, name, parent.symlink_metadata(name)?)
+}
+
+fn checked_child_dir(parent: &Dir, name: &OsStr, before: Metadata) -> io::Result<Dir> {
     if linked(&before) || !before.is_dir() {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -405,16 +495,11 @@ fn is_tar(name: &str) -> bool {
     .any(|suffix| name.ends_with(suffix))
 }
 
-fn scan_inventory(
-    path: &Path,
-    create: bool,
-    stop: &AtomicBool,
-    limit: usize,
-) -> io::Result<Inventory> {
+fn scan_inventory(path: &Path, stop: &AtomicBool, limit: usize) -> io::Result<Inventory> {
     if stop.load(Ordering::Relaxed) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let root = open_root(path, create)?;
+    let root = open_root(path)?;
     let root_meta = root.dir_metadata()?;
     let mut result = Inventory {
         rows: Vec::new(),
@@ -423,6 +508,7 @@ fn scan_inventory(
         unreadable: 0,
         limited: false,
         root_object: Object::of(&root_meta),
+        root_handle: Arc::new(root.try_clone()?),
     };
     for (index, entry) in root.entries()?.enumerate() {
         if stop.load(Ordering::Relaxed) {
@@ -477,8 +563,8 @@ fn scan_inventory(
 }
 
 #[cfg(test)]
-fn inventory(path: &Path, create: bool) -> io::Result<Inventory> {
-    scan_inventory(path, create, &AtomicBool::new(false), SCAN_LIMIT)
+fn inventory(path: &Path) -> io::Result<Inventory> {
+    scan_inventory(path, &AtomicBool::new(false), SCAN_LIMIT)
 }
 
 /// Display a native path without conflating control characters or undecodable names.
@@ -516,7 +602,10 @@ impl State {
 
     /// Create just the selected missing directory chain, with no link traversal.
     pub(crate) fn create_documents(&mut self, _: &mut Tx) {
-        if self.documents.problem == Some(io::ErrorKind::NotFound) {
+        if cfg!(target_os = "linux")
+            && self.documents.root == self.documents.native_root
+            && self.documents.problem == Some(io::ErrorKind::NotFound)
+        {
             self.scan_documents(true);
         }
     }
@@ -539,7 +628,34 @@ impl State {
         if std::thread::Builder::new()
             .name("ciphertext-inventory".into())
             .spawn(move || {
-                let result = scan_inventory(&path, create, &stop, SCAN_LIMIT);
+                let result = if create {
+                    #[cfg(target_os = "linux")]
+                    if stop.load(Ordering::Relaxed) {
+                        Err(io::ErrorKind::Interrupted.into())
+                    } else {
+                        vaelcrypt_core::VerifiedCiphertextTarget::create_library(&path)
+                            .map_err(|error| {
+                                io::Error::new(
+                                    if matches!(
+                                        &error,
+                                        vaelcrypt_core::Error::LibraryFilesystemUnsupported
+                                    ) {
+                                        io::ErrorKind::Unsupported
+                                    } else if matches!(&error, vaelcrypt_core::Error::ArchiveDestinationIo(io) if io.kind() == io::ErrorKind::NotFound) {
+                                        io::ErrorKind::NotFound
+                                    } else {
+                                        io::ErrorKind::PermissionDenied
+                                    },
+                                    error,
+                                )
+                            })
+                            .and_then(|()| scan_inventory(&path, &stop, SCAN_LIMIT))
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Err(io::ErrorKind::Unsupported.into())
+                } else {
+                    scan_inventory(&path, &stop, SCAN_LIMIT)
+                };
                 handle.update(move |s, _| {
                     let docs = &mut s.documents;
                     docs.loading = false;
@@ -555,7 +671,12 @@ impl State {
                             docs.inventory = Some(inventory);
                             docs.problem = None;
                         }
-                        Err(error) => docs.problem = Some(error.kind()),
+                        Err(error) => {
+                            docs.problem = Some(error.kind());
+                            if create && error.kind() == io::ErrorKind::NotFound {
+                                docs.notice = Some("The native app-data base must already exist. Set it up outside Rune or choose an existing trusted folder.");
+                            }
+                        }
                     }
                 });
             })
@@ -610,7 +731,7 @@ impl State {
         if docs.loading || docs.problem.is_some() || self.page != Page::Documents {
             return;
         }
-        let same = open_root(path, false)
+        let same = open_root(path)
             .and_then(|dir| dir.dir_metadata())
             .is_ok_and(|meta| Object::of(&meta) == inventory.root_object);
         docs.notice = if !same {
@@ -649,6 +770,7 @@ impl State {
         let source = DocumentSource {
             root: root.clone(),
             root_object: inventory.root_object,
+            root_handle: inventory.root_handle.clone(),
             name: row.name.clone(),
             stamp: row.stamp,
         };
@@ -716,11 +838,12 @@ mod tests {
         let temp = fixture_root();
         let path = temp.path().join("docs");
         assert_eq!(
-            inventory(&path, false).err().unwrap().kind(),
+            inventory(&path).err().unwrap().kind(),
             io::ErrorKind::NotFound
         );
         assert!(!path.exists(), "refresh must not create directories");
-        assert!(inventory(&path, true).unwrap().rows.is_empty());
+        fs::create_dir(&path).unwrap();
+        assert!(inventory(&path).unwrap().rows.is_empty());
         for name in ["bundle", "incomplete", "unrelated", ".vaelcrypt-stage-test"] {
             fs::create_dir(path.join(name)).unwrap();
         }
@@ -741,7 +864,7 @@ mod tests {
         ] {
             fs::write(path.join(file), contents).unwrap();
         }
-        let found = inventory(&path, false).unwrap();
+        let found = inventory(&path).unwrap();
         let files: Vec<_> = found
             .rows
             .iter()
@@ -764,7 +887,7 @@ mod tests {
         fs::write(path.join("Archive.ZIP"), ZIP).unwrap();
         fs::write(path.join("Password.AGE"), AGE).unwrap();
         fs::write(path.join("Mixed-case.AGE"), AGE).unwrap();
-        let found = inventory(&path, false).unwrap();
+        let found = inventory(&path).unwrap();
         assert_eq!(found.rows.len(), 8);
         assert!(
             found
@@ -787,24 +910,20 @@ mod tests {
     }
 
     #[test]
-    fn large_scans_report_partial_results_and_cancel_before_creating() {
+    fn large_scans_report_partial_results_and_cancel_before_opening() {
         let temp = fixture_root();
         for n in 0..5 {
             fs::write(temp.path().join(format!("{n}.age")), AGE).unwrap();
         }
         let stop = AtomicBool::new(false);
-        let result = scan_inventory(temp.path(), false, &stop, 4).unwrap();
+        let result = scan_inventory(temp.path(), &stop, 4).unwrap();
         assert!(result.limited);
         assert_eq!(result.rows.len(), 4);
-        assert!(
-            !scan_inventory(temp.path(), false, &stop, 5)
-                .unwrap()
-                .limited
-        );
+        assert!(!scan_inventory(temp.path(), &stop, 5).unwrap().limited);
         stop.store(true, Ordering::Relaxed);
         let path = temp.path().join("not-created");
         assert_eq!(
-            scan_inventory(&path, true, &stop, SCAN_LIMIT)
+            scan_inventory(&path, &stop, SCAN_LIMIT)
                 .err()
                 .unwrap()
                 .kind(),
@@ -812,6 +931,92 @@ mod tests {
         );
         assert!(!path.exists());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 5);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opened_plaintext_ancestry_blocks_parent_components_and_changed_libraries() {
+        let home = directories::BaseDirs::new().unwrap();
+        let temp = tempfile::tempdir_in(home.home_dir()).unwrap();
+        let docs = temp.path().join("library");
+        let peer = temp.path().join("peer");
+        fs::create_dir(&docs).unwrap();
+        fs::create_dir(&peer).unwrap();
+        let fence = LibraryReview::for_documents(&Documents {
+            native_root: Some(docs.clone()),
+            root: Some(docs.clone()),
+            ..Documents::default()
+        })
+        .inspect()
+        .unwrap();
+        let output = peer.join("../library/plain");
+        assert!(matches!(
+            vaelcrypt_core::write_checked_private_file(
+                &output,
+                &|chain| fence.check(chain, None, &output, false),
+                |_| panic!("must not stage plaintext")
+            ),
+            Err(vaelcrypt_core::Error::LibraryOutputBoundary)
+        ));
+        assert!(!docs.join("plain").exists());
+        fs::rename(&docs, temp.path().join("old-library")).unwrap();
+        fs::create_dir(&docs).unwrap();
+        let output = peer.join("plain");
+        assert!(matches!(
+            vaelcrypt_core::write_checked_private_file(
+                &output,
+                &|chain| fence.check(chain, None, &output, false),
+                |_| panic!("must not stage plaintext")
+            ),
+            Err(vaelcrypt_core::Error::LibraryOutputBoundary)
+        ));
+        assert_eq!(peer.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn reviewed_library_handle_rejects_replacement_before_worker_acquisition() {
+        let temp = fixture_root();
+        let library = temp.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let docs = Documents {
+            native_root: Some(library.clone()),
+            root: Some(library.clone()),
+            inventory: Some(inventory(&library).unwrap()),
+            ..Documents::default()
+        };
+        let review = LibraryReview::for_documents(&docs);
+        fs::rename(&library, temp.path().join("prior")).unwrap();
+        fs::create_dir(&library).unwrap();
+        assert!(review.inspect().is_err());
+        assert_eq!(library.read_dir().unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn absent_library_reserves_the_missing_edge_under_its_held_parent() {
+        let home = directories::BaseDirs::new().unwrap();
+        let temp = tempfile::tempdir_in(home.home_dir()).unwrap();
+        let app = temp.path().join("vaelcrypt");
+        let docs = app.join("docs");
+        let peer = temp.path().join("peer");
+        fs::create_dir(&peer).unwrap();
+        let fence = LibraryReview::for_documents(&Documents {
+            native_root: Some(docs.clone()),
+            root: Some(docs),
+            ..Documents::default()
+        })
+        .inspect()
+        .unwrap();
+        let output = peer.join("../vaelcrypt");
+        assert!(matches!(
+            vaelcrypt_core::write_checked_private_file(
+                &output,
+                &|chain| fence.check(chain, None, &output, false),
+                |_| panic!("secret output would claim the missing app directory"),
+            ),
+            Err(vaelcrypt_core::Error::LibraryOutputBoundary)
+        ));
+        assert!(!app.exists());
     }
 
     #[test]
@@ -825,7 +1030,7 @@ mod tests {
             page: Page::Documents,
             documents: Documents {
                 root: Some(temp.path().into()),
-                inventory: Some(inventory(temp.path(), false).unwrap()),
+                inventory: Some(inventory(temp.path()).unwrap()),
                 ..Documents::default()
             },
             ..State::default()
@@ -873,7 +1078,7 @@ mod tests {
             documents: Documents {
                 root: Some(docs.clone()),
                 detail: Some(0),
-                inventory: Some(inventory(&docs, false).unwrap()),
+                inventory: Some(inventory(&docs).unwrap()),
                 ..Documents::default()
             },
             ..State::default()
@@ -890,9 +1095,9 @@ mod tests {
         assert_eq!(rt.state.queue.len(), 1);
         let source = rt.state.queue[0].document_source.as_ref().unwrap();
         assert!(source.open().is_ok());
-        assert!(!source.permits_destination(&docs.join("one")));
-        assert!(!source.permits_destination(&docs.join("sub/one")));
-        assert!(source.permits_destination(&outside.join("one")));
+        assert!(source.lexically_contains(&docs.join("one")));
+        assert!(source.lexically_contains(&docs.join("sub/one")));
+        assert!(!source.lexically_contains(&outside.join("one")));
         fs::rename(&filename, docs.join("moved.age")).unwrap();
         fs::write(&filename, AGE).unwrap();
         assert!(source.open().is_err());
@@ -903,7 +1108,7 @@ mod tests {
                 assert!(matches!(s.phase, Phase::Error(message) if message.contains("outside Documents")));
             }
             s.page = Page::Documents;
-            s.documents.inventory = Some(inventory(&docs, false).unwrap());
+            s.documents.inventory = Some(inventory(&docs).unwrap());
             s.documents.detail = Some(1); // moved.age sorts before one.age
             s.queue[0].saved_to = Some(outside.join("one"));
             s.queue[0].document_source = None;
@@ -929,8 +1134,8 @@ mod tests {
         symlink(&external, docs.join("junction")).unwrap();
         symlink(external.join("one.age"), docs.join("link.age")).unwrap();
         symlink(external.join("one.age"), docs.join("pair/password.age")).unwrap();
-        assert!(inventory(&docs, false).unwrap().rows.is_empty());
-        assert!(inventory(&docs.join("junction/new"), true).is_err());
+        assert!(inventory(&docs).unwrap().rows.is_empty());
+        assert!(inventory(&docs.join("junction/new")).is_err());
         assert!(!external.join("new").exists());
     }
 }

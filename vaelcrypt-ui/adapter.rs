@@ -37,7 +37,7 @@ pub(crate) enum Progress {
     Saving,
 }
 
-/// Successful queue work. Only tree publication has a parent-sync status.
+/// Successful queue work, including published files whose parent sync failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Completion {
     Saved,
@@ -59,6 +59,8 @@ pub(crate) enum Failure {
     Source,
     DocumentSource,
     DocumentsDestination,
+    VerifiedOutputUnsupported,
+    LibraryFilesystemUnsupported,
     Destination,
     Exists,
     ArchiveExists,
@@ -96,7 +98,13 @@ impl Failure {
                 "The Documents source changed. Remove it from Queue, then refresh Documents and select it again."
             }
             Self::DocumentsDestination => {
-                "Choose an existing, safe plaintext output folder outside Documents."
+                "The output or library could not be verified. Choose a trusted destination; plaintext must stay outside Documents."
+            }
+            Self::VerifiedOutputUnsupported => {
+                "Verified desktop output is unavailable for this platform or filesystem. Nothing was published."
+            }
+            Self::LibraryFilesystemUnsupported => {
+                "Automatic Documents output requires a verified local Btrfs directory. Choose a different trusted output."
             }
             Self::Destination => "Couldn’t save the output. Check the destination and permissions.",
             Self::Exists => "Output already exists. Choose a new path with Output… and retry.",
@@ -175,6 +183,7 @@ impl Failure {
 }
 
 /// Create one ZIP directory for trusted public recipients; the worker never exposes its password.
+#[cfg(all(test, any(target_os = "macos", windows)))]
 pub(crate) fn pack_zip(
     inputs: &[PathBuf],
     destination: &Path,
@@ -213,29 +222,41 @@ fn zip_error(error: Error) -> Failure {
 }
 
 /// Run on a worker. No destination is published for an incomplete or invalid stream.
+#[cfg(all(
+    test,
+    any(target_os = "linux", feature = "experimental-private-output")
+))]
 pub(crate) fn run(job: Job, mut notify: impl FnMut(Progress)) -> Result<Completion, Failure> {
-    run_file(job, None, false, &mut notify)
+    run_file(job, None, None, false, &mut notify)
 }
 
 /// Unlocks and extracts one archive via the core, not through a plaintext file or pipe.
+#[cfg(all(test, any(target_os = "macos", windows)))]
 pub(crate) fn unpack(job: Job, mut notify: impl FnMut(Progress)) -> Result<Completion, Failure> {
-    run_file(job, None, true, &mut notify)
+    run_file(job, None, None, true, &mut notify)
 }
 
-/// Use the verified directory-relative source, not a later path lookup.
-pub(crate) fn run_document(
+/// Run a desktop file job with the protected library checked by the publisher.
+pub(crate) fn run_checked(
     job: Job,
-    source: &crate::documents::DocumentSource,
+    source: Option<&crate::documents::DocumentSource>,
+    fence: &crate::documents::LibraryFence,
+    use_library: bool,
     unpack: bool,
     notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
-    if !source.permits_destination(&job.destination) {
-        return Err(Failure::DocumentsDestination);
+    if !cfg!(target_os = "linux") {
+        return Err(Failure::VerifiedOutputUnsupported);
     }
-    run_file(job, Some(source), unpack, notify)
+    run_file(job, source, Some((fence, use_library)), unpack, notify)
 }
 
 /// Seals pending files and folders together, atomically publishing one ciphertext.
+#[cfg(all(
+    test,
+    any(target_os = "macos", windows),
+    feature = "experimental-archive-output"
+))]
 pub(crate) fn pack(
     inputs: &[PathBuf],
     destination: &Path,
@@ -256,9 +277,107 @@ pub(crate) fn pack(
         })
 }
 
+/// Seal an archive or recipient ZIP through the acquired ciphertext target.
+pub(crate) fn pack_checked(
+    inputs: &[PathBuf],
+    destination: &Path,
+    operation: Operation,
+    fence: &crate::documents::LibraryFence,
+    use_library: bool,
+    zip: bool,
+    mut notify: impl FnMut(Progress),
+) -> Result<Completion, Failure> {
+    #[cfg(target_os = "linux")]
+    {
+        notify(Progress::Preparing);
+        let map_error = |error| match error {
+            Error::OutputExists => Failure::ArchiveExists,
+            other => output_error(other),
+        };
+        let target = acquire_ciphertext(destination, fence, use_library).map_err(map_error)?;
+        let mode = match (&operation, zip) {
+            (Operation::EncryptRecipients(recipients), true) => {
+                return core::create_recipient_zip_to(inputs, target, recipients)
+                    .map(Completion::from)
+                    .map_err(zip_error);
+            }
+            (Operation::EncryptPassphrase(passphrase), false) => {
+                Encryption::Passphrase(passphrase.clone())
+            }
+            (Operation::EncryptRecipients(recipients), false) => Encryption::Recipients(recipients),
+            _ => return Err(Failure::ZipFailed),
+        };
+        core::create_archive_to(inputs, target, mode)
+            .map(Completion::from)
+            .map_err(map_error)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (
+            inputs,
+            destination,
+            operation,
+            fence,
+            use_library,
+            zip,
+            &mut notify,
+        );
+        Err(if zip {
+            zip_error(Error::ZipUnsupported)
+        } else {
+            Failure::VerifiedOutputUnsupported
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_ciphertext(
+    path: &Path,
+    fence: &crate::documents::LibraryFence,
+    use_library: bool,
+) -> core::Result<core::VerifiedCiphertextTarget> {
+    let target = core::VerifiedCiphertextTarget::acquire(path, &|chain| {
+        fence.check(chain, None, path, true)
+    })?;
+    if use_library
+        || path
+            .parent()
+            .is_some_and(|path| fence.configured_root(path).is_some())
+    {
+        target.require_library_filesystem()?;
+    }
+    Ok(target)
+}
+
+fn seal_checked(
+    path: &Path,
+    policy: Option<(&crate::documents::LibraryFence, bool)>,
+    write: impl FnOnce(&mut File) -> core::Result<()>,
+) -> core::Result<Completion> {
+    #[cfg(target_os = "linux")]
+    if let Some((fence, use_library)) = policy {
+        return acquire_ciphertext(path, fence, use_library)?
+            .seal(write)
+            .map(Completion::from);
+    }
+    if policy.is_some() {
+        return Err(Error::ArchiveUnsupported(
+            "verified ciphertext output unavailable",
+        ));
+    }
+    #[cfg(test)]
+    return core::write_new_ciphertext_file(path, write).map(|()| Completion::Saved);
+    #[cfg(not(test))]
+    {
+        let _ = (path, write);
+        Err(Error::LibraryOutputBoundary)
+    }
+}
+
 fn run_file(
     job: Job,
     document: Option<&crate::documents::DocumentSource>,
+    policy: Option<(&crate::documents::LibraryFence, bool)>,
     unpack: bool,
     mut notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
@@ -290,7 +409,7 @@ fn run_file(
     let identities;
     let result = match job.operation {
         Operation::EncryptPassphrase(passphrase) => {
-            core::write_new_ciphertext_file(&job.destination, |output| {
+            seal_checked(&job.destination, policy, |output| {
                 core::encrypt(
                     &mut input,
                     output,
@@ -300,10 +419,9 @@ fn run_file(
                 (input.notify)(Progress::Saving);
                 Ok(())
             })
-            .map(|()| Completion::Saved)
         }
         Operation::EncryptRecipients(recipients) => {
-            core::write_new_ciphertext_file(&job.destination, |output| {
+            seal_checked(&job.destination, policy, |output| {
                 core::encrypt(
                     &mut input,
                     output,
@@ -313,7 +431,6 @@ fn run_file(
                 (input.notify)(Progress::Saving);
                 Ok(())
             })
-            .map(|()| Completion::Saved)
         }
         operation => {
             let mode = match operation {
@@ -329,10 +446,21 @@ fn run_file(
                 }
                 _ => unreachable!("encryption is handled above"),
             };
+            let check = |ancestry: &[File]| {
+                if let Some((fence, _)) = policy {
+                    return fence.check(ancestry, document, &job.destination, false);
+                }
+                if cfg!(test) {
+                    Ok(())
+                } else {
+                    Err(Error::LibraryOutputBoundary)
+                }
+            };
             if unpack {
-                core::extract_archive(&mut input, &job.destination, mode).map(Completion::from)
+                core::extract_checked_archive(&mut input, &job.destination, mode, None, &check)
+                    .map(Completion::from)
             } else {
-                core::write_new_file(&job.destination, |output| {
+                core::write_checked_private_file(&job.destination, &check, |output| {
                     core::decrypt(&mut input, output, mode)?;
                     (input.notify)(Progress::Saving);
                     Ok(())
@@ -359,6 +487,8 @@ fn run_file(
 
 fn output_error(error: Error) -> Failure {
     match error {
+        Error::LibraryOutputBoundary => Failure::DocumentsDestination,
+        Error::LibraryFilesystemUnsupported => Failure::LibraryFilesystemUnsupported,
         Error::OutputExists => Failure::Exists,
         Error::PrivateOutputUnsupported | Error::KeyGenerationUnsupported => {
             Failure::PrivateOutputUnsupported

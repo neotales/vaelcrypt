@@ -35,7 +35,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                 "This location is not a plain directory or includes a link or junction. Choose a different folder."
             }
             ErrorKind::InvalidInput | ErrorKind::Unsupported => {
-                "Choose an absolute folder. UNC and device paths are not supported."
+                "The location or filesystem is unsupported. Choose an absolute folder; native library creation currently requires local Btrfs."
             }
             _ => "Couldn’t read the Documents location. Check the folder and refresh.",
         })
@@ -47,7 +47,11 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
     col().w_full().gap(10.0)
         .child(ink("Documents", TextStyle::new(25.0, 650.0), p.ink).role("heading"))
         .child(ink("Candidates identified by format markers, not validated contents. Filenames, sizes, counts and timestamps remain visible; ZIP can also reveal archive metadata.", BODY, p.quiet).wrap())
-        .child(ink("Rune can browse and queue recognized age files here. Choose a different destination when saving new output.", BODY, p.quiet).wrap())
+        .child(ink(if cfg!(target_os = "linux") {
+            "This is the default for new ciphertext when the library is verified. Create the native folder here first if needed. Plaintext stays outside Documents."
+        } else {
+            "Verified desktop publication is unavailable on this build. Browsing remains available."
+        }, BODY, p.quiet).wrap())
         .child(panel
             .child(ink("LIBRARY LOCATION", MICRO, p.accent))
             .child(ink(docs.root.as_ref().map(|path| path_text(path.as_os_str())).unwrap_or_else(|| "No location selected".into()), BODY, p.ink).wrap_anywhere().selectable(true))
@@ -55,7 +59,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                 .child(button(p, "documents-choose", "Choose location…", false, enabled, State::choose_documents))
                 .child(button(p, "documents-open", "Open folder", false, ready, State::reveal_documents))
                 .child(button(p, "documents-refresh", "Refresh", false, enabled && !docs.loading && docs.root.is_some(), State::refresh_documents))
-                .children((docs.problem == Some(ErrorKind::NotFound)).then(|| button(
+                .children((cfg!(target_os = "linux") && docs.root == docs.native_root && docs.problem == Some(ErrorKind::NotFound)).then(|| button(
                     p, "documents-create", "Create folder", true, enabled && !docs.loading, State::create_documents))))
             .children(status.map(|status| ink(status, BODY, p.quiet).wrap().role("status")))
             .children(docs.notice.map(|notice| ink(notice, BODY, p.warning).wrap().role("status")))
@@ -83,7 +87,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                             "An encryption flag was found in the first ZIP entry. Other entries have not been inspected. Rune does not extract ZIP files."
                         }, BODY, p.quiet).wrap())
                         .children(item.kind.is_age().then(|| {
-                            let valid = ready && Pattern::parse(&docs.search.text).is_ok();
+                            let valid = cfg!(target_os = "linux") && ready && Pattern::parse(&docs.search.text).is_ok();
                             row().w_full().flex_wrap().gap(8.0)
                                 .child(button(p, "document-decrypt", "Queue to decrypt…", false, valid && PRIVATE_FILE_OUTPUT_AVAILABLE,
                                     |s, tx| s.queue_document(false, tx)))

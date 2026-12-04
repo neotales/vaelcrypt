@@ -720,14 +720,64 @@ fn zip_export_requires_recipients_and_has_no_decrypt_mode() {
     assert_eq!(rt.state.pending(), 1);
     assert_eq!(
         rt.state.archive_destination(),
-        temp.path().join("zip-delivery")
+        rt.state
+            .documents
+            .root
+            .as_ref()
+            .unwrap()
+            .join("zip-delivery")
     );
-    assert!(!rt.state.archive_destination().exists());
+    assert!(!temp.path().join("zip-delivery").exists());
     click(&mut rt, "start");
     assert!(matches!(rt.state.phase, Phase::Error(_)));
+    click(&mut rt, "destination");
+    let explicit = temp.path().join("explicit-delivery");
+    rt.resolve_file_dialog(Some(explicit.clone())).unwrap();
+    rt.frame(0.04);
+    assert_eq!(rt.state.archive_destination(), explicit);
+    assert!(!rt.state.defaults_to_library());
+    click(&mut rt, "archive-output-reset");
+    assert!(rt.state.defaults_to_library());
+    assert!(
+        rt.state
+            .archive_destination()
+            .starts_with(rt.state.documents.root.as_ref().unwrap())
+    );
+    assert!(!explicit.exists());
     click(&mut rt, "decrypt-mode");
     assert!(!rt.state.zip_export);
     assert!(rt.find("zip-mode").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn absent_library_locator_requires_an_explicit_encryption_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("plaintext");
+    fs::write(&source, b"synthetic fixture").unwrap();
+    let mut state = State::default();
+    state.documents.root = None;
+    state.documents.native_root = None;
+    let mut rt = Runtime::new(state, render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    let target = rt.find("source-drop");
+    rt.drop_files(vec![source], target);
+    rt.frame(0.02);
+    assert!(format!("{:?}", rt.accessibility_tree()).contains("Output: choose a destination"));
+    click(&mut rt, "start");
+    assert!(
+        format!("{:?}", rt.accessibility_tree()).contains("No native Documents path is available")
+    );
+    click(&mut rt, "destination");
+    let explicit = dir.path().join("explicit-folder");
+    fs::create_dir(&explicit).unwrap();
+    rt.resolve_file_dialog(Some(explicit.clone())).unwrap();
+    rt.frame(0.04);
+    assert_eq!(
+        rt.state.destination(&rt.state.queue[0]),
+        explicit.join("plaintext.age")
+    );
+    assert!(!dir.path().join("plaintext.age").exists());
 }
 
 #[cfg(target_os = "linux")]

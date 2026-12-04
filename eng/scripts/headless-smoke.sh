@@ -15,10 +15,10 @@ mkdir "$work/decrypted"
 export XDG_RUNTIME_DIR="$work/runtime"
 export XDG_CONFIG_HOME="$work/config"
 export XDG_DATA_HOME="$work/data"
+docs="$XDG_DATA_HOME/vaelcrypt/docs"
 mkdir -p "$XDG_CONFIG_HOME/vaelcrypt"
 binary="$target/debug/vaelcrypt-ui"
 printf 'headless fixture\n' > "$work/one.txt"
-printf 'existing output\n' > "$work/two.txt.age"
 printf 'second headless fixture\n' > "$work/two.txt"
 printf 'new headless fixture\n' > "$work/new.txt"
 age-keygen -o "$work/identity" 2>/dev/null
@@ -32,6 +32,7 @@ python3 - "$work" "$(age-keygen -y "$work/identity")" "$archive_work" <<'PY'
 import json, pathlib, sys
 work = pathlib.Path(sys.argv[1])
 archive = pathlib.Path(sys.argv[3])
+docs = work / "data/vaelcrypt/docs"
 drop = {"t": 0.1, "drop_files": {"paths": [str(work / "one.txt"), str(work / "two.txt")], "key": "source-drop"}}
 fixtures = {
     "appearance-light": [
@@ -55,7 +56,7 @@ fixtures = {
         {"t": 1.5, "type": "tap", "key": "set-sender"},
     ],
     "decrypt": [
-        {"t": 0.1, "drop_files": {"paths": [str(work / "one.txt.age")], "key": "source-drop"}},
+        {"t": 0.1, "drop_files": {"paths": [str(docs / "one.txt.age")], "key": "source-drop"}},
         {"t": 0.3, "type": "tap", "key": "decrypt-mode"},
         {"t": 0.5, "type": "tap", "key": "key-mode"},
         {"t": 0.7, "type": "tap", "key": "identity"},
@@ -147,8 +148,8 @@ fixtures["keybook-sender-overlap"] = [
     {"t": 3.2, "type": "tap", "key": "start"},
 ]
 fixtures["keybook-new-file"] = fixtures["keybook-run"] + [
-    {"t": 3.2, "drop_files": {"paths": [str(work / "new.txt")], "key": "source-drop"}},
-    {"t": 3.6, "type": "tap", "key": "start"},
+    {"t": 4.2, "drop_files": {"paths": [str(work / "new.txt")], "key": "source-drop"}},
+    {"t": 4.65, "type": "tap", "key": "start"},
 ]
 fixtures["keybook-remove-preview"] = [
     {"t": 0.1, "type": "tap", "key": "nav-groups"},
@@ -208,13 +209,13 @@ fixtures["archive-extract-missing"] = fixtures["archive-extract"][:-1] + [
 documents = [{"t": 0.1, "type": "tap", "key": "nav-documents"}]
 fixtures["documents-empty"] = documents
 fixtures["documents-create"] = documents + [{"t": 0.65, "type": "tap", "key": "documents-create"}]
-fixtures["documents-blocked-output"] = [
+fixtures["documents-explicit"] = [
     drop,
     {"t": 0.3, "type": "tap", "key": "key-mode"},
     {"t": 0.5, "type": "tap", "key": "recipient"},
     {"t": 0.7, "paste": sys.argv[2]},
     {"t": 1.0, "type": "tap", "key": "destination"},
-    {"t": 1.2, "type": "file-dialog", "path": str(work / "data/vaelcrypt/docs")},
+    {"t": 1.2, "type": "file-dialog", "path": str(archive)},
     {"t": 1.5, "type": "tap", "key": "start"},
 ]
 fixtures["documents-browse"] = documents + [
@@ -249,12 +250,25 @@ python3 "$(dirname "$0")/progress-tty-smoke.py" "$target/debug/vcrypt"
 python3 "$(dirname "$0")/vault-tty-smoke.py" "$target/debug/vcrypt"
 render --script "$work/drop.json" --frames 36 --tree "$work/drop-tree.json"
 test ! -e "$work/one.txt.age"
+test ! -e "$docs"
+grep -Fq "$docs" "$work/drop-tree.json"
 grep -q 'FILE QUEUE.*2' "$work/drop-tree.json"
+render --script "$work/documents-empty.json" --frames 65 --realtime --tree "$work/documents-empty-tree.json"
+grep -Fq 'This folder does not exist' "$work/documents-empty-tree.json"
+test ! -e "$docs"
+render --script "$work/run.json" --frames 120 --realtime --tree "$work/documents-missing-tree.json"
+grep -Fq 'Create the Documents folder or choose another output' "$work/documents-missing-tree.json"
+test ! -e "$docs"
+test ! -e "$work/one.txt.age"
+render --script "$work/documents-create.json" --frames 85 --realtime --tree "$work/documents-create-tree.json"
+test "$(stat -c '%a' "$docs")" = 700
+grep -Fq 'No recognized encrypted documents.' "$work/documents-create-tree.json"
+printf 'existing output\n' > "$docs/two.txt.age"
 render --script "$work/run.json" --frames 120 --realtime --tree "$work/run-tree.json"
-test -f "$work/one.txt.age" || { echo "Explicit start did not save the first fixture." >&2; exit 1; }
-age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
-age --decrypt -i "$work/sender" "$work/one.txt.age" | cmp "$work/one.txt" -
-printf 'existing output\n' | cmp "$work/two.txt.age" -
+test -f "$docs/one.txt.age" || { echo "Explicit start did not save the first fixture." >&2; exit 1; }
+age --decrypt -i "$work/identity" "$docs/one.txt.age" | cmp "$work/one.txt" -
+age --decrypt -i "$work/sender" "$docs/one.txt.age" | cmp "$work/one.txt" -
+printf 'existing output\n' | cmp "$docs/two.txt.age" -
 grep -q '1 saved, 1 failed' "$work/run-tree.json"
 grep -q 'FILE QUEUE.*2' "$work/run-tree.json"
 render --script "$work/decrypt.json" --frames 126 --realtime --tree "$work/decrypt-tree.json"
@@ -269,14 +283,14 @@ if grep -q 'synthetic-ssh-fixture' "$work/ssh-entry-tree.json"; then
     echo "The headless tree must not contain a passphrase." >&2
     exit 1
 fi
-rm "$work/one.txt.age"
+rm "$docs/one.txt.age"
 render --script "$work/opt-out.json" --frames 120 --realtime --tree "$work/opt-out-tree.json"
-age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
-if age --decrypt -i "$work/sender" "$work/one.txt.age" >/dev/null 2>&1; then
+age --decrypt -i "$work/identity" "$docs/one.txt.age" | cmp "$work/one.txt" -
+if age --decrypt -i "$work/sender" "$docs/one.txt.age" >/dev/null 2>&1; then
     echo "Sender must not have access after opting out." >&2
     exit 1
 fi
-rm "$work/one.txt.age"
+rm "$docs/one.txt.age"
 "$binary" --size 600x650 --scale 2 --script "$work/keybook-preview.json" \
     --frames 230 --realtime --tree "$work/keybook-preview-tree.json"
 empty_group="$("$target/debug/vcrypt" group show team)"
@@ -285,7 +299,7 @@ grep -q 'Review additions to team' "$work/keybook-preview-tree.json"
 grep -q 'Contact · alice' "$work/keybook-preview-tree.json"
 grep -q 'Contact · bob' "$work/keybook-preview-tree.json"
 render --script "$work/keybook.json" --frames 270 --realtime --tree "$work/keybook-tree.json"
-test ! -e "$work/one.txt.age"
+test ! -e "$docs/one.txt.age"
 printf 'alice\nbob\n' | cmp - <("$target/debug/vcrypt" group show team)
 grep -q 'team.*2 direct members' "$work/keybook-tree.json"
 "$target/debug/vcrypt" group create overlap
@@ -298,32 +312,32 @@ for source in 'Contact · alice' 'Group · overlap' 'Group · team'; do
     grep -Fq "\"text\": \"$source\"" "$selection_tree"
     grep -Fq "From $source" "$selection_tree"
 done
-test ! -e "$work/one.txt.age"
+test ! -e "$docs/one.txt.age"
 render --script "$work/keybook-run.json" --frames 216 --realtime --tree "$work/keybook-run-tree.json"
 grep -q '2 confirmed cached keys' "$work/keybook-run-tree.json"
-age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
-age --decrypt -i "$work/bob" "$work/one.txt.age" | cmp "$work/one.txt" -
-if age --decrypt -i "$work/sender" "$work/one.txt.age" >/dev/null 2>&1; then
+age --decrypt -i "$work/identity" "$docs/one.txt.age" | cmp "$work/one.txt" -
+age --decrypt -i "$work/bob" "$docs/one.txt.age" | cmp "$work/one.txt" -
+if age --decrypt -i "$work/sender" "$docs/one.txt.age" >/dev/null 2>&1; then
     echo "Cached recipient selection must preserve sender opt-out." >&2
     exit 1
 fi
-rm "$work/one.txt.age"
-render --script "$work/keybook-new-file.json" --frames 250 --realtime --tree "$work/keybook-new-file-tree.json"
-test -f "$work/one.txt.age"
-test ! -e "$work/new.txt.age"
+rm "$docs/one.txt.age"
+"$binary" --size 700x1300 --scale 1 --script "$work/keybook-new-file.json" --frames 310 --realtime --tree "$work/keybook-new-file-tree.json"
+test -f "$docs/one.txt.age"
+test ! -e "$docs/new.txt.age"
 grep -q 'Review the cached keys before using them for newly queued files' "$work/keybook-new-file-tree.json"
-rm "$work/one.txt.age"
+rm "$docs/one.txt.age"
 "$target/debug/vcrypt" key self set "$(age-keygen -y "$work/identity")"
 render --script "$work/keybook-sender-overlap.json" --frames 250 --realtime --tree "$work/keybook-sender-overlap-tree.json"
-python3 - "$work/one.txt.age" <<'PY'
+python3 - "$docs/one.txt.age" <<'PY'
 import pathlib, sys
 header, _ = pathlib.Path(sys.argv[1]).read_bytes().split(b"\n--- ", 1)
 assert sum(line.startswith(b"-> X25519 ") for line in header.splitlines()) == 2
 PY
-age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
-age --decrypt -i "$work/bob" "$work/one.txt.age" | cmp "$work/one.txt" -
+age --decrypt -i "$work/identity" "$docs/one.txt.age" | cmp "$work/one.txt" -
+age --decrypt -i "$work/bob" "$docs/one.txt.age" | cmp "$work/one.txt" -
 "$target/debug/vcrypt" key self set "$(age-keygen -y "$work/sender")"
-rm "$work/one.txt.age"
+rm "$docs/one.txt.age"
 render --script "$work/keybook-remove-preview.json" --frames 120 --realtime --tree "$work/keybook-remove-preview-tree.json"
 grep -q 'Remove from team' "$work/keybook-remove-preview-tree.json"
 grep -q 'Contact · bob' "$work/keybook-remove-preview-tree.json"
@@ -341,7 +355,7 @@ render --script "$work/keybook-manual-save.json" --frames 250 --realtime --tree 
 "$target/debug/vcrypt" key list --search offline-age | grep -Fq "$alice_fingerprint"
 ssh_fingerprint="$(ssh-keygen -lf "$work/ssh-identity.pub" | awk '{print $2}')"
 "$target/debug/vcrypt" key list --search offline-ssh | grep -Fq "$ssh_fingerprint"
-test ! -e "$work/one.txt.age"
+test ! -e "$docs/one.txt.age"
 "$target/debug/vcrypt" group add overlap offline-ssh
 render --script "$work/keybook-delete-preview.json" --frames 120 --realtime --tree "$work/keybook-delete-preview-tree.json"
 grep -Fq 'Delete group team?' "$work/keybook-delete-preview-tree.json"
@@ -353,7 +367,7 @@ printf 'offline-ssh\n' | cmp - <("$target/debug/vcrypt" group show overlap)
 "$target/debug/vcrypt" key list --search offline-age | grep -Fq "$alice_fingerprint"
 render --script "$work/retry.json" --frames 258 --realtime --tree "$work/retry-tree.json"
 age --decrypt -i "$work/identity" "$work/renamed-two.age" | cmp "$work/two.txt" -
-printf 'existing output\n' | cmp "$work/two.txt.age" -
+printf 'existing output\n' | cmp "$docs/two.txt.age" -
 grep -q '1 saved. Originals unchanged.' "$work/retry-tree.json"
 render --script "$work/key.json" --frames 108 --realtime --tree "$work/key-tree.json"
 test "$(stat -c '%a' "$work/generated.identity")" = 600
@@ -365,16 +379,17 @@ if grep -q 'AGE-SECRET-KEY-' "$work/key-tree.json"; then
 fi
 render --script "$work/archive-drop.json" --frames 45 --realtime --tree "$work/archive-drop-tree.json"
 grep -q 'FILE QUEUE.*2' "$work/archive-drop-tree.json"
-test ! -e "$archive_work/archive.tar.zst.age"
+test ! -e "$docs/archive.tar.zst.age"
 render --script "$work/archive-create.json" --frames 126 --realtime --tree "$work/archive-create-tree.json"
-test -f "$archive_work/archive.tar.zst.age"
+test -f "$docs/archive.tar.zst.age"
+cp "$docs/archive.tar.zst.age" "$archive_work/archive.tar.zst.age"
 grep -q '1 saved. Originals unchanged.' "$work/archive-create-tree.json"
 cp "$archive_work/archive.tar.zst.age" "$work/first-archive.age"
 render --script "$work/archive-create.json" --frames 126 --realtime --tree "$work/archive-conflict-tree.json"
 grep -Fq 'Choose a new path with Archive output… and retry.' "$work/archive-conflict-tree.json"
 render --script "$work/archive-retry.json" --frames 210 --realtime --tree "$work/archive-retry-tree.json"
 grep -q '1 saved. Originals unchanged.' "$work/archive-retry-tree.json"
-cmp "$work/first-archive.age" "$archive_work/archive.tar.zst.age"
+cmp "$work/first-archive.age" "$docs/archive.tar.zst.age"
 "$target/debug/vcrypt" extract -i "$work/identity" -o "$archive_work/retried" "$archive_work/retried.tar.zst.age"
 cmp "$archive_work/extra.txt" "$archive_work/retried/extra.txt"
 render --script "$work/archive-extract-missing.json" --frames 165 --realtime --tree "$work/archive-extract-missing-tree.json"
@@ -396,24 +411,18 @@ test -d "$archive_work/archive-extracted/tree/empty"
 render --script "$work/zip-drop.json" --frames 48 --tree "$work/zip-drop-tree.json"
 grep -q 'FILE QUEUE.*1' "$work/zip-drop-tree.json"
 grep -Fq 'ZIP extraction is not supported.' "$work/zip-drop-tree.json"
-test ! -e "$archive_work/zip-delivery"
+test ! -e "$docs/zip-delivery"
 render --script "$work/zip-create.json" --frames 132 --realtime --tree "$work/zip-create-tree.json"
 grep -q '1 saved. Originals unchanged.' "$work/zip-create-tree.json"
+cp -r "$docs/zip-delivery" "$archive_work/zip-delivery"
 python3 "$(dirname "$0")/zip-tty-smoke.py" "$target/debug/vcrypt" "$work/identity" \
     "$archive_work" "$work/zip-create-tree.json"
-docs="$XDG_DATA_HOME/vaelcrypt/docs"
-render --script "$work/documents-empty.json" --frames 65 --realtime --tree "$work/documents-empty-tree.json"
-grep -Fq 'This folder does not exist' "$work/documents-empty-tree.json"
-test ! -e "$docs"
-render --script "$work/documents-create.json" --frames 85 --realtime --tree "$work/documents-create-tree.json"
-test "$(stat -c '%a' "$docs")" = 700
-grep -Fq 'No recognized encrypted documents.' "$work/documents-create-tree.json"
-render --script "$work/documents-blocked-output.json" --frames 135 --realtime --tree "$work/documents-blocked-output-tree.json"
-grep -Fq 'Rune cannot safely publish into Documents' "$work/documents-blocked-output-tree.json"
+test ! -e "$work/one.txt.age"
+rm -f "$docs/one.txt.age" "$docs/two.txt.age"
+render --script "$work/documents-explicit.json" --frames 135 --realtime --tree "$work/documents-explicit-tree.json"
 test ! -e "$docs/one.txt.age"
-age -r "$(age-keygen -y "$work/identity")" -o "$docs/one.txt.age" "$work/one.txt"
-cp "$archive_work/archive.tar.zst.age" "$docs/archive.tar.zst.age"
-cp -r "$archive_work/zip-delivery" "$docs/zip-delivery"
+age --decrypt -i "$work/identity" "$archive_work/one.txt.age" | cmp "$work/one.txt" -
+cp "$archive_work/one.txt.age" "$docs/one.txt.age"
 cp "$archive_work/zip-delivery/archive.zip" "$docs/standalone.zip"
 ln -s "$docs/one.txt.age" "$docs/symlink.age"
 printf 'not ciphertext\n' > "$docs/fake.age"

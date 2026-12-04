@@ -32,9 +32,11 @@ Run `vcrypt.exe` from a terminal for CLI commands and prompts.
 
 1. Drop regular files into the queue or select **Add files…**. This only queues
    them. Choose Encrypt or Decrypt and enter the matching credentials.
-2. Check the source and output path shown for each entry. By default encryption
-   adds `.age` beside the source, and decryption removes `.age` or adds
-   `.decrypted`. Choose a different folder or use **Output…** on a single entry.
+2. Check the source and output path shown for each entry. Encryption adds
+   `.age` and defaults to the active Documents library. **Choose folder…**
+   changes the batch output folder; **Output…** overrides a single entry.
+   Decryption removes `.age` or adds `.decrypted` and never defaults to the
+   library. Choose a separate folder for plaintext from Documents.
 3. Start the queue explicitly. Existing files are never replaced. Rename a
    conflicting output and retry; saved entries are skipped. Switching between
    Encrypt and Decrypt clears results and per-file overrides, not files on disk.
@@ -113,13 +115,48 @@ The desktop does not persist its queue or passphrases. It does not access the
 CLI vault, use the OS keyring or ssh-agent, or claim FIPS compliance.
 Do not use Rune’s debug capture tools with real credentials.
 
+### Documents library
+
+Rune starts on **Queue**. **Groups**, **Keys**, and **Documents** have separate
+lists and filters. Drag-and-drop only queues files on Queue. List filters
+match literal substrings by default; `*` (any sequence) and `?` (one character)
+enable whole-field glob matching. Escape `*`, `?`, or `\` with a backslash to
+match it literally. Invalid patterns show an error without changing saved data.
+
+Documents defaults to `vaelcrypt/docs` under the OS-native per-user local data
+directory (on Linux, an absolute `$XDG_DATA_HOME` or `~/.local/share`). It is
+not the personal Documents folder. **Choose location…** selects an existing
+library for the session; no files are moved. **Create folder** is explicit
+and requires the native data base to exist already. Browsing does not create
+anything. Refresh to see changes made outside Rune. Inventory checks at most
+16,384 immediate entries and reports partial results when it reaches that limit.
+
+On Linux, automatic ciphertext output supports private, user-owned libraries
+on local Btrfs under trusted, non-symlink ancestors. It covers single age
+files, native encrypted TAR archives, and recipient ZIP delivery folders.
+Choose a trusted explicit output outside the library if the default is
+unavailable; Rune does not fall back beside the source. Existing files and
+folders are not replaced. Queue file publication is not enabled on macOS or
+Windows; browsing remains available. Cross-compilation does not qualify
+APFS or NTFS for publication.
+
+Labels distinguish age markers, TAR filename hints, encrypted ZIP first
+entries, and ZIP delivery folders containing ZIP and age markers. These
+checks are not authentication or extraction. Rune does not extract ZIP or
+support 7z. Recognized age files can be queued for decryption; queue plaintext
+output must stay outside Documents. Keep library and output paths stable
+while jobs run, and avoid mount aliases. If a job reports **Saved with warning**,
+verify the output before doing anything else; publication already happened
+and the parent directory could not be synced.
+
 ### Native encrypted archives
 
 On the desktop, turn on **Archive mode** in **Encrypt**, add files and folders,
 check the single destination, and choose **Create archive**. **Add folder…**
 and drag-and-drop only queue sources. All pending entries go into one archive;
-previously saved entries are skipped. Use **Archive output…** to choose a new
-output outside the selected trees. To restore, choose **Decrypt** with
+previously saved entries are skipped. Use **Archive output…** to override the
+Documents default. Either output must be outside the selected trees. To restore,
+choose **Decrypt** with
 **Archive mode** on, add encrypted archives, and choose **Extract queue**.
 Each archive gets a new output directory, by default ending in `-extracted`.
 
@@ -200,8 +237,9 @@ ls export/delivery
 ```
 
 In Rune, choose **Encrypt → ZIP export**, queue regular files, select public
-recipients (pasted or confirmed via the keybook), and choose **Archive output…**
-to name a new bundle directory. **Create encrypted ZIP** starts the job.
+recipients (pasted or confirmed via the keybook), and review the bundle path.
+It defaults to `zip-delivery` in Documents. Use **Archive output…** to change
+it. **Create encrypted ZIP** starts the job.
 Rune never displays the password and has no plaintext handoff mode. CLI
 `--to`, `--group`, `--db`, and `--no-self` follow the same recipient rules
 as other age encryption commands; verify keys through a trusted channel.
@@ -271,7 +309,7 @@ keybook to schema 2, even for a read. Older builds refuse to reopen the
 upgraded database, but an already-open older client can still issue some old
 SQL. Back up the keybook before upgrading if you may need to roll back.
 
-1. In **Keybook → Import key**, enter a local name and paste one age or
+1. In **Keys → Import key**, enter a local name and paste one age or
    supported SSH public key, not a private identity. Select **Review
    fingerprint**, verify it with the key owner, then select **Save reviewed
    key**. This works offline and does not overwrite an existing name or add
@@ -287,11 +325,11 @@ SQL. Back up the keybook before upgrading if you may need to roll back.
    preview if any fingerprint is unexpected. Every saved key can decrypt
    future files sent to the contact, including through groups containing it.
    Previously confirmed queue keys do not change.
-3. In **Browse cache**, search by contact or group name, key type, or
-   fingerprint. If there are more than 40 matches, narrow the search.
+3. In **Keys** or **Groups**, filter by contact or group name, key type, or
+   fingerprint. Scroll the filtered list for more matches.
    **Reload cache** reads local changes made by the CLI without contacting a
-   forge. To build a group, check contacts or other groups in
-   **Browse cache**, then use **Manage groups** to create a group. Choose
+   forge. In **Groups**, create or select a group and check contacts or
+   other groups in the member picker. Choose
    **Review checked members** to see the target and every checked member,
    including checks hidden by the search. Uncheck unwanted members there
    before choosing **Add these members**.
@@ -632,10 +670,10 @@ Cross-compilation and Linux smoke tests do not satisfy the native gate.
 
 ### Experimental native extraction and ZIP export
 
-On macOS and Windows, build the CLI and Rune desktop with
-`--features experimental-archive-output` to test extraction and
-recipient-only ZIP export. This flag is off by default and does not enable
-private-file output or key generation. ZIP plaintext handoff remains
+On macOS and Windows, build the CLI with `--features experimental-archive-output`
+to test extraction and recipient-only ZIP export. This flag is off by
+default and does not enable private-file output or key generation. It does
+not enable verified Rune Queue publication. ZIP plaintext handoff remains
 Linux-only.
 
 Use an unsynchronized test fixture on local APFS with ownership enabled or
@@ -671,7 +709,8 @@ Linux workspace tests use `age`, `age-keygen`, `ssh-keygen`, GNU `tar`, `zstd`,
 `7z`, and util-linux `setsid`. The GNU/Linux sync fault test needs `cc`.
 Archive and vault tests need a home directory with safe ancestors as described
 above. The headless smoke test also needs Python 3 with the standard `sqlite3`
-module and a working headless GPU backend (a software Vulkan device is sufficient).
+module, a checkout on local Btrfs for the automatic Documents fixture, and a
+working headless GPU backend (a software Vulkan device is sufficient).
 
 ```sh
 cargo fmt --all -- --check
