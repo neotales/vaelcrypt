@@ -276,6 +276,24 @@ impl Keybook {
         }
     }
 
+    /// Deletes a group and all direct references to it, atomically. Leaves all
+    /// pinned contacts and other groups intact. Returns [`Error::NotFound`]
+    /// if the group does not exist. Parent groups may become empty.
+    pub fn delete_group(&mut self, name: &str) -> Result<()> {
+        check_name(name)?;
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_group(&transaction, name)?;
+        transaction.execute(
+            "DELETE FROM members WHERE parent = ?1 OR (kind = 'group' AND value = ?1)",
+            [name],
+        )?;
+        transaction.execute("DELETE FROM groups WHERE name = ?1", [name])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Lists group names in lexical order.
     pub fn groups(&self) -> Result<Vec<String>> {
         let mut statement = self

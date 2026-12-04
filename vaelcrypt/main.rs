@@ -49,6 +49,8 @@ Usage:
   vcrypt vault restore --profile=<dir> --backup=<file> --backup-id=<id>
   vcrypt group create [--db=<db>] <name>
   vcrypt group add [--db=<db>] <name> <member>...
+  vcrypt group remove [--db=<db>] <name> <member>
+  vcrypt group delete [--db=<db>] <name>
   vcrypt group show [--db=<db>] <name>
   vcrypt group list [--db=<db>]
   vcrypt theme show
@@ -113,6 +115,8 @@ Options:
   Use trusted source and destination directories, and keep bundle inputs
   unchanged during sealing. Age detects ciphertext changes, not who sent it.
   Group members are pinned names, quoted keys, or @group for nested groups.
+  'group remove' removes one direct membership. 'group delete' removes a group
+  and its references from other groups. Neither command deletes pinned keys.
   Forge accounts: github:HANDLE, gitlab:HANDLE, codeberg:HANDLE, srht:HANDLE.
   Forge import and refresh require fingerprint review and interactive confirmation.
   Encryption never fetches keys. Recipient encryption adds your configured
@@ -197,6 +201,8 @@ struct Args {
     cmd_add: bool,
     cmd_refresh: bool,
     cmd_create: bool,
+    cmd_remove: bool,
+    cmd_delete: bool,
     cmd_show: bool,
     cmd_theme: bool,
     cmd_light: bool,
@@ -509,6 +515,11 @@ fn run(args: Args, style: &terminal_theme::TerminalStyle) -> Result<()> {
     } else if let Some(name) = &args.arg_name {
         if args.cmd_create {
             keybook.create_group(name)?;
+        } else if args.cmd_delete {
+            keybook.delete_group(name)?;
+        } else if args.cmd_remove {
+            let member = args.arg_member.first().ok_or_else(invalid_input)?;
+            keybook.remove_member(name, &parse_member(member, true)?)?;
         } else if args.cmd_add {
             let members = args
                 .arg_member
