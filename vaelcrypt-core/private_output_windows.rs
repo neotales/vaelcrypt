@@ -43,10 +43,10 @@ use windows_sys::{
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ALL_ACCESS,
             FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, GetDriveTypeW,
-            GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-            SYNCHRONIZE, VOLUME_NAME_GUID,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TRAVERSE, GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+            GetVolumeInformationByHandleW, SYNCHRONIZE, VOLUME_NAME_GUID,
         },
         System::{
             IO::IO_STATUS_BLOCK,
@@ -421,7 +421,7 @@ pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
     let mut pending = open_relative(
         parent,
         &mut stage,
-        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
         0,
         FILE_CREATE,
         FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE,

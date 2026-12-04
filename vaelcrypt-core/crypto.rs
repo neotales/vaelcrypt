@@ -507,7 +507,8 @@ fn check_passphrase(value: &SecretString) -> Result<()> {
 /// Stages sensitive data privately, syncs it, and publishes only after `write`
 /// succeeds, without replacing any existing entry. Use a trusted, stable output
 /// folder. This does not sync directory metadata or guarantee secure deletion.
-/// `write` must not duplicate or retain the staging handle.
+/// `write` can write, seek and read back its data through the borrowed file.
+/// It must not change file permissions or duplicate or retain the handle.
 /// See [`write_new_unnamed_file`] for the filesystem requirements on Linux and
 /// macOS. Windows requires local fixed NTFS without reparse points in the
 /// destination path. Its owner-only staging file has a name and is opened
@@ -531,7 +532,8 @@ pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
 /// The path must end in a filename, not a separator or dot component. Use a trusted,
 /// stable destination directory; directory metadata is not synced.
 /// Windows does not support this stricter variant; it returns an error
-/// without invoking `write`. `write` must not duplicate or retain the handle.
+/// without invoking `write`. `write` can write, seek and read back its data but
+/// must not change file permissions or duplicate or retain the handle.
 pub fn write_new_unnamed_file(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<()>,
@@ -641,7 +643,7 @@ fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> 
         openat(
             &directory,
             ".",
-            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
             permissions,
         )
         .map_err(|err| match err {

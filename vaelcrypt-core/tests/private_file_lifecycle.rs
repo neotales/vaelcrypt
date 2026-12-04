@@ -2,13 +2,31 @@
 
 use std::{
     fs,
-    io::Write,
+    io::{Read, Seek, Write},
     path::Path,
     process::Command,
     time::{Duration, Instant},
 };
 
 use vaelcrypt_core::{Error, write_new_file};
+
+#[test]
+fn private_writer_can_rewind_and_read_back_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("verified");
+    let fixture = b"read/write staging fixture";
+    write_new_file(&path, |file| {
+        file.write_all(fixture)?;
+        file.rewind()?;
+        let mut read_back = Vec::new();
+        file.read_to_end(&mut read_back)?;
+        assert_eq!(read_back, fixture);
+        assert!(!path.exists());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(fs::read(path).unwrap(), fixture);
+}
 
 #[test]
 fn current_process_exit_releases_unpublished_stage() {
