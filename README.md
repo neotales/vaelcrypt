@@ -267,8 +267,14 @@ does not open alternate databases selected with the CLI’s `--db` option. Keep
 the data directory under your control: the database holds public keys, account
 names, and groups, not private identities or passphrases.
 
-1. In **Keybook → Import / refresh**, enter `github:NAME`, `gitlab:NAME`,
-   `codeberg:NAME`, or `srht:NAME`. Only **Fetch preview** contacts a forge.
+1. In **Keybook → Import key**, enter a local name and paste one age or
+   supported SSH public key, not a private identity. Select **Review
+   fingerprint**, verify it with the key owner, then select **Save reviewed
+   key**. This works offline and does not overwrite an existing name or add
+   the key to the current queue. To add a verified key on the CLI, use
+   `vcrypt key add --name NAME "$PUBLIC_KEY"`.
+2. In **Forge accounts**, enter `github:NAME`, `gitlab:NAME`, `codeberg:NAME`,
+   or `srht:NAME`. Only **Fetch preview** contacts a forge.
    The preview shows new, kept, and removed fingerprints without changing
    trusted keys. An import and a refresh both require approval to change
    pins. Verify every proposed fingerprint with the account owner
@@ -277,31 +283,37 @@ names, and groups, not private identities or passphrases.
    preview if any fingerprint is unexpected. Every saved key can decrypt
    future files sent to the contact, including through groups containing it.
    Previously confirmed queue keys do not change.
-2. In **Browse cache**, search by contact or group name, key type, or
+3. In **Browse cache**, search by contact or group name, key type, or
    fingerprint. If there are more than 40 matches, narrow the search.
    **Reload cache** reads local changes made by the CLI without contacting a
    forge. To build a group, check contacts or other groups in
    **Browse cache**, then use **Manage groups** to create a group. Choose
    **Review checked members** to see the target and every checked member,
    including checks hidden by the search, then choose **Add these members**.
-   Use **Inspect members** to see the direct members. To remove one, choose
+   Use **Inspect members** or select a saved group in **Manage groups** to see
+   the direct members. To remove one, choose
    **Remove…** next to it and confirm **Remove this member**. The same
    recipient may still be reachable through a nested group. Removing a
-   member does not change previously confirmed queue keys.
+   member does not change previously confirmed queue keys. The same saved
+   key can belong to multiple groups. To delete a group, inspect it, choose
+   **Delete group…**, then confirm **Delete this group**. This also removes
+   references to it from other groups, but keeps the saved keys and other
+   groups. CLI equivalents are `vcrypt group remove GROUP MEMBER` and
+   `vcrypt group delete GROUP`.
    Groups cannot contain cycles, and an empty group cannot be used to encrypt.
-3. In **Encrypt → Age or SSH key**, choose **Choose cached…**. Check one or
+4. In **Encrypt → Age or SSH key**, choose **Choose cached…**. Check one or
    more contacts or groups, choose **Review selection**, then **Use these keys
    for queue**. Review shows the exact keys resolved offline, including nested
-   members. The queue shows the confirmed fingerprints, which stay fixed
+   members. A public key reached more than once is used only once. The queue
+   shows the confirmed fingerprints, which stay fixed
    even if the keybook changes. Retrying the same queue entries keeps that
    approval. If you add files, confirm the displayed keys for the current
    files, choose new keys, or choose **Clear cached** before starting. Clearing
    the selection does not delete keys from the keybook. Pasted recipients and
    **Include my key** still apply, and you must start the queue explicitly.
-
-To pin a manually supplied public key under a local name, use
-`vcrypt key add --name NAME "$PUBLIC_KEY"`. The desktop cannot rename or
-delete groups.
+   Switching credential methods clears the selected recipients and passphrase;
+   the two methods are never combined. On the CLI, combine repeated `--to`
+   and `--group` options for key encryption, or use `--passphrase` by itself.
 
 ## Appearance
 

@@ -2,7 +2,9 @@
 
 use super::{BODY, LABEL, MICRO, Palette, button, button_node, field, ink};
 use crate::{
-    keybook::{Choice, Fingerprint, ForgeReview, GroupAction, GroupRemoval, GroupReview, Tab},
+    keybook::{
+        Choice, Fingerprint, ForgeReview, GroupAction, GroupRemoval, GroupReview, LocalReview, Tab,
+    },
     model::State,
 };
 use rune::{El, ScrollSpec, col, row, tok::TextStyle};
@@ -13,7 +15,8 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
     let enabled = s.editable();
     let tabs = [
         (Tab::Browse, "book-browse", "Browse cache"),
-        (Tab::Import, "book-import", "Import / refresh"),
+        (Tab::Local, "book-local", "Import key"),
+        (Tab::Import, "book-import", "Forge accounts"),
         (Tab::Groups, "book-groups", "Manage groups"),
     ];
     col()
@@ -45,13 +48,18 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                         Some(keys) => selection_review(s, p, keys),
                         None => browse(s, p),
                     },
+                    Tab::Local => match &book.local_review {
+                        Some(review) => local_review(s, p, review),
+                        None => local_import(s, p),
+                    },
                     Tab::Import => match &book.forge_review {
                         Some(review) => forge_review(s, p, review),
                         None => import(s, p),
                     },
-                    Tab::Groups => match (&book.group_review, &book.group_removal) {
-                        (Some(review), _) => group_review(s, p, review),
-                        (_, Some(removal)) => group_removal(s, p, removal),
+                    Tab::Groups => match (&book.group_review, &book.group_removal, &book.group_delete) {
+                        (Some(review), _, _) => group_review(s, p, review),
+                        (_, Some(removal), _) => group_removal(s, p, removal),
+                        (_, _, Some(name)) => group_delete(s, p, name),
                         _ => groups(s, p),
                     },
                 })
@@ -236,7 +244,7 @@ fn selection_review(s: &State, p: &Palette, keys: &[Recipient]) -> El {
         .child(
             ink(
                 format!(
-                    "{} distinct cached public keys. These exact keys will be added alongside any pasted recipients. Your Include my key setting is unchanged.",
+                    "Verify these {} distinct cached public keys. These exact keys will be added alongside any pasted recipients. Your Include my key setting is unchanged.",
                     keys.len()
                 ),
                 BODY,
@@ -252,6 +260,8 @@ fn selection_review(s: &State, p: &Palette, keys: &[Recipient]) -> El {
         ))
         .child(
             row()
+                .w_full()
+                .flex_wrap()
                 .gap(8.0)
                 .child(button(p, "book-back", "Back", false, s.editable(), State::discard_review))
                 .child(button(
@@ -263,6 +273,52 @@ fn selection_review(s: &State, p: &Palette, keys: &[Recipient]) -> El {
                     State::use_selection,
                 )),
         )
+}
+
+fn local_import(s: &State, p: &Palette) -> El {
+    col()
+        .gap(10.0)
+        .child(ink("IMPORT A PUBLIC KEY OFFLINE", MICRO, p.accent))
+        .child(ink("Paste one age X25519, SSH Ed25519 or SSH RSA (2048 bits or larger) public key, not a private identity.", BODY, p.quiet).wrap())
+        .child(field(
+            p,
+            "book-local-name",
+            "Local key name",
+            &s.keybook.local_name,
+            s.editable(),
+            |s| &mut s.keybook.local_name,
+        ))
+        .child(field(
+            p,
+            "book-local-key",
+            "Public key text",
+            &s.keybook.local_key,
+            s.editable(),
+            |s| &mut s.keybook.local_key,
+        ))
+        .child(row().child(button(
+            p,
+            "book-local-review",
+            "Review fingerprint",
+            true,
+            s.editable(),
+            State::review_local_key,
+        )))
+}
+
+fn local_review(s: &State, p: &Palette, review: &LocalReview) -> El {
+    col()
+        .gap(10.0)
+        .child(ink(format!("Review public key for {}", review.name), LABEL, p.ink).wrap_anywhere())
+        .child(fingerprint(p, "", &(&review.key).into()))
+        .child(ink(
+            "Verify this fingerprint with the owner before saving. Nothing has been added to the keybook or queue.",
+            BODY,
+            p.quiet,
+        ).wrap())
+        .child(row().w_full().flex_wrap().gap(8.0)
+            .child(button(p, "book-local-back", "Back", false, s.editable(), State::discard_review))
+            .child(button(p, "book-local-save", "Save reviewed key", true, s.editable(), State::save_local_key)))
 }
 
 fn import(s: &State, p: &Palette) -> El {
@@ -363,6 +419,7 @@ fn forge_review(s: &State, p: &Palette, review: &ForgeReview) -> El {
 }
 
 fn groups(s: &State, p: &Palette) -> El {
+    const GROUP_LIST_LIMIT: usize = 40;
     let book = &s.keybook;
     let enabled = s.editable();
     col()
@@ -396,8 +453,29 @@ fn groups(s: &State, p: &Palette) -> El {
                 node
             }
         })))
+        .children((!book.catalog.groups.is_empty()).then(|| scroll(
+            "book-group-list",
+            col().gap(6.0)
+                .child(ink("Saved groups", LABEL, p.ink))
+                .children(book.catalog.groups.iter().take(GROUP_LIST_LIMIT).map(|name| {
+                    let node = button_node(p, format!("book-manage-{name}"), "Inspect", false, enabled)
+                        .label(format!("Inspect group {name}"));
+                    let node = if enabled {
+                        let name = name.clone();
+                        node.on_press(move |s: &mut State| s.inspect_listed_group(&name))
+                    } else {
+                        node
+                    };
+                    row().w_full().items_center().gap(8.0)
+                        .child(ink(name, BODY, p.ink).wrap_anywhere().grow(1.0).min_w(0.0))
+                        .child(node)
+                }))
+                .children((book.catalog.groups.len() > GROUP_LIST_LIMIT).then(|| {
+                    ink("Showing the first 40 groups. Enter a name above to inspect any group.", BODY, p.quiet).wrap()
+                })),
+        )))
         .children(book.group_detail.as_ref().map(|(name, members)| {
-            scroll(
+            col().gap(8.0).child(scroll(
                 "book-group-members",
                 col()
                     .gap(5.0)
@@ -418,7 +496,9 @@ fn groups(s: &State, p: &Palette) -> El {
                             .child(ink(summary, BODY, p.ink).wrap_anywhere().grow(1.0).min_w(0.0))
                             .child(node)
                     })),
-            )
+            )).child(row().child(button(
+                p, "book-group-delete", "Delete group…", false, enabled, State::review_group_delete,
+            )))
         }))
 }
 
@@ -463,6 +543,20 @@ fn group_removal(s: &State, p: &Palette, removal: &GroupRemoval) -> El {
         .child(row().w_full().flex_wrap().gap(8.0)
             .child(button(p, "book-group-cancel-remove", "Cancel", false, s.editable(), State::discard_review))
             .child(button(p, "book-group-confirm-remove", "Remove this member", true, s.editable(), State::apply_group_removal)))
+}
+
+fn group_delete(s: &State, p: &Palette, name: &str) -> El {
+    col()
+        .gap(10.0)
+        .child(ink(format!("Delete group {name}?"), LABEL, p.ink).wrap_anywhere())
+        .child(ink(
+            "This also removes references to this group from other groups. Saved public keys, other groups and confirmed queue keys are not deleted.",
+            BODY,
+            p.warning,
+        ).wrap())
+        .child(row().w_full().flex_wrap().gap(8.0)
+            .child(button(p, "book-group-cancel-delete", "Cancel", false, s.editable(), State::discard_review))
+            .child(button(p, "book-group-confirm-delete", "Delete this group", true, s.editable(), State::apply_group_delete)))
 }
 
 fn member_summary(member: &Member) -> String {

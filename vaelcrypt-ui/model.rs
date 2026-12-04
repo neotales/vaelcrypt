@@ -284,6 +284,7 @@ impl State {
         self.primary.clear();
         self.confirmation.clear();
         self.keybook.selected.clear();
+        self.keybook.selection_review = None;
         self.keybook.for_queue = None;
         self.recipients.clear();
         self.identity = None;

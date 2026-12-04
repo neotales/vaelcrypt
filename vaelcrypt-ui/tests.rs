@@ -749,6 +749,21 @@ fn cached_keys_cover_retries_but_not_new_queue_entries() {
     click(&mut rt, "reconfirm-cached");
     click(&mut rt, "start");
     assert!(matches!(rt.state.phase, Phase::Idle));
+
+    // A credential switch must not reuse either cached or pasted recipients
+    // after a passphrase is entered, even for the same queued files.
+    rt.update(|s, _| s.recipients = rune::TextEdit::new(key.as_str()));
+    click(&mut rt, "passphrase-mode");
+    assert!(rt.find("recipient").is_none());
+    assert!(rt.find("choose-cached").is_none());
+    assert!(rt.state.keybook.for_queue.is_none());
+    rt.update(|s, _| s.primary = rune::TextEdit::new("synthetic passphrase").secure());
+    click(&mut rt, "key-mode");
+    assert!(rt.state.primary.text.is_empty());
+    assert!(rt.state.recipients.text.is_empty());
+    assert!(rt.find("passphrase").is_none());
+    click(&mut rt, "start");
+    assert!(matches!(rt.state.phase, Phase::Error(msg) if msg.contains("Choose 1–128 distinct")));
 }
 
 #[test]

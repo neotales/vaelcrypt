@@ -1,4 +1,4 @@
-//! Local keybook browser, reviewed forge imports, and frozen queue selections.
+//! Local keybook browser, reviewed public-key imports, and frozen queue selections.
 
 use crate::model::{Credential, Mode, Phase, State};
 use rune::{TextEdit, Tx};
@@ -60,6 +60,18 @@ impl Catalog {
             groups: book.groups()?,
         })
     }
+
+    fn contains(&self, choice: &Choice) -> bool {
+        match choice {
+            Choice::Contact(name) => self.contacts.iter().any(|contact| &contact.name == name),
+            Choice::Group(name) => self.groups.contains(name),
+        }
+    }
+}
+
+pub(crate) struct LocalReview {
+    pub(crate) name: String,
+    pub(crate) key: Recipient,
 }
 
 pub(crate) struct ForgeReview {
@@ -104,6 +116,7 @@ impl ForgeReview {
 pub(crate) enum Tab {
     #[default]
     Browse,
+    Local,
     Import,
     Groups,
 }
@@ -137,10 +150,14 @@ pub(crate) struct KeybookPage {
     pub(crate) catalog: Catalog,
     pub(crate) search: TextEdit,
     pub(crate) source: TextEdit,
+    pub(crate) local_name: TextEdit,
+    pub(crate) local_key: TextEdit,
+    pub(crate) local_review: Option<LocalReview>,
     pub(crate) group_name: TextEdit,
     pub(crate) group_detail: Option<(String, Vec<Member>)>,
     pub(crate) group_review: Option<GroupReview>,
     pub(crate) group_removal: Option<GroupRemoval>,
+    pub(crate) group_delete: Option<String>,
     pub(crate) selected: BTreeSet<Choice>,
     pub(crate) forge_review: Option<ForgeReview>,
     pub(crate) selection_review: Option<Vec<Recipient>>,
@@ -157,10 +174,14 @@ impl Default for KeybookPage {
             catalog: Catalog::default(),
             search: TextEdit::new(""),
             source: TextEdit::new(""),
+            local_name: TextEdit::new(""),
+            local_key: TextEdit::new(""),
+            local_review: None,
             group_name: TextEdit::new(""),
             group_detail: None,
             group_review: None,
             group_removal: None,
+            group_delete: None,
             selected: BTreeSet::new(),
             forge_review: None,
             selection_review: None,
@@ -188,23 +209,28 @@ impl State {
 
     fn close_keybook(&mut self) {
         self.keybook.open = false;
-        self.keybook.forge_review = None;
-        self.keybook.selection_review = None;
+        self.clear_keybook_reviews();
         self.keybook.source.clear();
+        self.keybook.local_name.clear();
+        self.keybook.local_key.clear();
         self.keybook.group_name.clear();
         self.keybook.group_detail = None;
-        self.keybook.group_review = None;
-        self.keybook.group_removal = None;
         self.keybook.selected.clear();
         self.keybook.search.clear();
     }
 
+    fn clear_keybook_reviews(&mut self) {
+        self.keybook.local_review = None;
+        self.keybook.forge_review = None;
+        self.keybook.selection_review = None;
+        self.keybook.group_review = None;
+        self.keybook.group_removal = None;
+        self.keybook.group_delete = None;
+    }
+
     pub(crate) fn choose_keybook_tab(&mut self, tab: Tab) {
         if self.editable() && self.keybook.open {
-            self.keybook.forge_review = None;
-            self.keybook.selection_review = None;
-            self.keybook.group_review = None;
-            self.keybook.group_removal = None;
+            self.clear_keybook_reviews();
             self.keybook.message = "";
             self.keybook.tab = tab;
         }
@@ -213,9 +239,13 @@ impl State {
     pub(crate) fn reload_keybook(&mut self) {
         self.book_task("Reading cached keys and groups…", Catalog::load, |s, result| {
             match result {
-                Ok(catalog) => s.keybook.catalog = catalog,
+                Ok(catalog) => {
+                    s.keybook.selected.retain(|choice| catalog.contains(choice));
+                    s.keybook.catalog = catalog;
+                }
                 Err(_) => {
                     s.keybook.catalog = Catalog::default();
+                    s.keybook.selected.clear();
                     s.keybook.message = "Couldn’t read the local keybook. Check the data directory and try reloading.";
                 }
             }
@@ -246,7 +276,10 @@ impl State {
     /// Resolve a single local snapshot so all concrete recipients can be reviewed
     /// before being copied into the queue. No forge access occurs here.
     pub(crate) fn review_selection(&mut self, _: &mut Tx) {
-        if !self.accepts_cached_recipients() || self.keybook.selected.is_empty() {
+        if self.keybook.tab != Tab::Browse
+            || !self.accepts_cached_recipients()
+            || self.keybook.selected.is_empty()
+        {
             return;
         }
         let members = self.selected_members();
@@ -262,6 +295,8 @@ impl State {
 
     pub(crate) fn use_selection(&mut self, _: &mut Tx) {
         if self.editable()
+            && self.keybook.open
+            && self.keybook.tab == Tab::Browse
             && self.accepts_cached_recipients()
             && let Some(keys) = self.keybook.selection_review.take()
         {
@@ -317,6 +352,57 @@ impl State {
         }
     }
 
+    /// Freeze and display a single pasted public key without writing or fetching anything.
+    pub(crate) fn review_local_key(&mut self, _: &mut Tx) {
+        if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Local {
+            return;
+        }
+        let name = self.keybook.local_name.text.trim_ascii();
+        if name.is_empty() || name.len() > 64 {
+            self.keybook.message =
+                "Enter a local name of 1–64 ASCII letters, digits, dots, hyphens or underscores.";
+            return;
+        }
+        let Ok(key) = self.keybook.local_key.text.trim_ascii().parse() else {
+            self.keybook.message =
+                "Paste one age X25519, SSH Ed25519 or SSH RSA ≥ 2048-bit public key.";
+            return;
+        };
+        self.keybook.message = "";
+        self.keybook.local_review = Some(LocalReview {
+            name: name.to_owned(),
+            key,
+        });
+    }
+
+    /// Save only the name and recipient shown in the manual import review.
+    pub(crate) fn save_local_key(&mut self, _: &mut Tx) {
+        if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Local {
+            return;
+        }
+        let Some(review) = self.keybook.local_review.take() else {
+            return;
+        };
+        self.book_task(
+            "Saving the reviewed public key…",
+            move || Keybook::for_user()?.add_local(&review.name, &review.key),
+            |s, result| match result {
+                Ok(()) => {
+                    s.keybook.local_name.clear();
+                    s.keybook.local_key.clear();
+                    s.keybook.message = "Public key saved. Find it in Browse cache.";
+                    if !s.closing() {
+                        s.reload_keybook();
+                    }
+                }
+                Err(Error::AlreadyExists) => {
+                    s.keybook.message = "That local name already exists. No keys were changed.";
+                }
+                Err(error) => s.keybook.message = book_error(&error),
+            },
+        );
+    }
+
     pub(crate) fn fetch_preview(&mut self, _: &mut Tx) {
         if !self.editable()
             || self.keybook.tab != Tab::Import
@@ -352,10 +438,7 @@ impl State {
 
     pub(crate) fn discard_review(&mut self, _: &mut Tx) {
         if self.editable() {
-            self.keybook.forge_review = None;
-            self.keybook.selection_review = None;
-            self.keybook.group_review = None;
-            self.keybook.group_removal = None;
+            self.clear_keybook_reviews();
             self.keybook.message = "";
         }
     }
@@ -451,6 +534,14 @@ impl State {
         );
     }
 
+    /// Open a listed group for inspection and subsequent membership changes.
+    pub(crate) fn inspect_listed_group(&mut self, name: &str) {
+        if self.editable() && self.keybook.open && self.keybook.tab == Tab::Groups {
+            self.keybook.group_name = TextEdit::new(name);
+            self.group_action(GroupAction::Inspect);
+        }
+    }
+
     /// Apply only the group name and members staged in the displayed review.
     pub(crate) fn apply_group_review(&mut self, _: &mut Tx) {
         if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Groups {
@@ -511,6 +602,44 @@ impl State {
                     Err(Error::NotFound) => "This direct membership no longer exists. Inspect members again.",
                     Err(error) => book_error(&error),
                 };
+            },
+        );
+    }
+
+    /// Review deletion of the inspected group, not whatever is in the name field.
+    pub(crate) fn review_group_delete(&mut self, _: &mut Tx) {
+        if self.editable()
+            && self.keybook.open
+            && self.keybook.tab == Tab::Groups
+            && let Some((name, _)) = &self.keybook.group_detail
+        {
+            self.keybook.group_delete = Some(name.clone());
+            self.keybook.message = "";
+        }
+    }
+
+    /// Delete the reviewed group and refresh choices without changing approved queue keys.
+    pub(crate) fn apply_group_delete(&mut self, _: &mut Tx) {
+        if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Groups {
+            return;
+        }
+        let Some(name) = self.keybook.group_delete.take() else {
+            return;
+        };
+        let choice = Choice::Group(name.clone());
+        self.keybook.group_detail = None;
+        self.book_task(
+            "Deleting the reviewed group…",
+            move || Keybook::for_user()?.delete_group(&name),
+            move |s, result| match result {
+                Ok(()) => {
+                    s.keybook.selected.remove(&choice);
+                    s.keybook.message = "Group deleted. Saved public keys and confirmed queue keys have not changed.";
+                    if !s.closing() {
+                        s.reload_keybook();
+                    }
+                }
+                Err(error) => s.keybook.message = book_error(&error),
             },
         );
     }

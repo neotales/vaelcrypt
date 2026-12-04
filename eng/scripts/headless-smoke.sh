@@ -89,6 +89,23 @@ keybook_open = [
     {"t": 0.5, "type": "tap", "key": "include-sender"},
     {"t": 0.7, "type": "tap", "key": "choose-cached"},
 ]
+def manual_key(t, name, key):
+    return [
+        {"t": t, "type": "tap", "key": "book-local-name"},
+        {"t": t + 0.2, "paste": name},
+        {"t": t + 0.4, "type": "tap", "key": "book-local-key"},
+        {"t": t + 0.6, "paste": key},
+        {"t": t + 0.8, "type": "tap", "key": "book-local-review"},
+    ]
+fixtures["keybook-manual-preview"] = [
+    {"t": 0.1, "type": "tap", "key": "keybook"},
+    {"t": 0.5, "type": "tap", "key": "book-local"},
+] + manual_key(0.7, "offline-age", sys.argv[2])
+fixtures["keybook-manual-save"] = fixtures["keybook-manual-preview"] + [
+    {"t": 1.8, "type": "tap", "key": "book-local-save"},
+] + manual_key(2.5, "offline-ssh", (work / "ssh-identity.pub").read_text().strip()) + [
+    {"t": 3.6, "type": "tap", "key": "book-local-save"},
+]
 group_draft = keybook_open + [
     {"t": 1.1, "type": "tap", "key": "book-contact-bob"},
     {"t": 1.3, "type": "tap", "key": "book-search"},
@@ -109,10 +126,11 @@ fixtures["keybook"] = group_draft + [
 ]
 fixtures["keybook-run"] = keybook_open + [
     {"t": 1.3, "type": "tap", "key": "book-group-team"},
-    {"t": 1.5, "type": "tap", "key": "book-contact-bob"},
-    {"t": 1.7, "type": "tap", "key": "book-review-selection"},
-    {"t": 2.3, "type": "tap", "key": "book-use-selection"},
-    {"t": 2.6, "type": "tap", "key": "start"},
+    {"t": 1.5, "type": "tap", "key": "book-group-overlap"},
+    {"t": 1.7, "type": "tap", "key": "book-contact-alice"},
+    {"t": 1.9, "type": "tap", "key": "book-review-selection"},
+    {"t": 2.4, "type": "tap", "key": "book-use-selection"},
+    {"t": 2.7, "type": "tap", "key": "start"},
 ]
 fixtures["keybook-new-file"] = fixtures["keybook-run"] + [
     {"t": 3.2, "drop_files": {"paths": [str(work / "new.txt")], "key": "source-drop"}},
@@ -128,6 +146,15 @@ fixtures["keybook-remove-preview"] = [
 ]
 fixtures["keybook-remove-run"] = fixtures["keybook-remove-preview"] + [
     {"t": 2.1, "type": "tap", "key": "book-group-confirm-remove"},
+]
+fixtures["keybook-delete-preview"] = [
+    {"t": 0.1, "type": "tap", "key": "keybook"},
+    {"t": 0.6, "type": "tap", "key": "book-groups"},
+    {"t": 0.9, "type": "tap", "key": "book-manage-team"},
+    {"t": 1.6, "type": "tap", "key": "book-group-delete"},
+]
+fixtures["keybook-delete-run"] = fixtures["keybook-delete-preview"] + [
+    {"t": 2.1, "type": "tap", "key": "book-group-confirm-delete"},
 ]
 fixtures["archive-drop"] = [
     {"t": 0.1, "type": "tap", "key": "archive-mode"},
@@ -223,6 +250,8 @@ render --script "$work/keybook.json" --frames 270 --realtime --tree "$work/keybo
 test ! -e "$work/one.txt.age"
 printf 'alice\nbob\n' | cmp - <("$target/debug/vcrypt" group show team)
 grep -q 'team.*2 direct members' "$work/keybook-tree.json"
+"$target/debug/vcrypt" group create overlap
+"$target/debug/vcrypt" group add overlap @team
 render --script "$work/keybook-run.json" --frames 216 --realtime --tree "$work/keybook-run-tree.json"
 grep -q '2 confirmed cached keys' "$work/keybook-run-tree.json"
 age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
@@ -244,6 +273,26 @@ printf 'alice\nbob\n' | cmp - <("$target/debug/vcrypt" group show team)
 render --script "$work/keybook-remove-run.json" --frames 165 --realtime --tree "$work/keybook-remove-run-tree.json"
 grep -q 'Reviewed member removed' "$work/keybook-remove-run-tree.json"
 printf 'alice\n' | cmp - <("$target/debug/vcrypt" group show team)
+render --script "$work/keybook-manual-preview.json" --frames 112 --realtime --tree "$work/keybook-manual-preview-tree.json"
+grep -Fq 'Review public key for offline-age' "$work/keybook-manual-preview-tree.json"
+test -z "$("$target/debug/vcrypt" key list --search offline-age)"
+alice_fingerprint="$("$target/debug/vcrypt" key list --search alice | awk '$1 == "age-x25519" {print $2}')"
+test -n "$alice_fingerprint"
+grep -Fq "$alice_fingerprint" "$work/keybook-manual-preview-tree.json"
+render --script "$work/keybook-manual-save.json" --frames 250 --realtime --tree "$work/keybook-manual-save-tree.json"
+"$target/debug/vcrypt" key list --search offline-age | grep -Fq "$alice_fingerprint"
+ssh_fingerprint="$(ssh-keygen -lf "$work/ssh-identity.pub" | awk '{print $2}')"
+"$target/debug/vcrypt" key list --search offline-ssh | grep -Fq "$ssh_fingerprint"
+test ! -e "$work/one.txt.age"
+"$target/debug/vcrypt" group add overlap offline-ssh
+render --script "$work/keybook-delete-preview.json" --frames 120 --realtime --tree "$work/keybook-delete-preview-tree.json"
+grep -Fq 'Delete group team?' "$work/keybook-delete-preview-tree.json"
+printf '@team\noffline-ssh\n' | sort | cmp - <("$target/debug/vcrypt" group show overlap | sort)
+render --script "$work/keybook-delete-run.json" --frames 174 --realtime --tree "$work/keybook-delete-run-tree.json"
+grep -Fq 'Group deleted.' "$work/keybook-delete-run-tree.json"
+printf 'overlap\n' | cmp - <("$target/debug/vcrypt" group list)
+printf 'offline-ssh\n' | cmp - <("$target/debug/vcrypt" group show overlap)
+"$target/debug/vcrypt" key list --search offline-age | grep -Fq "$alice_fingerprint"
 render --script "$work/retry.json" --frames 258 --realtime --tree "$work/retry-tree.json"
 age --decrypt -i "$work/identity" "$work/renamed-two.age" | cmp "$work/two.txt" -
 printf 'existing output\n' | cmp "$work/two.txt.age" -
