@@ -67,6 +67,47 @@ fn directory_spelling_does_not_publish_to_a_different_path() {
 }
 
 #[test]
+fn symlink_and_world_writable_ancestors_are_rejected_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let actual = dir.path().join("actual");
+    fs::create_dir(&actual).unwrap();
+    let alias = dir.path().join("alias");
+    symlink(&actual, &alias).unwrap();
+    assert!(matches!(
+        write_new_unnamed_file(&alias.join("private"), |_| panic!("writer ran")),
+        Err(Error::PrivateOutputUntrustedParent)
+    ));
+    let child = actual.join("child");
+    fs::create_dir(&child).unwrap();
+    fs::set_permissions(&actual, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        write_new_unnamed_file(&child.join("private"), |_| panic!("writer ran")),
+        Err(Error::PrivateOutputUntrustedParent)
+    ));
+    assert_eq!(fs::read_dir(&child).unwrap().count(), 0);
+    fs::set_permissions(&actual, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn parent_substitution_after_writing_prevents_publication_at_either_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let ancestor = dir.path().join("selected");
+    let parent = ancestor.join("parent");
+    fs::create_dir_all(&parent).unwrap();
+    let relocated = dir.path().join("original");
+    let path = parent.join("private");
+    let result = write_new_unnamed_file(&path, |file| {
+        file.write_all(b"unpublished fixture")?;
+        fs::rename(&ancestor, &relocated)?;
+        fs::create_dir_all(&parent)?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::PrivateOutputUntrustedParent)));
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(relocated.join("parent")).unwrap().count(), 0);
+}
+
+#[test]
 fn published_private_output_has_mode_0600_even_under_a_restrictive_umask() {
     const OUTPUT: &str = "VAELCRYPT_TEST_PRIVATE_OUTPUT";
     if let Some(path) = std::env::var_os(OUTPUT) {
@@ -113,5 +154,25 @@ fn parent_with_extended_acl_is_rejected_before_plaintext_is_written() {
         write_new_unnamed_file(&dir.path().join("plaintext"), |_| panic!("writer ran")),
         Err(Error::PrivateOutputMacDestination)
     ));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn newly_added_inheritable_acl_prevents_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("plaintext");
+    let result = write_new_unnamed_file(&output, |file| {
+        file.write_all(b"never publish")?;
+        assert!(
+            Command::new("/bin/chmod")
+                .args(["+a", "everyone allow read,file_inherit"])
+                .arg(dir.path())
+                .status()?
+                .success()
+        );
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::PrivateOutputMacDestination)));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }

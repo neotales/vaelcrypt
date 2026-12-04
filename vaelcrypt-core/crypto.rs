@@ -530,7 +530,9 @@ pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
 /// owner-controlled parent without an extended ACL. On macOS an empty file is
 /// created and unlinked before invoking `write`. No plaintext has a staging name.
 /// The path must end in a filename, not a separator or dot component. Use a trusted,
-/// stable destination directory; directory metadata is not synced.
+/// stable destination directory; directory metadata is not synced. Ancestors
+/// must be root- or user-owned with no symlinks or untrusted write access.
+/// Root-owned sticky ancestors may be traversed but cannot be the output parent.
 /// Windows does not support this stricter variant; it returns an error
 /// without invoking `write`. `write` can write, seek and read back its data but
 /// must not change file permissions or duplicate or retain the handle.
@@ -544,8 +546,7 @@ pub fn write_new_unnamed_file(
     }
     #[cfg(target_os = "macos")]
     {
-        let (parent, name) = unix_private_destination(path)?;
-        crate::private_output_macos::publish(parent, name, write)
+        crate::private_output_macos::publish(path, write)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -601,27 +602,6 @@ pub(crate) fn publication_error(error: io::Error) -> Error {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn unix_private_destination(path: &Path) -> Result<(&Path, &std::ffi::OsStr)> {
-    use std::os::unix::ffi::OsStrExt;
-
-    // Path::file_name normalizes `new/` and `new/.` to `new`, but publication
-    // must not publish a different path from the one the caller requested.
-    let leaf = path
-        .as_os_str()
-        .as_bytes()
-        .rsplit(|byte| *byte == b'/')
-        .next();
-    if matches!(leaf, None | Some(b"" | b"." | b"..")) {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
-    }
-    let parent = vacant_parent(path)?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    Ok((parent, name))
-}
-
 #[cfg(target_os = "linux")]
 fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     use rustix::fs::{
@@ -631,17 +611,12 @@ fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> 
     use rustix::io::Errno;
     use std::os::fd::AsRawFd;
 
-    let (parent, name) = unix_private_destination(path)?;
-    let directory = open(
-        parent,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
+    let destination = crate::private_output_unix::Destination::open(path)?;
+    let directory = destination.directory();
     let permissions = Mode::RUSR | Mode::WUSR;
     let mut pending = File::from(
         openat(
-            &directory,
+            directory,
             ".",
             OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
             permissions,
@@ -673,12 +648,13 @@ fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> 
     }
     write(&mut pending)?;
     pending.sync_all()?;
+    destination.recheck()?;
     // Unlike AT_EMPTY_PATH, linking through procfs does not need a capability.
     linkat(
         &proc_fds,
         fd_name.as_str(),
-        &directory,
-        name,
+        directory,
+        destination.name(),
         AtFlags::SYMLINK_FOLLOW,
     )
     .map_err(|err| publication_error(err.into()))?;

@@ -54,6 +54,7 @@ pub(crate) enum Failure {
     PrivateOutputWindowsDestination,
     UnnamedOutputFilesystem,
     UnnamedOutputProcfs,
+    PrivateOutputUntrustedParent,
     KeyGeneration,
     ArchiveDestination,
     ArchiveDestinationIo(io::ErrorKind),
@@ -98,6 +99,9 @@ impl Failure {
             }
             Self::UnnamedOutputProcfs => {
                 "The desktop cannot safely publish private files. Run it in a Linux session with accessible procfs."
+            }
+            Self::PrivateOutputUntrustedParent => {
+                "Choose a stable, trusted folder without symbolic links or folders that other users can modify."
             }
             Self::KeyGeneration => "Couldn’t generate a private identity. No output was saved.",
             Self::ArchiveDestination => {
@@ -291,6 +295,7 @@ fn output_error(error: Error) -> Failure {
         }
         Error::UnnamedOutputFilesystem => Failure::UnnamedOutputFilesystem,
         Error::UnnamedOutputProcfs => Failure::UnnamedOutputProcfs,
+        Error::PrivateOutputUntrustedParent => Failure::PrivateOutputUntrustedParent,
         Error::PrivateOutputMacDestination => Failure::PrivateOutputMacDestination,
         Error::PrivateOutputWindowsDestination => Failure::PrivateOutputWindowsDestination,
         Error::KeyGeneration => Failure::KeyGeneration,

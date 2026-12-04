@@ -49,6 +49,8 @@ mod keybook;
 mod native_archive;
 #[cfg(target_os = "macos")]
 mod private_output_macos;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod private_output_unix;
 #[cfg(windows)]
 mod private_output_windows;
 mod progress;
@@ -99,9 +101,14 @@ pub enum Error {
     /// Linux publication is unavailable without accessible procfs descriptors.
     #[error("unnamed private file output requires accessible procfs")]
     UnnamedOutputProcfs,
+    /// A destination ancestor was untrusted or the opened parent moved.
+    #[error(
+        "private output requires a stable, trusted directory path without symlinks or untrusted writable ancestors"
+    )]
+    PrivateOutputUntrustedParent,
     /// macOS could not guarantee owner-only unlinked staging and publication.
     #[error(
-        "private output requires local APFS with ownership enabled and a user-owned parent without group/other write access or extended ACLs"
+        "private output requires local APFS with ownership and verifiable ACLs, a user-owned parent with no extended ACL, and no ancestor ACL grants"
     )]
     PrivateOutputMacDestination,
     /// Windows could not verify the private destination or security descriptor.
