@@ -430,7 +430,11 @@ fn archive_mode_queues_mixed_sources_and_selects_one_destination_without_startin
     let folder = temp.path().join("tree");
     fs::write(&file, b"archive fixture").unwrap();
     fs::create_dir(&folder).unwrap();
-    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+    let native = temp.path().join("missing-native-library");
+    let mut initial = State::default();
+    initial.documents.native_root = Some(native.clone());
+    initial.documents.root = Some(native.clone());
+    let mut rt = Runtime::new(initial, render, TEST_SIZE, Env::new(true, 1.0));
     rt.frame(0.0);
     click(&mut rt, "archive-mode");
     let target = rt.find("source-drop");
@@ -464,7 +468,11 @@ fn archive_mode_queues_mixed_sources_and_selects_one_destination_without_startin
     rt.resolve_file_dialog(Some(library.clone())).unwrap();
     rt.frame(0.02);
     assert_eq!(rt.state.documents.root.as_ref(), Some(&library));
+    click(&mut rt, "documents-default");
+    assert_eq!(rt.state.documents.root.as_ref(), Some(&native));
+    assert!(!native.exists());
     click(&mut rt, "nav-queue");
+    assert_eq!(rt.state.pending(), 2);
     assert_eq!(rt.state.destination(&rt.state.queue[0]), output);
     assert_eq!(fs::read_dir(library).unwrap().count(), 0);
 }

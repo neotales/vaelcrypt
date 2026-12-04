@@ -2,7 +2,7 @@
 
 use super::{BODY, LABEL, MICRO, Palette, button, filter_bar, ink, list_row, virtual_list};
 use crate::{
-    documents::{Kind, path_text},
+    documents::{Kind, Problem, path_text},
     filter::Pattern,
     model::State,
 };
@@ -22,20 +22,24 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
         .fill(p.surface)
         .border(1.0, p.border);
     let status = if docs.loading {
-        Some("Reading Documents…")
-    } else if let Some(problem) = docs.problem {
-        Some(match problem {
-            ErrorKind::NotFound => {
-                "This folder does not exist. Create the folder shown above or choose another location."
+        Some("Checking the Documents location…")
+    } else if let Some(problem) = &docs.problem {
+        Some(match *problem {
+            Problem::Create(message) => message,
+            Problem::Read(ErrorKind::NotFound) if docs.can_create() => {
+                "This folder does not exist. Create it here or choose another location."
             }
-            ErrorKind::PermissionDenied => {
+            Problem::Read(ErrorKind::NotFound) => {
+                "This folder does not exist. Choose an existing folder."
+            }
+            Problem::Read(ErrorKind::PermissionDenied) => {
                 "Access denied. Choose a folder you can read, or check its permissions."
             }
-            ErrorKind::InvalidData | ErrorKind::NotADirectory => {
+            Problem::Read(ErrorKind::InvalidData | ErrorKind::NotADirectory) => {
                 "This location is not a plain directory or includes a link or junction. Choose a different folder."
             }
-            ErrorKind::InvalidInput | ErrorKind::Unsupported => {
-                "The location or filesystem is unsupported. Choose an absolute folder; native library creation currently requires local Btrfs."
+            Problem::Read(ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+                "This location cannot be browsed. Choose an absolute local folder."
             }
             _ => "Couldn’t read the Documents location. Check the folder and refresh.",
         })
@@ -48,7 +52,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
         .child(ink("Documents", TextStyle::new(25.0, 650.0), p.ink).role("heading"))
         .child(ink("Candidates identified by format markers, not validated contents. Filenames, sizes, counts and timestamps remain visible; ZIP can also reveal archive metadata.", BODY, p.quiet).wrap())
         .child(ink(if cfg!(target_os = "linux") {
-            "This is the default for new ciphertext when the library is verified. Create the native folder here first if needed. Plaintext stays outside Documents."
+            "This is Queue’s default for new ciphertext. Browsing does not verify it for saving. Queue checks the folder when you start encryption; library output requires local Btrfs. Plaintext stays outside Documents."
         } else {
             "Verified desktop publication is unavailable on this build. Browsing remains available."
         }, BODY, p.quiet).wrap())
@@ -57,11 +61,13 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
             .child(ink(docs.root.as_ref().map(|path| path_text(path.as_os_str())).unwrap_or_else(|| "No location selected".into()), BODY, p.ink).wrap_anywhere().selectable(true))
             .child(row().w_full().flex_wrap().gap(8.0)
                 .child(button(p, "documents-choose", "Choose location…", false, enabled, State::choose_documents))
+                .children((docs.native_root.is_some() && docs.root != docs.native_root).then(|| button(
+                    p, "documents-default", "Use default location", false, enabled, State::restore_documents_default)))
                 .child(button(p, "documents-open", "Open folder", false, ready, State::reveal_documents))
                 .child(button(p, "documents-refresh", "Refresh", false, enabled && !docs.loading && docs.root.is_some(), State::refresh_documents))
-                .children((cfg!(target_os = "linux") && docs.root == docs.native_root && docs.problem == Some(ErrorKind::NotFound)).then(|| button(
-                    p, "documents-create", "Create folder", true, enabled && !docs.loading, State::create_documents))))
-            .children(status.map(|status| ink(status, BODY, p.quiet).wrap().role("status")))
+                .children(docs.can_create().then(|| button(
+                    p, "documents-create", "Create folder", true, enabled, State::create_documents))))
+            .children(status.map(|status| ink(status, BODY, if docs.problem.is_some() && !docs.loading { p.warning } else { p.quiet }).wrap().role("status")))
             .children(docs.notice.map(|notice| ink(notice, BODY, p.warning).wrap().role("status")))
             .children(docs.inventory.as_ref().map(|inventory| {
                 if let Some(index) = docs.detail

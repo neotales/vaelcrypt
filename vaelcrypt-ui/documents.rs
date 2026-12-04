@@ -262,6 +262,11 @@ pub(crate) struct Inventory {
     root_handle: Arc<Dir>,
 }
 
+pub(crate) enum Problem {
+    Read(io::ErrorKind),
+    Create(&'static str),
+}
+
 pub(crate) struct Documents {
     pub(crate) native_root: Option<PathBuf>,
     pub(crate) root: Option<PathBuf>,
@@ -269,11 +274,22 @@ pub(crate) struct Documents {
     pub(crate) revision: u64,
     pub(crate) loading: bool,
     scan_cancel: Option<Arc<AtomicBool>>,
-    pub(crate) problem: Option<io::ErrorKind>,
+    pub(crate) problem: Option<Problem>,
     pub(crate) notice: Option<&'static str>,
     pub(crate) search: TextEdit,
     pub(crate) filter: Filter,
     pub(crate) detail: Option<usize>,
+}
+
+impl Documents {
+    /// Only a missing native directory can be created here, never a chosen folder.
+    pub(crate) fn can_create(&self) -> bool {
+        cfg!(target_os = "linux")
+            && !self.loading
+            && self.root.is_some()
+            && self.root == self.native_root
+            && matches!(self.problem, Some(Problem::Read(io::ErrorKind::NotFound)))
+    }
 }
 
 impl Default for Documents {
@@ -293,6 +309,53 @@ impl Default for Documents {
             detail: None,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn creation_problem(error: vaelcrypt_core::Error) -> Problem {
+    use io::ErrorKind;
+    use vaelcrypt_core::Error;
+
+    Problem::Create(match error {
+        Error::LibraryFilesystemUnsupported => {
+            "Can’t create Documents here: the native location must be on local Btrfs. Choose a different output folder in Queue."
+        }
+        Error::ArchiveDirectoryPermissions => {
+            "Can’t verify a private Documents folder. The app-data and Documents folders must be owned by you and have owner-only access. Check them, then refresh."
+        }
+        Error::ArchiveDestination(_) | Error::OutputExists => {
+            "Can’t verify the native Documents path. Check for links, conflicting entries, changed folders, or ancestors writable by others, then refresh."
+        }
+        Error::ArchiveCleanup { .. } => {
+            "Documents creation failed and cleanup was incomplete. Inspect the native app-data location before refreshing or trying again."
+        }
+        Error::Io(error) | Error::ArchiveDestinationIo(error) => match error.kind() {
+            ErrorKind::NotFound => {
+                "Can’t create Documents: the native app-data base and its ancestors must already exist. Set up the base outside Rune, then refresh."
+            }
+            ErrorKind::PermissionDenied => {
+                "Can’t create or verify Documents. Check ownership and write access in the native app-data location, then refresh."
+            }
+            ErrorKind::ReadOnlyFilesystem => {
+                "Can’t create Documents on a read-only filesystem. Choose a different output folder in Queue."
+            }
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+                "Can’t create Documents: the storage is full or over quota. Free space, then refresh."
+            }
+            ErrorKind::NotADirectory | ErrorKind::AlreadyExists => {
+                "Can’t create Documents: a path component conflicts with an existing entry. Inspect the native app-data location, then refresh."
+            }
+            ErrorKind::InvalidInput => {
+                "Can’t use the native Documents path. Check the per-user app-data location or choose a different output folder in Queue."
+            }
+            _ => {
+                "Couldn’t create or verify Documents. Check the native app-data location, then refresh."
+            }
+        },
+        _ => {
+            "Couldn’t create or verify Documents. Check the native app-data location, then refresh."
+        }
+    })
 }
 
 fn default_root() -> Option<PathBuf> {
@@ -602,10 +665,7 @@ impl State {
 
     /// Create just the selected missing directory chain, with no link traversal.
     pub(crate) fn create_documents(&mut self, _: &mut Tx) {
-        if cfg!(target_os = "linux")
-            && self.documents.root == self.documents.native_root
-            && self.documents.problem == Some(io::ErrorKind::NotFound)
-        {
+        if self.editable() && self.documents.can_create() {
             self.scan_documents(true);
         }
     }
@@ -631,31 +691,23 @@ impl State {
                 let result = if create {
                     #[cfg(target_os = "linux")]
                     if stop.load(Ordering::Relaxed) {
-                        Err(io::ErrorKind::Interrupted.into())
+                        Err(Problem::Create(
+                            "Documents creation was interrupted. Refresh to check the folder.",
+                        ))
                     } else {
                         vaelcrypt_core::VerifiedCiphertextTarget::create_library(&path)
-                            .map_err(|error| {
-                                io::Error::new(
-                                    if matches!(
-                                        &error,
-                                        vaelcrypt_core::Error::LibraryFilesystemUnsupported
-                                    ) {
-                                        io::ErrorKind::Unsupported
-                                    } else if matches!(&error, vaelcrypt_core::Error::ArchiveDestinationIo(io) if io.kind() == io::ErrorKind::NotFound) {
-                                        io::ErrorKind::NotFound
-                                    } else {
-                                        io::ErrorKind::PermissionDenied
-                                    },
-                                    error,
-                                )
-                            })
-                            .and_then(|()| scan_inventory(&path, &stop, SCAN_LIMIT))
+                            .map_err(creation_problem)
                     }
                     #[cfg(not(target_os = "linux"))]
-                    Err(io::ErrorKind::Unsupported.into())
+                    Err(Problem::Create(
+                        "Native Documents creation is unavailable on this platform.",
+                    ))
                 } else {
-                    scan_inventory(&path, &stop, SCAN_LIMIT)
-                };
+                    Ok(())
+                }
+                .and_then(|()| {
+                    scan_inventory(&path, &stop, SCAN_LIMIT).map_err(|io| Problem::Read(io.kind()))
+                });
                 handle.update(move |s, _| {
                     let docs = &mut s.documents;
                     docs.loading = false;
@@ -671,12 +723,7 @@ impl State {
                             docs.inventory = Some(inventory);
                             docs.problem = None;
                         }
-                        Err(error) => {
-                            docs.problem = Some(error.kind());
-                            if create && error.kind() == io::ErrorKind::NotFound {
-                                docs.notice = Some("The native app-data base must already exist. Set it up outside Rune or choose an existing trusted folder.");
-                            }
-                        }
+                        Err(problem) => docs.problem = Some(problem),
                     }
                 });
             })
@@ -702,23 +749,38 @@ impl State {
             |s: &mut Self, result, _| {
                 s.dialog = false;
                 match result {
-                    Ok(Some(path)) => {
-                        let docs = &mut s.documents;
-                        if let Some(stop) = &docs.scan_cancel {
-                            stop.store(true, Ordering::Relaxed);
-                        }
-                        docs.revision = docs.revision.wrapping_add(1);
-                        docs.root = Some(path);
-                        docs.inventory = None;
-                        docs.detail = None;
-                        docs.problem = None;
-                        s.scan_documents(false);
-                    }
+                    Ok(Some(path)) => s.select_documents_root(path),
                     Err(_) => s.documents.notice = Some("Couldn’t open the folder chooser."),
                     Ok(None) => {}
                 }
             },
         );
+    }
+
+    /// Return to the native path even if it is missing. This only scans; creating it is separate.
+    pub(crate) fn restore_documents_default(&mut self, tx: &mut Tx) {
+        if self.editable()
+            && self.page == Page::Documents
+            && self.documents.root != self.documents.native_root
+            && let Some(path) = self.documents.native_root.clone()
+        {
+            self.select_documents_root(path);
+            tx.focus_when_shown("documents-choose", true);
+        }
+    }
+
+    fn select_documents_root(&mut self, path: PathBuf) {
+        let docs = &mut self.documents;
+        if let Some(stop) = &docs.scan_cancel {
+            stop.store(true, Ordering::Relaxed);
+        }
+        docs.revision = docs.revision.wrapping_add(1);
+        docs.root = Some(path);
+        docs.inventory = None;
+        docs.detail = None;
+        docs.problem = None;
+        docs.notice = None;
+        self.scan_documents(false);
     }
 
     /// Hand the inspected path to the native file manager. The external

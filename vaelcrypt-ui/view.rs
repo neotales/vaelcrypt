@@ -274,7 +274,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 )
                 .children((s.defaults_to_library() || !cfg!(target_os = "linux")).then(|| ink(
                     if cfg!(target_os = "linux") {
-                        "Active Documents is the ciphertext default. Create or verify the folder in Documents first. Automated library output currently requires local Btrfs."
+                        "Queue checks the Documents folder when you start. If it’s missing, create it in Documents or choose another output. Library output requires local Btrfs."
                     } else {
                         "Verified Queue publication is not enabled on this platform."
                     }, BODY, p.quiet,

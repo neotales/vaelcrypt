@@ -209,6 +209,16 @@ fixtures["archive-extract-missing"] = fixtures["archive-extract"][:-1] + [
 documents = [{"t": 0.1, "type": "tap", "key": "nav-documents"}]
 fixtures["documents-empty"] = documents
 fixtures["documents-create"] = documents + [{"t": 0.65, "type": "tap", "key": "documents-create"}]
+fixtures["documents-alternate"] = documents + [
+    {"t": 0.5, "type": "tap", "key": "documents-choose"},
+    {"t": 0.8, "type": "file-dialog", "path": str(archive)},
+]
+fixtures["documents-restore"] = fixtures["documents-alternate"] + [
+    {"t": 1.35, "type": "tap", "key": "documents-default"},
+]
+fixtures["documents-restore-create"] = fixtures["documents-restore"] + [
+    {"t": 2.1, "type": "tap", "key": "documents-create"},
+]
 fixtures["documents-explicit"] = [
     drop,
     {"t": 0.3, "type": "tap", "key": "key-mode"},
@@ -256,11 +266,28 @@ grep -q 'FILE QUEUE.*2' "$work/drop-tree.json"
 render --script "$work/documents-empty.json" --frames 65 --realtime --tree "$work/documents-empty-tree.json"
 grep -Fq 'This folder does not exist' "$work/documents-empty-tree.json"
 test ! -e "$docs"
+render --script "$work/documents-alternate.json" --frames 98 --realtime --tree "$work/documents-alternate-tree.json"
+grep -Fq 'Use default location' "$work/documents-alternate-tree.json"
+grep -Fq 'Browsing does not verify it for saving' "$work/documents-alternate-tree.json"
+render --script "$work/documents-restore.json" --frames 123 --realtime --tree "$work/documents-restore-tree.json"
+grep -Fq "$docs" "$work/documents-restore-tree.json"
+grep -Fq 'This folder does not exist. Create it here' "$work/documents-restore-tree.json"
+test ! -e "$docs"
+XDG_DATA_HOME="$work/missing-native-base" render --script "$work/documents-create.json" --frames 85 --realtime --tree "$work/documents-missing-base-tree.json"
+grep -Fq 'the native app-data base and its ancestors must already exist' "$work/documents-missing-base-tree.json"
+test ! -e "$work/missing-native-base"
+mkdir -p "$work/nonprivate-native-base/vaelcrypt"
+chmod 755 "$work/nonprivate-native-base/vaelcrypt"
+XDG_DATA_HOME="$work/nonprivate-native-base" render --script "$work/documents-create.json" --frames 85 --realtime --tree "$work/documents-private-path-tree.json"
+grep -Fq 'Can’t verify a private Documents folder' "$work/documents-private-path-tree.json"
+! grep -Fq 'Choose a folder you can read' "$work/documents-private-path-tree.json"
+test "$(stat -c '%a' "$work/nonprivate-native-base/vaelcrypt")" = 755
+test ! -e "$work/nonprivate-native-base/vaelcrypt/docs"
 render --script "$work/run.json" --frames 120 --realtime --tree "$work/documents-missing-tree.json"
 grep -Fq 'Create the Documents folder or choose another output' "$work/documents-missing-tree.json"
 test ! -e "$docs"
 test ! -e "$work/one.txt.age"
-render --script "$work/documents-create.json" --frames 85 --realtime --tree "$work/documents-create-tree.json"
+render --script "$work/documents-restore-create.json" --frames 175 --realtime --tree "$work/documents-create-tree.json"
 test "$(stat -c '%a' "$docs")" = 700
 grep -Fq 'No recognized encrypted documents.' "$work/documents-create-tree.json"
 printf 'existing output\n' > "$docs/two.txt.age"
