@@ -48,6 +48,8 @@ pub(crate) struct Destination {
     parents: Vec<File>,
     leaf: String,
     policy: os::Policy,
+    #[cfg(target_os = "linux")]
+    spelling: Option<PathBuf>,
 }
 
 impl Destination {
@@ -66,6 +68,8 @@ impl Destination {
             parents,
             leaf: leaf.to_owned(),
             policy,
+            #[cfg(target_os = "linux")]
+            spelling: None,
         };
         destination.vacant()?;
         Ok(destination)
@@ -73,6 +77,22 @@ impl Destination {
 
     fn parent(&self) -> &File {
         self.parents.last().expect("checked root")
+    }
+
+    fn recheck_verified(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(path) = &self.spelling {
+            let current = self.policy.parents(path, true)?;
+            if current.len() != self.parents.len() {
+                return Err(Error::ArchiveDestination("the verified directory changed"));
+            }
+            for (current, held) in current.iter().zip(&self.parents) {
+                if os::id(current)? != os::id(held)? {
+                    return Err(Error::ArchiveDestination("the verified directory changed"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn vacant(&self) -> Result<()> {
@@ -90,6 +110,18 @@ impl Destination {
         before_publish: impl FnOnce() -> std::result::Result<(), E>,
         cleanup_failed: impl FnOnce(E, io::Error) -> E,
     ) -> std::result::Result<(T, Publication), E> {
+        self.transaction_checked(&|_| Ok(()), write, before_publish, cleanup_failed)
+    }
+
+    pub(crate) fn transaction_checked<T, E: From<Error>>(
+        self,
+        check: &dyn Fn(&[File]) -> Result<()>,
+        write: impl FnOnce(&mut Stage) -> std::result::Result<T, E>,
+        before_publish: impl FnOnce() -> std::result::Result<(), E>,
+        cleanup_failed: impl FnOnce(E, io::Error) -> E,
+    ) -> std::result::Result<(T, Publication), E> {
+        check(&self.parents)?;
+        self.recheck_verified()?;
         let (root, stage_name) = self.reserve_stage()?;
         let mut stage = Stage {
             destination: self,
@@ -108,6 +140,8 @@ impl Destination {
             let result = write(&mut stage)?;
             os::sync_directory(&stage.root).map_err(Error::ArchiveDestinationIo)?;
             before_publish()?;
+            check(&stage.destination.parents)?;
+            stage.destination.recheck_verified()?;
             os::publish(
                 &stage.root,
                 stage.destination.parent(),
@@ -178,6 +212,180 @@ impl Destination {
             io::ErrorKind::AlreadyExists,
             "could not reserve a private stage name",
         )))
+    }
+}
+
+/// Linux ciphertext publication target retaining the validated directory chain.
+/// Its pathname is retained only for revalidation, not for staging or commit.
+#[cfg(target_os = "linux")]
+pub struct VerifiedCiphertextTarget(Destination);
+
+#[cfg(target_os = "linux")]
+impl VerifiedCiphertextTarget {
+    /// Explicitly create only the app directory and its `docs` child under
+    /// an existing trusted local data base. No paths are created on acquisition.
+    pub fn create_library(path: &Path) -> Result<()> {
+        let (app, docs) = split(path)?;
+        let (base, app_name) = split(app)?;
+        if !base.is_absolute() || docs != "docs" || app_name != "vaelcrypt" {
+            return Err(Error::ArchiveDestination(
+                "expected the native Vaelcrypt library",
+            ));
+        }
+        let policy = os::Policy::new()?;
+        let parents = policy.parents(base, false)?;
+        let mut current = parents.last().expect("base").try_clone()?;
+        require_library_filesystem(&current)?;
+        for component in [app_name, docs] {
+            let created = match policy.create(&current, component, Kind::Directory) {
+                Ok(dir) => {
+                    policy.private(&dir, Kind::Directory)?;
+                    dir
+                }
+                Err(Error::OutputExists) => os::open_dir(&current, component)?,
+                Err(error) => return Err(error),
+            };
+            os::require_private_parent(&created)?;
+            current = created;
+        }
+        policy.parents(path, true)?;
+        Ok(())
+    }
+
+    /// Check a new direct child of a private local parent. The check receives
+    /// the held ancestry and must not retain/alter its borrowed descriptors.
+    pub fn acquire(path: &Path, check: &dyn Fn(&[File]) -> Result<()>) -> Result<Self> {
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return Err(Error::ArchiveDestination(
+                "choose an absolute path without parent traversal",
+            ));
+        }
+        let mut destination = Destination::open(path)?;
+        if destination
+            .leaf
+            .to_ascii_lowercase()
+            .starts_with(".vaelcrypt-stage-")
+        {
+            return Err(Error::ArchiveDestination(
+                "destination name is reserved for staging",
+            ));
+        }
+        check(&destination.parents)?;
+        destination.spelling = path.parent().map(Path::to_path_buf);
+        Ok(Self(destination))
+    }
+
+    /// Explicitly gate use as the automatic library destination to the
+    /// filesystem verified by the initial Linux desktop acceptance lane.
+    pub fn require_library_filesystem(&self) -> Result<()> {
+        require_library_filesystem(self.0.parent())
+    }
+
+    /// Publish one synced ciphertext file by exclusive handle-relative rename.
+    /// The writer must produce only ciphertext and must not retain the file.
+    pub fn seal(self, write: impl FnOnce(&mut File) -> Result<()>) -> Result<Publication> {
+        let destination = self.0;
+        destination.recheck_verified()?;
+        let (file, name) = {
+            let mut found = None;
+            for _ in 0..64 {
+                let name = destination.stage_name()?;
+                match destination
+                    .policy
+                    .create(destination.parent(), &name, Kind::File)
+                {
+                    Ok(file) => {
+                        found = Some((file, name));
+                        break;
+                    }
+                    Err(Error::OutputExists) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            found.ok_or(Error::OutputExists)?
+        };
+        let mut stage = CiphertextStage {
+            file,
+            parent: destination.parent(),
+            name,
+            active: true,
+        };
+        let result = (|| {
+            destination.policy.private(&stage.file, Kind::File)?;
+            write(&mut stage.file)?;
+            stage.file.sync_all()?;
+            destination.recheck_verified()?;
+            destination.policy.private(&stage.file, Kind::File)?;
+            os::publish(&stage.file, stage.parent, &stage.name, &destination.leaf).map_err(
+                |err| match err.kind() {
+                    io::ErrorKind::AlreadyExists => Error::OutputExists,
+                    io::ErrorKind::Unsupported => {
+                        Error::ArchiveUnsupported("filesystem lacks exclusive rename")
+                    }
+                    _ => Error::ArchiveDestinationIo(err),
+                },
+            )?;
+            stage.active = false;
+            Ok(if os::sync_published_parent(stage.parent).is_ok() {
+                Publication::Synced
+            } else {
+                Publication::DurabilityUnconfirmed
+            })
+        })();
+        result.map_err(|primary| cleanup_error(primary, stage.cleanup()))
+    }
+
+    pub(crate) fn into_tree(self) -> Destination {
+        self.0
+    }
+
+    pub(crate) fn contains_directory(&self, directory: &File) -> Result<bool> {
+        let identity = os::id(directory)?;
+        for held in &self.0.parents {
+            if os::id(held)? == identity {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn parent_metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.0.parent().metadata()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn require_library_filesystem(directory: &File) -> Result<()> {
+    let filesystem = rustix::fs::fstatfs(directory).map_err(io::Error::from)?;
+    if filesystem.f_type as u32 != 0x9123_683E {
+        return Err(Error::LibraryFilesystemUnsupported);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct CiphertextStage<'a> {
+    file: File,
+    parent: &'a File,
+    name: String,
+    active: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl CiphertextStage<'_> {
+    fn cleanup(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.active) {
+            os::remove_child(self.parent, &self.name, Kind::File, os::id(&self.file)?)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CiphertextStage<'_> {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
     }
 }
 

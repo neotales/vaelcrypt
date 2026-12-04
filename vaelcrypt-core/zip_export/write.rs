@@ -25,17 +25,33 @@ pub(super) fn create(
     delivery: ZipPasswordDelivery<'_>,
     progress: &mut Progress<'_>,
 ) -> Result<Publication> {
+    create_to(
+        inputs,
+        || {
+            Destination::open(destination).map_err(|error| match error {
+                Error::OutputExists => error,
+                Error::ArchiveUnsupported(_) => Error::ZipUnsupported,
+                _ => Error::ZipDestination,
+            })
+        },
+        delivery,
+        progress,
+    )
+}
+
+pub(super) fn create_to(
+    inputs: &[PathBuf],
+    destination: impl FnOnce() -> Result<Destination>,
+    delivery: ZipPasswordDelivery<'_>,
+    progress: &mut Progress<'_>,
+) -> Result<Publication> {
     progress.phase(ProgressEvent::Preparing);
     let names = input_names(inputs)?;
     let encryptor = match &delivery {
         ZipPasswordDelivery::Recipients(recipients) => Some(recipient_encryptor(recipients)?),
         ZipPasswordDelivery::PlaintextHandoff(_) => None,
     };
-    let destination = Destination::open(destination).map_err(|error| match error {
-        Error::OutputExists => error,
-        Error::ArchiveUnsupported(_) => Error::ZipUnsupported,
-        _ => Error::ZipDestination,
-    })?;
+    let destination = destination()?;
 
     let mut random = Zeroizing::new([0u8; 32]);
     getrandom::fill(random.as_mut()).map_err(|_| Error::ZipRandom)?;

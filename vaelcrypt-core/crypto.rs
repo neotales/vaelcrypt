@@ -519,13 +519,24 @@ fn check_passphrase(value: &SecretString) -> Result<()> {
 /// Other builds without a backend return [`Error::PrivateOutputUnsupported`]
 /// before invoking `write`; an occupied destination returns [`Error::OutputExists`].
 pub fn write_new_file(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    write_checked_private_file(path, &|_| Ok(()), write)
+}
+
+/// As [`write_new_file`], with an additional check on the actual opened
+/// destination ancestry, ordered from filesystem root through output parent.
+/// A rejection runs before staging and no path fallback is attempted.
+pub fn write_checked_private_file(
+    path: &Path,
+    check: &dyn Fn(&[File]) -> Result<()>,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     #[cfg(all(windows, feature = "experimental-private-output"))]
     {
-        crate::private_output_windows::publish(path, write)
+        crate::private_output_windows::publish(path, check, write)
     }
     #[cfg(not(all(windows, feature = "experimental-private-output")))]
     {
-        write_new_unnamed_file(path, write)
+        write_checked_unnamed_file(path, check, write)
     }
 }
 
@@ -546,20 +557,28 @@ pub fn write_new_unnamed_file(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
+    write_checked_unnamed_file(path, &|_| Ok(()), write)
+}
+
+fn write_checked_unnamed_file(
+    path: &Path,
+    check: &dyn Fn(&[File]) -> Result<()>,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        publish_unnamed(path, write)
+        publish_unnamed(path, check, write)
     }
     #[cfg(all(target_os = "macos", feature = "experimental-private-output"))]
     {
-        crate::private_output_macos::publish(path, write)
+        crate::private_output_macos::publish(path, check, write)
     }
     #[cfg(not(any(
         target_os = "linux",
         all(target_os = "macos", feature = "experimental-private-output")
     )))]
     {
-        let _ = (path, write);
+        let _ = (path, check, write);
         Err(Error::PrivateOutputUnsupported)
     }
 }
@@ -612,7 +631,11 @@ pub(crate) fn publication_error(error: io::Error) -> Error {
 }
 
 #[cfg(target_os = "linux")]
-fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+fn publish_unnamed(
+    path: &Path,
+    check: &dyn Fn(&[File]) -> Result<()>,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     use rustix::fs::{
         AtFlags, Mode, OFlags, PROC_SUPER_MAGIC, fchmod, fstat, fstatfs, linkat, open, openat,
         statat,
@@ -621,6 +644,7 @@ fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> 
     use std::os::fd::AsRawFd;
 
     let destination = crate::private_output_unix::Destination::open(path)?;
+    check(destination.ancestry())?;
     let directory = destination.directory();
     let permissions = Mode::RUSR | Mode::WUSR;
     let mut pending = File::from(
@@ -658,6 +682,7 @@ fn publish_unnamed(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> 
     write(&mut pending)?;
     pending.sync_all()?;
     destination.recheck()?;
+    check(destination.ancestry())?;
     // Unlike AT_EMPTY_PATH, linking through procfs does not need a capability.
     linkat(
         &proc_fds,

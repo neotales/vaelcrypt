@@ -528,7 +528,11 @@ fn publish_link(file: &File, name: &[u16]) -> Result<()> {
 }
 
 #[cfg(feature = "experimental-private-output")]
-pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(crate) fn publish(
+    path: &Path,
+    check: &dyn Fn(&[File]) -> Result<()>,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     // Path::file_name can discard a separator or `.`. Never publish an alias.
     if matches!(
         path.as_os_str().encode_wide().last(),
@@ -551,6 +555,7 @@ pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
     let descriptor = owner_only_descriptor()?;
     let policy = DirectoryPolicy::new(&descriptor)?;
     let parents = opened_parents(parent, &policy)?;
+    check(&parents)?;
     let parent = parents.last().expect("drive root");
 
     // Opening the leaf without following reparse points is only an early check;
@@ -589,6 +594,7 @@ pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
     for directory in &parents {
         policy.check(directory, std::ptr::eq(directory, parent))?;
     }
+    check(&parents)?;
     // MS-FSA's close operation deletes only the link used to open the file
     // with FILE_DELETE_ON_CLOSE. It stays armed through no-replace publication.
     // No reopen, rename, or path-based cleanup is needed.

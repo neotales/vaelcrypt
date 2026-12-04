@@ -58,6 +58,16 @@ pub fn pack<W: Write>(
     staging: Option<&fs::Metadata>,
     progress: &mut Progress<'_>,
 ) -> Result<PackSummary, ArchiveError> {
+    pack_checked(writer, inputs, staging, None, progress)
+}
+
+pub(super) fn pack_checked<W: Write>(
+    writer: W,
+    inputs: &[PathBuf],
+    staging: Option<&fs::Metadata>,
+    _forbidden_parent: Option<&fs::Metadata>,
+    progress: &mut Progress<'_>,
+) -> Result<PackSummary, ArchiveError> {
     if inputs.is_empty() {
         return Err(ArchiveError::NoInputs);
     }
@@ -123,7 +133,8 @@ pub fn pack<W: Write>(
                         EntryKind::Directory,
                     )?;
                     #[cfg(unix)]
-                    let entry_mtime = verify_tree_dir(&root_fd, relative, entry.path())?;
+                    let entry_mtime =
+                        verify_tree_dir(&root_fd, relative, entry.path(), _forbidden_parent)?;
                     #[cfg(not(unix))]
                     let entry_mtime = mtime(&fs_metadata);
                     append_dir(&mut archive, &archive_name, entry_mtime, &mut summary)?;
@@ -430,10 +441,27 @@ fn open_tree_file(root: &OwnedFd, relative: &Path, label: &Path) -> Result<File,
 }
 
 #[cfg(unix)]
-fn verify_tree_dir(root: &OwnedFd, relative: &Path, label: &Path) -> Result<u64, ArchiveError> {
+fn verify_tree_dir(
+    root: &OwnedFd,
+    relative: &Path,
+    label: &Path,
+    _forbidden: Option<&fs::Metadata>,
+) -> Result<u64, ArchiveError> {
+    let check = |stat: rfs::Stat| {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if _forbidden
+                .is_some_and(|parent| (parent.dev(), parent.ino()) == (stat.st_dev, stat.st_ino))
+            {
+                return Err(ArchiveError::StagingInInput);
+            }
+        }
+        Ok(stat_mtime(&stat))
+    };
     if relative.as_os_str().is_empty() {
         let stat = rfs::fstat(root)?;
-        return Ok(stat_mtime(&stat));
+        return check(stat);
     }
     let dir = open_relative_dir(root, relative, label)?;
     let stat = rfs::fstat(&dir)?;
@@ -443,7 +471,7 @@ fn verify_tree_dir(root: &OwnedFd, relative: &Path, label: &Path) -> Result<u64,
             reason: "tree entry is not a directory",
         });
     }
-    Ok(stat_mtime(&stat))
+    check(stat)
 }
 
 #[cfg(unix)]

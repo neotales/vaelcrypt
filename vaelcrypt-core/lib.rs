@@ -75,12 +75,17 @@ mod remote;
 mod sender;
 mod zip_export;
 
+#[cfg(target_os = "linux")]
+pub use platform_tree::VerifiedCiphertextTarget;
+#[cfg(target_os = "linux")]
+pub use {native_archive::create_archive_to, zip_export::create_recipient_zip_to};
+
 pub use age::{Callbacks, NoCallbacks, secrecy::SecretString};
 pub use archive::{encrypt_bundle, encrypt_bundle_with_progress};
 pub use crypto::{
     Credentials, Encryption, Identity, Recipient, RecipientKind, decrypt, decrypt_with_progress,
-    encrypt, encrypt_with_progress, write_new_ciphertext_file, write_new_file,
-    write_new_unnamed_file,
+    encrypt, encrypt_with_progress, write_checked_private_file, write_new_ciphertext_file,
+    write_new_file, write_new_unnamed_file,
 };
 pub use identity::{KeyKind, generate_identity, generate_identity_unnamed, identity_recipients};
 pub use keybook::{
@@ -89,6 +94,7 @@ pub use keybook::{
 };
 pub use native_archive::{
     create_archive, create_archive_with_progress, extract_archive, extract_archive_with_progress,
+    extract_checked_archive,
 };
 pub use progress::ProgressEvent;
 pub use remote::{FetchedKeys, RemoteSource, fetch_keys};
@@ -135,6 +141,12 @@ pub enum Publication {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// The opened ancestry could not be verified against the protected library.
+    #[error("destination is inside an excluded library or its identity could not be verified")]
+    LibraryOutputBoundary,
+    /// The automatic destination is not on a filesystem qualified for this policy.
+    #[error("automatic Documents output requires a verified local Btrfs directory")]
+    LibraryFilesystemUnsupported,
     /// Underlying stream or filesystem operation failed.
     #[error("I/O operation failed ({})", .0.kind())]
     Io(#[from] std::io::Error),

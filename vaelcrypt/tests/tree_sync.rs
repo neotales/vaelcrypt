@@ -8,8 +8,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 use vaelcrypt_core::{
-    Credentials, Error, Identity, NoCallbacks, Publication, ZipPasswordDelivery,
-    create_encrypted_zip, create_encrypted_zip_report, extract_archive,
+    Credentials, Encryption, Error, Identity, NoCallbacks, Publication, VerifiedCiphertextTarget,
+    ZipPasswordDelivery, create_encrypted_zip, create_encrypted_zip_report, extract_archive,
 };
 
 const CORE_CHILD: &str = "VAELCRYPT_TEST_CORE_SYNC_FIXTURE";
@@ -208,5 +208,31 @@ fn check_core_publication(work: &Path) {
         assert!(destination.join("archive.zip").is_file());
         assert!(destination.join("password.age").is_file());
     }
-    assert_eq!(parent.read_dir().unwrap().count(), 3);
+    let age = parent.join("guarded.age");
+    let acquire = || VerifiedCiphertextTarget::acquire(&age, &|_| Ok(()));
+    let plain = fs::read(&input[0]).unwrap();
+    assert_eq!(
+        acquire()
+            .unwrap()
+            .seal(|file| vaelcrypt_core::encrypt(
+                plain.as_slice(),
+                file,
+                Encryption::Recipients(&recipient),
+                false,
+            ))
+            .unwrap(),
+        Publication::DurabilityUnconfirmed
+    );
+    let mut decoded = Vec::new();
+    vaelcrypt_core::decrypt(
+        File::open(&age).unwrap(),
+        &mut decoded,
+        Credentials::Identities(&identity),
+    )
+    .unwrap();
+    assert_eq!(decoded, plain);
+    let bytes = fs::read(&age).unwrap();
+    assert!(matches!(acquire(), Err(Error::OutputExists)));
+    assert_eq!(fs::read(&age).unwrap(), bytes);
+    assert_eq!(parent.read_dir().unwrap().count(), 4);
 }

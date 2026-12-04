@@ -91,8 +91,13 @@ pub(crate) fn require_acl(fd: &impl AsRawFd, require_empty: bool) -> Result<()> 
 }
 
 #[cfg(feature = "experimental-private-output")]
-pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(crate) fn publish(
+    path: &Path,
+    check: &dyn Fn(&[File]) -> Result<()>,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     let dest = Destination::open(path)?;
+    check(dest.ancestry())?;
     let name = CString::new(dest.name().as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let directory = dest.directory();
@@ -144,6 +149,7 @@ pub(crate) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
     pending.sync_all()?;
 
     dest.recheck()?;
+    check(dest.ancestry())?;
     // Darwin sys/clonefile.h. Keep even a dangling destination symlink occupied.
     const CLONE_NOFOLLOW: u32 = 1;
     // SAFETY: both descriptors are live, and name is a NUL-terminated leaf.

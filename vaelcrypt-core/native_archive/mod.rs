@@ -40,6 +40,49 @@ pub fn create_archive(inputs: &[PathBuf], destination: &Path, mode: Encryption<'
     create_archive_with_progress(inputs, destination, mode, None)
 }
 
+/// Stream an age-wrapped TAR to an already verified Linux ciphertext target.
+/// A selected directory may not contain the held output parent or stage.
+#[cfg(target_os = "linux")]
+pub fn create_archive_to(
+    inputs: &[PathBuf],
+    target: crate::VerifiedCiphertextTarget,
+    mode: Encryption<'_>,
+) -> Result<Publication> {
+    use rustix::fs::{Mode, OFlags, open};
+    if inputs.is_empty() || inputs.len() > MAX_ENTRIES {
+        return Err(Error::ArchiveLimit("invalid input count"));
+    }
+    let inputs: Vec<PathBuf> = inputs
+        .iter()
+        .map(|path| path.components().collect())
+        .collect();
+    for path in &inputs {
+        if path.symlink_metadata()?.is_dir() {
+            let dir = open(
+                path,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            if target.contains_directory(&dir.into())? {
+                return Err(Error::ArchiveDestination(
+                    "output is inside a selected tree",
+                ));
+            }
+        }
+    }
+    let parent = target.parent_metadata()?;
+    let mut progress = Progress::new(None);
+    target.seal(|output| {
+        let staging = output.metadata()?;
+        crate::crypto::encrypt_with(output, mode, false, &mut progress, |output, progress| {
+            pack::pack_checked(output, &inputs, Some(&staging), Some(&parent), progress)
+                .map_err(archive_error)?;
+            Ok(())
+        })
+    })
+}
+
 /// Like [`create_archive`], optionally reporting phases and cumulative member
 /// bytes read during the single traversal. The observer is synchronous.
 pub fn create_archive_with_progress(
@@ -146,6 +189,18 @@ pub fn extract_archive_with_progress(
     mode: Credentials<'_>,
     observer: Option<&mut dyn FnMut(ProgressEvent)>,
 ) -> Result<Publication> {
+    extract_checked_archive(input, destination, mode, observer, &|_| Ok(()))
+}
+
+/// Extract with a check on the actual retained output ancestry before staging
+/// and again before commit. All normal private extraction restrictions apply.
+pub fn extract_checked_archive(
+    input: impl Read,
+    destination: &Path,
+    mode: Credentials<'_>,
+    observer: Option<&mut dyn FnMut(ProgressEvent)>,
+    check: &dyn Fn(&[std::fs::File]) -> Result<()>,
+) -> Result<Publication> {
     #[cfg(any(
         target_os = "linux",
         all(
@@ -154,7 +209,13 @@ pub fn extract_archive_with_progress(
         )
     ))]
     {
-        extract::checked(input, destination, mode, &mut Progress::new(observer))
+        extract::checked(
+            input,
+            destination,
+            mode,
+            &mut Progress::new(observer),
+            check,
+        )
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -164,7 +225,7 @@ pub fn extract_archive_with_progress(
         )
     )))]
     {
-        let _ = (input, destination, mode, observer);
+        let _ = (input, destination, mode, observer, check);
         Err(Error::ArchiveUnsupported(
             "directory extraction is disabled in this build",
         ))

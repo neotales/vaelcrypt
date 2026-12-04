@@ -2,8 +2,9 @@
 
 use std::{
     ffi::OsStr,
+    fs::File,
     io,
-    os::{fd::OwnedFd, unix::ffi::OsStrExt},
+    os::{fd::AsFd, unix::ffi::OsStrExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -17,7 +18,7 @@ use crate::{Error, Result};
 
 pub(crate) struct Destination<'a> {
     absolute_parent: PathBuf,
-    directories: Vec<OwnedFd>,
+    directories: Vec<File>,
     name: &'a OsStr,
 }
 
@@ -54,10 +55,14 @@ impl<'a> Destination<'a> {
         }
     }
 
-    pub(crate) fn directory(&self) -> &OwnedFd {
+    pub(crate) fn directory(&self) -> &File {
         self.directories
             .last()
             .expect("the walk always includes root")
+    }
+
+    pub(crate) fn ancestry(&self) -> &[File] {
+        &self.directories
     }
 
     pub(crate) fn name(&self) -> &OsStr {
@@ -89,7 +94,7 @@ fn open_flags() -> OFlags {
     access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
-fn trusted(directory: &OwnedFd, leaf: bool) -> Result<()> {
+fn trusted(directory: &File, leaf: bool) -> Result<()> {
     let info = fstat(directory).map_err(io::Error::from)?;
     let user = geteuid().as_raw();
     // A root-owned sticky ancestor such as /tmp cannot have a root- or
@@ -106,15 +111,19 @@ fn trusted(directory: &OwnedFd, leaf: bool) -> Result<()> {
     Ok(())
 }
 
-fn open_component(parent: &OwnedFd, name: &OsStr) -> Result<OwnedFd> {
-    openat(parent, name, open_flags(), Mode::empty()).map_err(|err| match err {
-        Errno::LOOP | Errno::NOTDIR => Error::PrivateOutputUntrustedParent,
-        other => io::Error::from(other).into(),
-    })
+fn open_component(parent: &impl AsFd, name: &OsStr) -> Result<File> {
+    openat(parent, name, open_flags(), Mode::empty())
+        .map(File::from)
+        .map_err(|err| match err {
+            Errno::LOOP | Errno::NOTDIR => Error::PrivateOutputUntrustedParent,
+            other => io::Error::from(other).into(),
+        })
 }
 
-fn walk(absolute: &Path) -> Result<Vec<OwnedFd>> {
-    let root = open("/", open_flags(), Mode::empty()).map_err(io::Error::from)?;
+fn walk(absolute: &Path) -> Result<Vec<File>> {
+    let root = open("/", open_flags(), Mode::empty())
+        .map(File::from)
+        .map_err(io::Error::from)?;
     trusted(&root, false)?;
     let mut dirs = vec![root];
     for part in absolute.components() {
@@ -150,7 +159,7 @@ fn walk(absolute: &Path) -> Result<Vec<OwnedFd>> {
 }
 
 #[cfg(target_os = "macos")]
-fn darwin_root_alias<'a>(root: &OwnedFd, name: &'a OsStr) -> Result<Option<&'a OsStr>> {
+fn darwin_root_alias<'a>(root: &File, name: &'a OsStr) -> Result<Option<&'a OsStr>> {
     use rustix::fs::readlinkat;
 
     let expected = match name.as_bytes() {

@@ -26,6 +26,21 @@ pub enum ZipPasswordDelivery<'a> {
     PlaintextHandoff(&'a mut dyn FnMut(&str) -> io::Result<()>),
 }
 
+/// Publish a complete recipient ZIP pair to the retained Linux target.
+#[cfg(target_os = "linux")]
+pub fn create_recipient_zip_to(
+    inputs: &[PathBuf],
+    target: crate::VerifiedCiphertextTarget,
+    recipients: &[Recipient],
+) -> Result<Publication> {
+    write::create_to(
+        inputs,
+        || Ok(target.into_tree()),
+        ZipPasswordDelivery::Recipients(recipients),
+        &mut crate::progress::Progress::new(None),
+    )
+}
+
 /// Legacy form of [`create_encrypted_zip_report`]. For compatibility, maps
 /// [`Publication::DurabilityUnconfirmed`] to [`Error::ZipPublishedNotSynced`].
 /// That error means the output was already committed; do not retry.

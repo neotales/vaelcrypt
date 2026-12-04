@@ -1,4 +1,5 @@
 use std::{
+    fs::File,
     io::{self, Read},
     path::Path,
     sync::{Mutex, TryLockError},
@@ -17,6 +18,7 @@ pub(super) fn checked(
     destination: &Path,
     mode: Credentials<'_>,
     progress: &mut Progress<'_>,
+    check: &dyn Fn(&[File]) -> crate::Result<()>,
 ) -> crate::Result<Publication> {
     static EXTRACTION: Mutex<()> = Mutex::new(());
     let _slot = match EXTRACTION.try_lock() {
@@ -50,7 +52,7 @@ pub(super) fn checked(
     };
     let result = crate::crypto::with_decrypted(&mut budget, mode, progress, |reader, progress| {
         destination
-            .extract(reader, &ExtractOptions::default(), progress, || {
+            .extract(reader, &ExtractOptions::default(), progress, check, || {
                 if Instant::now() >= deadline {
                     Err(ArchiveError::LimitExceeded("extraction deadline elapsed"))
                 } else {
@@ -163,10 +165,12 @@ impl Destination {
         reader: impl Read,
         options: &ExtractOptions,
         progress: &mut Progress<'_>,
+        check: &dyn Fn(&[File]) -> crate::Result<()>,
         check_deadline: impl Fn() -> Result<(), ArchiveError>,
     ) -> Result<(ExtractSummary, Publication), ArchiveError> {
         check_deadline()?;
-        self.0.transaction(
+        self.0.transaction_checked(
+            check,
             |stage| {
                 let summary = parser::extract(reader, stage, options, progress, &check_deadline)?;
                 stage.sync_descendants(&check_deadline)?;
@@ -241,6 +245,7 @@ pub(super) fn extract<R: Read>(
         reader,
         options,
         &mut crate::progress::Progress::new(None),
+        &|_| Ok(()),
         check_deadline,
     )?;
     Ok(summary)

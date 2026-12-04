@@ -173,6 +173,16 @@ fn check_namespace(dir: &File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn require_private_parent(dir: &File) -> Result<()> {
+    check_namespace(dir)?;
+    let meta = dir.metadata()?;
+    if meta.uid() != geteuid().as_raw() || meta.mode() & 0o777 != 0o700 {
+        return Err(Error::ArchiveDirectoryPermissions);
+    }
+    Ok(())
+}
+
 pub(super) fn id(file: &File) -> io::Result<Id> {
     let meta = file.metadata()?;
     Ok(Id(meta.dev(), meta.ino()))
