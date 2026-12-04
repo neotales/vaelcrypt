@@ -1017,25 +1017,41 @@ fn passphrase_round_trip_and_wrong_credential_leave_originals_untouched() {
     )
 ))]
 #[test]
-fn age_identity_stays_private_and_corrupt_stream_is_never_published() {
+fn generated_identities_stay_private_and_corrupt_stream_is_never_published() {
+    for (kind, prefix) in [
+        (KeyKind::Age, "age1"),
+        (KeyKind::SshEd25519, "ssh-ed25519 "),
+    ] {
+        identity_output_round_trip(kind, prefix);
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-private-output",
+        any(target_os = "macos", windows)
+    )
+))]
+fn identity_output_round_trip(kind: KeyKind, public_prefix: &str) {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let identity = dir.path().join("identity.txt");
-    let recipient = adapter::generate_identity(&identity, KeyKind::Age).unwrap();
+    let recipient = adapter::generate_identity(&identity, kind).unwrap();
     #[cfg(unix)]
     assert_eq!(
         fs::metadata(&identity).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert!(recipient.starts_with("age1"));
+    assert!(recipient.starts_with(public_prefix));
     assert_eq!(
         adapter::public_recipients(&identity).unwrap().trim(),
         recipient
     );
     assert_eq!(
-        adapter::generate_identity(&identity, KeyKind::Age),
+        adapter::generate_identity(&identity, kind),
         Err(Failure::Exists)
     );
     let source = dir.path().join("message");
