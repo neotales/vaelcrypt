@@ -25,6 +25,9 @@ cargo run --locked -p vaelcrypt --bin vcrypt -- --help
 cargo run --locked -p vaelcrypt-ui --release
 ```
 
+On Windows, launch `vaelcrypt-ui.exe` as a desktop app without a console.
+Run `vcrypt.exe` from a terminal for CLI commands and prompts.
+
 ## Desktop workflow
 
 1. Drop regular files into the queue or select **Add files…**. This only queues
@@ -557,6 +560,29 @@ its formats, or its builds as a whole.
 [policy-5596]: https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf
 
 ## Checks
+
+### Windows executable subsystems
+
+On Linux, with the Rust `x86_64-pc-windows-msvc` target, `cargo-xwin`, Clang,
+LLD, and `llvm-readobj` installed, build and check the final PE headers:
+
+```sh
+cargo xwin build --locked --target x86_64-pc-windows-msvc -p vaelcrypt-ui -p vaelcrypt
+bash eng/scripts/windows-subsystems.sh \
+  target/x86_64-pc-windows-msvc/debug/vaelcrypt-ui.exe \
+  target/x86_64-pc-windows-msvc/debug/vcrypt.exe
+```
+
+The desktop must be GUI (`0x2`) and the CLI console (`0x3`). This does not
+test native launch. On Windows, open the desktop from Explorer and from a
+terminal: it should not open a console or exit when you close the terminal.
+Check that `vcrypt.exe --help` still prints to the terminal.
+
+Debug builds still accept Rune's headless flags and require a supported GPU
+backend for rendering. On Windows, launch the debug executable with an
+explicit wait (for example, PowerShell `Start-Process -Wait -PassThru`) and
+request a file with `--tree` or `--snap` rather than relying on an attached
+console for output.
 
 ### Native private-output release gate
 
