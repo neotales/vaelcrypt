@@ -51,7 +51,7 @@ Usage:
   vcrypt group add [--db=<db>] <name> <member>...
   vcrypt group remove [--db=<db>] <name> <member>
   vcrypt group delete [--db=<db>] <name>
-  vcrypt group show [--db=<db>] <name>
+  vcrypt group show [--db=<db>] [--raw-members] <name>
   vcrypt group list [--db=<db>]
   vcrypt theme show
   vcrypt theme set (plain | light | dark)
@@ -72,6 +72,7 @@ Options:
   --db=<db>                 Use this SQLite file instead of the user-data keybook.
   --name=<name>             Assign a local name to a manually supplied public key.
   --search=<term>           Filter by contact name, fingerprint, or key type.
+  --raw-members             List group members as operands for 'group remove'.
   --text=<rgb>              Terminal label color as quoted '#RRGGBB'.
   --background=<rgb>        Optional background for terminal labels only.
   --profile=<dir>           Existing private vault profile directory (absolute path).
@@ -117,6 +118,8 @@ Options:
   Group members are pinned names, quoted keys, or @group for nested groups.
   'group remove' removes one direct membership. 'group delete' removes a group
   and its references from other groups. Neither command deletes pinned keys.
+  For raw-key members, use 'group show --raw-members' and quote the entire
+  public-key line as one removal operand. The default fingerprint is not an operand.
   Forge accounts: github:HANDLE, gitlab:HANDLE, codeberg:HANDLE, srht:HANDLE.
   Forge import and refresh require fingerprint review and interactive confirmation.
   Encryption never fetches keys. Recipient encryption adds your configured
@@ -230,6 +233,7 @@ struct Args {
     flag_group: Vec<String>,
     flag_identity: Vec<PathBuf>,
     flag_search: Option<String>,
+    flag_raw_members: bool,
     flag_text: Option<String>,
     flag_background: Option<String>,
     #[cfg(target_os = "linux")]
@@ -533,6 +537,9 @@ fn run(args: Args, style: &terminal_theme::TerminalStyle) -> Result<()> {
                 match member {
                     Member::Contact(value) => writeln!(stdout, "{value}")?,
                     Member::Group(value) => writeln!(stdout, "@{value}")?,
+                    Member::Key(key) if args.flag_raw_members => {
+                        writeln!(stdout, "{}", key.as_str())?
+                    }
                     Member::Key(key) => writeln!(stdout, "{} {}", key.kind(), key.fingerprint())?,
                 }
             }

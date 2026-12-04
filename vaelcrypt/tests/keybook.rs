@@ -96,4 +96,15 @@ fn manual_keys_and_overlapping_groups_share_one_recipient_set() {
     );
     ok(&["group", "create", "--db=pins.db", "north"]);
     assert!(ok(&["group", "show", "--db=pins.db", "north"]).is_empty());
+
+    ok(&["group", "add", "--db=pins.db", "south", &ssh_key]);
+    let display = ok(&["group", "show", "--db=pins.db", "south"]);
+    assert!(display.contains("ssh-ed25519 SHA256:"));
+    let operands = ok(&["group", "show", "--db=pins.db", "--raw-members", "south"]);
+    let operand = operands
+        .lines()
+        .find(|line| line.starts_with("ssh-ed25519 "))
+        .unwrap();
+    ok(&["group", "remove", "--db=pins.db", "south", operand]);
+    assert_eq!(ok(&["group", "show", "--db=pins.db", "south"]), "bob\n");
 }
