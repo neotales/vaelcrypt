@@ -39,7 +39,8 @@ Run `vcrypt.exe` from a terminal for CLI commands and prompts.
    library. Choose a separate folder for plaintext from Documents.
 3. Start the queue explicitly. Existing files are never replaced. Rename a
    conflicting output and retry; saved entries are skipped. Switching between
-   Encrypt and Decrypt clears results and per-file overrides, not files on disk.
+   Encrypt and Decrypt clears results, not files on disk. Output choices are
+   remembered separately for compatible operations.
    Closing during a batch or selecting **Stop and exit…** skips remaining files.
    Choose **Keep waiting** to let the current operation finish before the app
    closes. If a cleanup warning still needs review, the app stays open.
@@ -62,12 +63,14 @@ the age header that can be matched to their public key. Prefer a dedicated
 native age identity if that correlation matters; SSH RSA is intended for offline
 interoperability.
 
-The **Keys** page generates age or SSH Ed25519 identities and derives shareable
-public keys from existing files. For an encrypted OpenSSH identity, the derived
+The **Keys** page generates age or SSH Ed25519 identities on Linux and derives
+shareable public keys from existing files. For an encrypted OpenSSH identity, the derived
 public key is its unverified embedded public key. Newly generated private keys
 are unencrypted. Choose trusted, stable, private destination folders for them
-and for decrypted files. Both clients stage plaintext in an owner-only file
-and publish it without overwrite only on success. There is no weaker fallback:
+and for decrypted files, outside Documents. Supported clients stage plaintext
+in an owner-only file and publish it without overwrite only on success. There
+is no weaker fallback. The macOS and Windows backends below are CLI opt-ins,
+not qualified for desktop publication:
 
 - **Linux:** the destination filesystem must support `O_TMPFILE`; accessible
   procfs is required for publication. This is stricter than the former CLI
@@ -126,7 +129,8 @@ match it literally. Invalid patterns show an error without changing saved data.
 Documents defaults to `vaelcrypt/docs` under the OS-native per-user local data
 directory (on Linux, an absolute `$XDG_DATA_HOME` or `~/.local/share`). It is
 not the personal Documents folder. **Choose location…** selects an existing
-library for the session; no files are moved. **Create folder** is explicit
+library for the session; no files are moved. **Use default location** restores the
+native path even if it is missing. **Create folder** is explicit
 and requires the native data base to exist already. Browsing does not create
 anything. Refresh to see changes made outside Rune. Inventory checks at most
 16,384 immediate entries and reports partial results when it reaches that limit.
@@ -134,17 +138,25 @@ anything. Refresh to see changes made outside Rune. Inventory checks at most
 On Linux, automatic ciphertext output supports private, user-owned libraries
 on local Btrfs under trusted, non-symlink ancestors. It covers single age
 files, native encrypted TAR archives, and recipient ZIP delivery folders.
-Choose a trusted explicit output outside the library if the default is
-unavailable; Rune does not fall back beside the source. Existing files and
-folders are not replaced. Queue file publication is not enabled on macOS or
-Windows; browsing remains available. Cross-compilation does not qualify
-APFS or NTFS for publication.
+Browsing does not verify eligibility; Queue checks when you start. Linux
+explicit ciphertext destinations also need an existing, owner-only parent
+under trusted, link-free ancestors on a supported local filesystem, and a
+portable UTF-8 output name. Selecting a destination pins its parent; if it
+changes, choose it again. If a regular file blocks the default, a verified
+explicit ciphertext output outside Documents is still possible. Uninspectable
+library paths, including links, must be repaired before publication. Rune
+never falls back beside the source or replaces an existing output. Desktop
+Queue publication and private-key generation are not enabled on macOS or
+Windows; browsing remains available. Cross-compilation does not qualify APFS
+or NTFS for publication.
 
-Labels distinguish age markers, TAR filename hints, encrypted ZIP first
-entries, and ZIP delivery folders containing ZIP and age markers. These
+Labels distinguish age markers, TAR filename hints, ZIP first-entry encryption
+flags, and ZIP delivery folders containing ZIP and age markers. These
 checks are not authentication or extraction. Rune does not extract ZIP or
-support 7z. Recognized age files can be queued for decryption; queue plaintext
-output must stay outside Documents. Keep library and output paths stable
+support 7z. Recognized age files can be queued for decryption; Rune does not
+save decrypted output or generated private identities inside Documents.
+The no-follow checks cover output paths and Documents handoffs; ordinary Queue
+file inputs can still follow a symbolic link. Keep library and output paths stable
 while jobs run, and avoid mount aliases. If a job reports **Saved with warning**,
 verify the output before doing anything else; publication already happened
 and the parent directory could not be synced.
