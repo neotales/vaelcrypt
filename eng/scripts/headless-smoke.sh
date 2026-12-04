@@ -208,13 +208,14 @@ fixtures["archive-extract-missing"] = fixtures["archive-extract"][:-1] + [
 documents = [{"t": 0.1, "type": "tap", "key": "nav-documents"}]
 fixtures["documents-empty"] = documents
 fixtures["documents-create"] = documents + [{"t": 0.65, "type": "tap", "key": "documents-create"}]
-fixtures["documents-use"] = [
+fixtures["documents-blocked-output"] = [
     drop,
     {"t": 0.3, "type": "tap", "key": "key-mode"},
     {"t": 0.5, "type": "tap", "key": "recipient"},
     {"t": 0.7, "paste": sys.argv[2]},
-    {"t": 1.0, "type": "tap", "key": "documents-output"},
-    {"t": 1.3, "type": "tap", "key": "start"},
+    {"t": 1.0, "type": "tap", "key": "destination"},
+    {"t": 1.2, "type": "file-dialog", "path": str(work / "data/vaelcrypt/docs")},
+    {"t": 1.5, "type": "tap", "key": "start"},
 ]
 fixtures["documents-browse"] = documents + [
     {"t": 0.7, "drop_files": {"paths": [str(work / "new.txt")], "key": "documents-list"}},
@@ -407,8 +408,10 @@ test ! -e "$docs"
 render --script "$work/documents-create.json" --frames 85 --realtime --tree "$work/documents-create-tree.json"
 test "$(stat -c '%a' "$docs")" = 700
 grep -Fq 'No recognized encrypted documents.' "$work/documents-create-tree.json"
-render --script "$work/documents-use.json" --frames 135 --realtime --tree "$work/documents-use-tree.json"
-age --decrypt -i "$work/identity" "$docs/one.txt.age" | cmp "$work/one.txt" -
+render --script "$work/documents-blocked-output.json" --frames 135 --realtime --tree "$work/documents-blocked-output-tree.json"
+grep -Fq 'Rune cannot safely publish into Documents' "$work/documents-blocked-output-tree.json"
+test ! -e "$docs/one.txt.age"
+age -r "$(age-keygen -y "$work/identity")" -o "$docs/one.txt.age" "$work/one.txt"
 cp "$archive_work/archive.tar.zst.age" "$docs/archive.tar.zst.age"
 cp -r "$archive_work/zip-delivery" "$docs/zip-delivery"
 cp "$archive_work/zip-delivery/archive.zip" "$docs/standalone.zip"
@@ -416,8 +419,8 @@ ln -s "$docs/one.txt.age" "$docs/symlink.age"
 printf 'not ciphertext\n' > "$docs/fake.age"
 "$binary" --size 700x1000 --scale 1 --script "$work/documents-browse.json" \
     --realtime --at 1.3 --tree "$work/documents-tree.json"
-grep -Fq 'age ciphertext · TAR filename hint' "$work/documents-tree.json"
-grep -Fq 'ZIP delivery · ZIP and age pair' "$work/documents-tree.json"
+grep -Fq 'age marker · TAR filename hint' "$work/documents-tree.json"
+grep -Fq 'ZIP delivery · ZIP and age markers' "$work/documents-tree.json"
 grep -Fq 'ZIP · encrypted first entry' "$work/documents-tree.json"
 grep -Fq '2 skipped (links, staging, or unrecognized)' "$work/documents-tree.json"
 grep -Fq 'Queue (0)' "$work/documents-tree.json"

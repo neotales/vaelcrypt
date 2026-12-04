@@ -96,7 +96,7 @@ impl Failure {
                 "The Documents source changed. Remove it from Queue, then refresh Documents and select it again."
             }
             Self::DocumentsDestination => {
-                "The Documents output folder changed or is unsafe. Recheck the folder or choose another output."
+                "Choose an existing, safe plaintext output folder outside Documents."
             }
             Self::Destination => "Couldn’t save the output. Check the destination and permissions.",
             Self::Exists => "Output already exists. Choose a new path with Output… and retry.",

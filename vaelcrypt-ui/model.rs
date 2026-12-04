@@ -123,7 +123,6 @@ pub(crate) struct State {
     pub(crate) credential: Credential,
     pub(crate) queue: Vec<Entry>,
     pub(crate) output_dir: Option<PathBuf>,
-    pub(crate) documents_output: Option<(PathBuf, crate::documents::Object)>,
     pub(crate) documents: crate::documents::Documents,
     pub(crate) identity: Option<PathBuf>,
     pub(crate) primary: TextEdit,
@@ -160,7 +159,6 @@ impl Default for State {
             credential: Credential::default(),
             queue: Vec::new(),
             output_dir: None,
-            documents_output: None,
             documents: crate::documents::Documents::default(),
             identity: None,
             primary: TextEdit::new("").secure(),
@@ -287,7 +285,7 @@ impl State {
         if self.editable() && self.mode != mode {
             self.mode = mode;
             self.zip_export = false;
-            self.documents_output = None;
+            self.output_dir = None;
             self.reset_operation();
         }
     }
@@ -553,7 +551,6 @@ impl State {
             match result {
                 Ok(Some(path)) => {
                     s.output_dir = Some(path);
-                    s.documents_output = None;
                     s.phase = Phase::Idle;
                 }
                 Ok(None) => {}
@@ -568,7 +565,6 @@ impl State {
     pub(crate) fn reset_output_dir(&mut self, _: &mut Tx) {
         if self.editable() {
             self.output_dir = None;
-            self.documents_output = None;
             self.phase = Phase::Idle;
         }
     }
@@ -590,10 +586,7 @@ impl State {
 
     /// Resolve the effective general output folder; file-level overrides win.
     pub(crate) fn output_folder(&self) -> Option<&Path> {
-        self.documents_output
-            .as_ref()
-            .map(|entry| entry.0.as_path())
-            .or(self.output_dir.as_deref())
+        self.output_dir.as_deref()
     }
 
     pub(crate) fn archive_destination(&self) -> PathBuf {
@@ -694,13 +687,27 @@ impl State {
         {
             return;
         }
+        if self.mode == Mode::Encrypt
+            && self.queue.iter().any(|entry| {
+                entry.saved_to.is_none() && self.targets_documents(&self.destination(entry))
+            })
+        {
+            self.phase = Phase::Error(
+                "Rune cannot safely publish into Documents. Choose a different output. No files were processed.",
+            );
+            return;
+        }
         if self.mode == Mode::Decrypt
             && self.queue.iter().any(|entry| {
-                entry.saved_to.is_none()
-                    && entry
-                        .document_source
-                        .as_ref()
-                        .is_some_and(|source| !source.permits_destination(&self.destination(entry)))
+                if entry.saved_to.is_some() {
+                    return false;
+                }
+                let destination = self.destination(entry);
+                entry
+                    .document_source
+                    .as_ref()
+                    .is_some_and(|source| !source.permits_destination(&destination))
+                    || self.targets_documents(&destination)
             })
         {
             self.phase = Phase::Error(
@@ -727,13 +734,7 @@ impl State {
             .filter(|(_, entry)| entry.saved_to.is_none());
         let jobs: Vec<_> = if packing {
             let (indices, sources) = pending.map(|(i, e)| (i, e.source.clone())).unzip();
-            vec![(
-                indices,
-                sources,
-                self.archive_destination(),
-                None,
-                self.archive_output.is_none(),
-            )]
+            vec![(indices, sources, self.archive_destination(), None)]
         } else {
             pending
                 .map(|(i, e)| {
@@ -742,12 +743,10 @@ impl State {
                         vec![e.source.clone()],
                         self.destination(e),
                         e.document_source.clone(),
-                        e.destination_override.is_none(),
                     )
                 })
                 .collect()
         };
-        let documents_output = self.documents_output.clone();
         let total = jobs.len();
         let close_requested = self.close_requested.clone();
         self.phase = Phase::Working {
@@ -761,7 +760,7 @@ impl State {
             .spawn(move || {
                 let mut saved = 0;
                 let mut failed = 0;
-                for (offset, (indices, mut sources, destination, document, uses_default)) in
+                for (offset, (indices, mut sources, destination, document)) in
                     jobs.into_iter().enumerate()
                 {
                     if close_requested.load(Ordering::Relaxed) {
@@ -789,13 +788,7 @@ impl State {
                             }
                         });
                     };
-                    let result = if uses_default
-                        && documents_output
-                            .as_ref()
-                            .is_some_and(|root| !crate::documents::same_output_root(root))
-                    {
-                        Err(adapter::Failure::DocumentsDestination)
-                    } else if zip_export {
+                    let result = if zip_export {
                         adapter::pack_zip(&sources, &destination, operation.clone(), notify)
                     } else if packing {
                         adapter::pack(&sources, &destination, operation.clone(), notify)
@@ -829,6 +822,18 @@ impl State {
         {
             self.phase = Phase::Error("Couldn’t start the file worker.");
         }
+    }
+
+    fn targets_documents(&self, path: &Path) -> bool {
+        let docs = &self.documents;
+        docs.root
+            .as_ref()
+            .is_some_and(|root| crate::documents::targets_library(root, path))
+            || docs.native_root != docs.root
+                && docs
+                    .native_root
+                    .as_ref()
+                    .is_some_and(|root| crate::documents::targets_library(root, path))
     }
 
     /// Settle the batch after all results (including any cleanup failures) have been recorded.

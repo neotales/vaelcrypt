@@ -291,34 +291,20 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 State::pick_output_dir
             },
         ))
-        .children(is_encrypt.then(|| {
-            button(
-                p,
-                "documents-output",
-                "Use Documents",
-                s.documents_output
-                    .as_ref()
-                    .is_some_and(|(path, _)| s.documents.root.as_ref() == Some(path)),
-                enabled,
-                State::use_documents_output,
-            )
-        }))
         .children(
-            (s.packing() && (s.documents_output.is_some() || s.archive_output.is_some())).then(
-                || {
-                    button(
-                        p,
-                        "archive-output-reset",
-                        "Reset output",
-                        false,
-                        enabled,
-                        |s, tx| {
-                            s.archive_output = None;
-                            s.reset_output_dir(tx);
-                        },
-                    )
-                },
-            ),
+            (s.packing() && (s.output_dir.is_some() || s.archive_output.is_some())).then(|| {
+                button(
+                    p,
+                    "archive-output-reset",
+                    "Reset output",
+                    false,
+                    enabled,
+                    |s, tx| {
+                        s.archive_output = None;
+                        s.reset_output_dir(tx);
+                    },
+                )
+            }),
         );
 
     let controls = row()

@@ -2,7 +2,7 @@
 
 use crate::{
     filter::Filter,
-    model::{Mode, Page, Phase, State},
+    model::{Mode, Page, State},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
@@ -15,10 +15,25 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const ARCHIVE: &str = "archive.zip";
 const PASSWORD: &str = "password.age";
+const SCAN_LIMIT: usize = 16_384;
+#[derive(Debug)]
+struct InsideLibrary;
+
+impl std::fmt::Display for InsideLibrary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("destination is inside Documents")
+    }
+}
+
+impl std::error::Error for InsideLibrary {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -26,17 +41,16 @@ pub(crate) enum Kind {
     ArchiveHint,
     Zip,
     Delivery,
-    LooseDelivery,
 }
 
 impl Kind {
     /// Describes what the bounded probe found, not a guarantee of decryptability.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Age => "age ciphertext · contents unknown",
-            Self::ArchiveHint => "age ciphertext · TAR filename hint",
+            Self::Age => "age marker · contents unknown",
+            Self::ArchiveHint => "age marker · TAR filename hint",
             Self::Zip => "ZIP · encrypted first entry",
-            Self::Delivery | Self::LooseDelivery => "ZIP delivery · ZIP and age pair",
+            Self::Delivery => "ZIP delivery · ZIP and age markers",
         }
     }
 
@@ -47,7 +61,7 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Object(u64, u64);
+struct Object(u64, u64);
 
 impl Object {
     fn of(meta: &Metadata) -> Self {
@@ -101,6 +115,17 @@ impl DocumentSource {
             .parent()
             .is_some_and(|parent| open_path(parent, false, Some(self.root_object)).is_ok())
     }
+
+    fn matches_queued_source(&self, path: &Path) -> bool {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        open_root(parent, false)
+            .and_then(|dir| dir.symlink_metadata(name))
+            .is_ok_and(|meta| {
+                !linked(&meta) && meta.is_file() && Object::of(&meta) == self.stamp.object
+            })
+    }
 }
 
 pub(crate) struct Document {
@@ -115,14 +140,17 @@ pub(crate) struct Inventory {
     pub(crate) skipped: usize,
     pub(crate) incomplete: usize,
     pub(crate) unreadable: usize,
+    pub(crate) limited: bool,
     root_object: Object,
 }
 
 pub(crate) struct Documents {
+    pub(crate) native_root: Option<PathBuf>,
     pub(crate) root: Option<PathBuf>,
     pub(crate) inventory: Option<Inventory>,
     pub(crate) revision: u64,
     pub(crate) loading: bool,
+    scan_cancel: Option<Arc<AtomicBool>>,
     pub(crate) problem: Option<io::ErrorKind>,
     pub(crate) notice: Option<&'static str>,
     pub(crate) search: TextEdit,
@@ -132,11 +160,14 @@ pub(crate) struct Documents {
 
 impl Default for Documents {
     fn default() -> Self {
+        let native_root = default_root();
         Self {
-            root: default_root(),
+            root: native_root.clone(),
+            native_root,
             inventory: None,
             revision: 0,
             loading: false,
+            scan_cancel: None,
             problem: None,
             notice: None,
             search: TextEdit::new(""),
@@ -164,7 +195,8 @@ fn open_path(path: &Path, create: bool, excluded: Option<Object>) -> io::Result<
     let mut parts = path.components().peekable();
     #[cfg(windows)]
     if let Some(Component::Prefix(prefix)) = parts.peek().copied() {
-        // Don't scan network shares, device namespaces or relative drive paths.
+        // Reject UNC, device namespaces and relative drive paths. This is
+        // namespace syntax, not a claim that each drive-letter volume is local.
         if !matches!(
             prefix.kind(),
             std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
@@ -189,7 +221,7 @@ fn open_path(path: &Path, create: bool, excluded: Option<Object>) -> io::Result<
         if let Some(excluded) = excluded
             && Object::of(&dir.dir_metadata()?) == excluded
         {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::other(InsideLibrary));
         }
         let Some(part) = part else { break };
         let name = part.as_os_str();
@@ -215,6 +247,25 @@ fn open_path(path: &Path, create: bool, excluded: Option<Object>) -> io::Result<
         };
     }
     Ok(dir)
+}
+
+/// Identify plaintext output aimed into the active library even for ordinary Queue entries.
+pub(crate) fn targets_library(root: &Path, destination: &Path) -> bool {
+    if destination.starts_with(root) {
+        return true;
+    }
+    let Some(parent) = destination.parent() else {
+        return false;
+    };
+    open_root(root, false)
+        .and_then(|dir| dir.dir_metadata())
+        .is_ok_and(|meta| {
+            open_path(parent, false, Some(Object::of(&meta))).is_err_and(|error| {
+                error
+                    .get_ref()
+                    .is_some_and(|reason| reason.is::<InsideLibrary>())
+            })
+        })
 }
 
 fn linked(meta: &Metadata) -> bool {
@@ -354,7 +405,15 @@ fn is_tar(name: &str) -> bool {
     .any(|suffix| name.ends_with(suffix))
 }
 
-fn inventory(path: &Path, create: bool) -> io::Result<Inventory> {
+fn scan_inventory(
+    path: &Path,
+    create: bool,
+    stop: &AtomicBool,
+    limit: usize,
+) -> io::Result<Inventory> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let root = open_root(path, create)?;
     let root_meta = root.dir_metadata()?;
     let mut result = Inventory {
@@ -362,27 +421,22 @@ fn inventory(path: &Path, create: bool) -> io::Result<Inventory> {
         skipped: 0,
         incomplete: 0,
         unreadable: 0,
+        limited: false,
         root_object: Object::of(&root_meta),
     };
-    let loose_pair = delivery_headers(&root).unwrap_or(false);
-    for entry in root.entries()? {
+    for (index, entry) in root.entries()?.enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if index == limit {
+            result.limited = true;
+            break;
+        }
         let Ok(entry) = entry else {
             result.unreadable += 1;
             continue;
         };
         let name = entry.file_name();
-        if loose_pair && name == PASSWORD {
-            continue;
-        }
-        if loose_pair && name == ARCHIVE {
-            result.rows.push(Document {
-                name,
-                label: format!("{ARCHIVE} + {PASSWORD}"),
-                kind: Kind::LooseDelivery,
-                stamp: Stamp::of(&root_meta)?,
-            });
-            continue;
-        }
         if name.to_string_lossy().starts_with(".vaelcrypt-stage-") {
             result.skipped += 1;
             continue;
@@ -420,6 +474,11 @@ fn inventory(path: &Path, create: bool) -> io::Result<Inventory> {
     }
     result.rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(result)
+}
+
+#[cfg(test)]
+fn inventory(path: &Path, create: bool) -> io::Result<Inventory> {
+    scan_inventory(path, create, &AtomicBool::new(false), SCAN_LIMIT)
 }
 
 /// Display a native path without conflating control characters or undecodable names.
@@ -473,20 +532,24 @@ impl State {
         let revision = docs.revision.wrapping_add(1);
         docs.revision = revision;
         docs.loading = true;
+        let stop = Arc::new(AtomicBool::new(false));
+        docs.scan_cancel = Some(stop.clone());
         docs.notice = None;
         docs.detail = None;
         if std::thread::Builder::new()
             .name("ciphertext-inventory".into())
             .spawn(move || {
-                let result = inventory(&path, create);
+                let result = scan_inventory(&path, create, &stop, SCAN_LIMIT);
                 handle.update(move |s, _| {
                     let docs = &mut s.documents;
+                    docs.loading = false;
+                    docs.scan_cancel = None;
                     if docs.revision != revision {
+                        s.scan_documents(false);
                         return;
                     }
                     // A refresh may preserve the query, but never a stale row ID.
                     docs.revision = revision.wrapping_add(1);
-                    docs.loading = false;
                     match result {
                         Ok(inventory) => {
                             docs.inventory = Some(inventory);
@@ -499,6 +562,7 @@ impl State {
             .is_err()
         {
             docs.loading = false;
+            docs.scan_cancel = None;
             docs.notice = Some("Couldn’t start the Documents worker. Refresh to try again.");
         }
     }
@@ -519,9 +583,13 @@ impl State {
                 match result {
                     Ok(Some(path)) => {
                         let docs = &mut s.documents;
+                        if let Some(stop) = &docs.scan_cancel {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        docs.revision = docs.revision.wrapping_add(1);
                         docs.root = Some(path);
                         docs.inventory = None;
-                        docs.loading = false;
+                        docs.detail = None;
                         docs.problem = None;
                         s.scan_documents(false);
                     }
@@ -532,7 +600,8 @@ impl State {
         );
     }
 
-    /// Request the native file manager for the inspected folder, never open a file.
+    /// Hand the inspected path to the native file manager. The external
+    /// manager receives a path, not the handle used for the local inspection.
     pub(crate) fn reveal_documents(&mut self, _: &mut Tx) {
         let docs = &mut self.documents;
         let (Some(path), Some(inventory)) = (&docs.root, &docs.inventory) else {
@@ -596,54 +665,43 @@ impl State {
         if self.archive != archive {
             return;
         }
-        if !self.queue.iter().any(|entry| entry.source == path) {
-            self.add_sources(&[path]);
-            if let Some(entry) = self
-                .queue
-                .iter_mut()
-                .find(|entry| entry.source == source.root.join(&source.name))
-            {
-                entry.document_source = Some(source);
-            }
+        let mut matches = self.queue.iter().enumerate().filter(|(_, entry)| {
+            entry.source == path || source.matches_queued_source(&entry.source)
+        });
+        let existing = matches.next().map(|(index, _)| index);
+        if matches.next().is_some() {
+            self.documents.notice = Some(
+                "More than one Queue entry refers to this document. Remove duplicate entries there before adding it.",
+            );
+            return;
         }
+        if existing.is_none() {
+            self.add_sources(std::slice::from_ref(&path));
+        }
+        let Some(index) =
+            existing.or_else(|| self.queue.iter().position(|entry| entry.source == path))
+        else {
+            self.documents.notice =
+                Some("Couldn’t add the checked document. Refresh and select it again.");
+            return;
+        };
+        let entry = &mut self.queue[index];
+        if entry.saved_to.is_some() {
+            self.documents.notice = Some(
+                "This entry already saved output in Queue. Remove it there before adding it again.",
+            );
+            return;
+        }
+        entry.document_source = Some(source);
         self.navigate(Page::Queue, tx);
         self.queue_notice = Some("Documents handoff is pending only. Choose a plaintext output outside Documents before starting.".into());
     }
-
-    /// Select the current verified library as the default ciphertext destination only.
-    pub(crate) fn use_documents_output(&mut self, _: &mut Tx) {
-        if !self.editable() || self.mode != Mode::Encrypt {
-            return;
-        }
-        let Some(path) = &self.documents.root else {
-            return;
-        };
-        match open_root(path, false).and_then(|dir| dir.dir_metadata()) {
-            Ok(metadata) => {
-                self.documents_output = Some((path.clone(), Object::of(&metadata)));
-                self.output_dir = None;
-                self.archive_output = None;
-                self.phase = Phase::Idle;
-            }
-            Err(_) => {
-                self.phase = Phase::Error(
-                    "The Documents folder is missing or unsafe. Check Documents or choose another output.",
-                )
-            }
-        }
-    }
-}
-
-/// A selected ciphertext output root, checked again before each publication job.
-pub(crate) fn same_output_root(output: &(PathBuf, Object)) -> bool {
-    open_root(&output.0, false)
-        .and_then(|dir| dir.dir_metadata())
-        .is_ok_and(|meta| Object::of(&meta) == output.1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Phase;
     use std::fs;
 
     fn fixture_root() -> tempfile::TempDir {
@@ -703,12 +761,57 @@ mod tests {
             (found.incomplete, found.skipped, found.unreadable),
             (1, 5, 0)
         );
-        fs::write(path.join(ARCHIVE), ZIP).unwrap();
-        fs::write(path.join(PASSWORD), AGE).unwrap();
+        fs::write(path.join("Archive.ZIP"), ZIP).unwrap();
+        fs::write(path.join("Password.AGE"), AGE).unwrap();
+        fs::write(path.join("Mixed-case.AGE"), AGE).unwrap();
         let found = inventory(&path, false).unwrap();
-        assert_eq!(found.rows.len(), 6);
-        assert!(found.rows.iter().any(|row| row.kind == Kind::LooseDelivery));
-        assert!(!found.rows.iter().any(|row| row.name == PASSWORD));
+        assert_eq!(found.rows.len(), 8);
+        assert!(
+            found
+                .rows
+                .iter()
+                .any(|row| row.name == "Password.AGE" && row.kind.is_age())
+        );
+        assert!(
+            found
+                .rows
+                .iter()
+                .any(|row| row.name == "Archive.ZIP" && row.kind == Kind::Zip)
+        );
+        assert!(
+            found
+                .rows
+                .iter()
+                .any(|row| row.name == "Mixed-case.AGE" && row.kind.is_age())
+        );
+    }
+
+    #[test]
+    fn large_scans_report_partial_results_and_cancel_before_creating() {
+        let temp = fixture_root();
+        for n in 0..5 {
+            fs::write(temp.path().join(format!("{n}.age")), AGE).unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let result = scan_inventory(temp.path(), false, &stop, 4).unwrap();
+        assert!(result.limited);
+        assert_eq!(result.rows.len(), 4);
+        assert!(
+            !scan_inventory(temp.path(), false, &stop, 5)
+                .unwrap()
+                .limited
+        );
+        stop.store(true, Ordering::Relaxed);
+        let path = temp.path().join("not-created");
+        assert_eq!(
+            scan_inventory(&path, true, &stop, SCAN_LIMIT)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 5);
     }
 
     #[test]
@@ -776,6 +879,11 @@ mod tests {
             ..State::default()
         };
         let mut rt = Runtime::new(state, crate::view::render, (700.0, 900.0), Env::default());
+        rt.update(|s, _| {
+            s.set_mode(Mode::Decrypt);
+            s.add_sources(std::slice::from_ref(&filename));
+            assert!(s.queue[0].document_source.is_none());
+        });
         rt.update(|s, tx| s.queue_document(false, tx));
         assert!(rt.state.page == Page::Queue);
         assert!(rt.state.mode == Mode::Decrypt && matches!(rt.state.phase, Phase::Idle));
@@ -789,6 +897,21 @@ mod tests {
         fs::write(&filename, AGE).unwrap();
         assert!(source.open().is_err());
         assert_eq!(fs::read(&filename).unwrap(), AGE);
+        rt.update(|s, tx| {
+            s.start(tx);
+            if vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
+                assert!(matches!(s.phase, Phase::Error(message) if message.contains("outside Documents")));
+            }
+            s.page = Page::Documents;
+            s.documents.inventory = Some(inventory(&docs, false).unwrap());
+            s.documents.detail = Some(1); // moved.age sorts before one.age
+            s.queue[0].saved_to = Some(outside.join("one"));
+            s.queue[0].document_source = None;
+            s.queue_document(false, tx);
+            assert!(s.page == Page::Documents);
+            assert!(s.documents.notice.unwrap().contains("already saved"));
+            assert!(s.queue[0].document_source.is_none());
+        });
     }
 
     #[cfg(unix)]

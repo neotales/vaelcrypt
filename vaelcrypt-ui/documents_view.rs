@@ -35,7 +35,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                 "This location is not a plain directory or includes a link or junction. Choose a different folder."
             }
             ErrorKind::InvalidInput | ErrorKind::Unsupported => {
-                "Choose an absolute local folder. Device paths and network shares are not supported."
+                "Choose an absolute folder. UNC and device paths are not supported."
             }
             _ => "Couldn’t read the Documents location. Check the folder and refresh.",
         })
@@ -46,7 +46,8 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
     };
     col().w_full().gap(10.0)
         .child(ink("Documents", TextStyle::new(25.0, 650.0), p.ink).role("heading"))
-        .child(ink("Encrypted files only. Filenames, sizes, counts and timestamps are not encrypted; ZIP can also reveal archive metadata.", BODY, p.quiet).wrap())
+        .child(ink("Candidates identified by format markers, not validated contents. Filenames, sizes, counts and timestamps remain visible; ZIP can also reveal archive metadata.", BODY, p.quiet).wrap())
+        .child(ink("Rune can browse and queue recognized age files here. Choose a different destination when saving new output.", BODY, p.quiet).wrap())
         .child(panel
             .child(ink("LIBRARY LOCATION", MICRO, p.accent))
             .child(ink(docs.root.as_ref().map(|path| path_text(path.as_os_str())).unwrap_or_else(|| "No location selected".into()), BODY, p.ink).wrap_anywhere().selectable(true))
@@ -62,13 +63,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                 if let Some(index) = docs.detail
                     && let Some(item) = inventory.rows.get(index)
                 {
-                    let path = docs.root.as_ref().map(|root| {
-                        if item.kind == Kind::LooseDelivery {
-                            path_text(root.as_os_str())
-                        } else {
-                            path_text(root.join(&item.name).as_os_str())
-                        }
-                    }).unwrap_or_default();
+                    let path = docs.root.as_ref().map(|root| path_text(root.join(&item.name).as_os_str())).unwrap_or_default();
                     return col().gap(9.0)
                         .child(button(p, "document-back", "Back to documents", false, enabled, |s, tx| {
                             if let Some(i) = s.documents.detail.take() {
@@ -82,7 +77,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                         .child(ink(item.kind.label(), BODY, p.ink).wrap())
                         .child(ink(if item.kind.is_age() {
                             "The marker identifies age, not what is inside. Choose decrypt for a file or extract for a TAR + Zstandard archive. No work starts until you confirm in Queue."
-                        } else if matches!(item.kind, Kind::Delivery | Kind::LooseDelivery) {
+                        } else if item.kind == Kind::Delivery {
                             "Looks like a recipient ZIP export (archive.zip and password.age). The pairing and integrity have not been verified. Rune does not extract ZIP files."
                         } else {
                             "An encryption flag was found in the first ZIP entry. Other entries have not been inspected. Rune does not extract ZIP files."
@@ -114,7 +109,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                         else if total == 0 && inventory.unreadable == 0 { "No recognized encrypted documents.".into() }
                         else if total == 0 { "No readable matches. Some entries could not be inspected.".into() }
                         else if results.indices.is_empty() { format!("No matches · {total} recognized") }
-                        else { format!("{} of {total} · scroll for more", results.indices.len()) },
+                        else { format!("{} of {total}{}", results.indices.len(), if results.indices.len() > 5 { " · scroll for more" } else { "" }) },
                         BODY, p.quiet,
                     ).wrap().role("status"))
                     .children((!results.indices.is_empty()).then(|| virtual_list("documents-list", "Matching encrypted documents",
@@ -131,6 +126,10 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                                 }
                             }) } else { node }
                         })))
+                    .children(inventory.limited.then(|| ink(
+                        "Partial inventory: this folder exceeds the scan limit. Search only covers inspected entries. Use a smaller folder or locate the remaining files in the file manager.",
+                        BODY, p.warning,
+                    ).wrap().role("status")))
                     .children((inventory.skipped + inventory.incomplete + inventory.unreadable > 0).then(|| {
                         ink(format!("{} skipped (links, staging, or unrecognized) · {} incomplete ZIP pairs · {} unreadable.",
                             inventory.skipped, inventory.incomplete, inventory.unreadable), BODY, p.quiet).wrap()

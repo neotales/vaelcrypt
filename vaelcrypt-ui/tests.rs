@@ -456,6 +456,17 @@ fn archive_mode_queues_mixed_sources_and_selects_one_destination_without_startin
     rt.frame(0.02);
     assert_eq!(rt.state.destination(&rt.state.queue[0]), output);
     assert!(!output.exists());
+
+    click(&mut rt, "nav-documents");
+    click(&mut rt, "documents-choose");
+    let library = temp.path().join("library");
+    fs::create_dir(&library).unwrap();
+    rt.resolve_file_dialog(Some(library.clone())).unwrap();
+    rt.frame(0.02);
+    assert_eq!(rt.state.documents.root.as_ref(), Some(&library));
+    click(&mut rt, "nav-queue");
+    assert_eq!(rt.state.destination(&rt.state.queue[0]), output);
+    assert_eq!(fs::read_dir(library).unwrap().count(), 0);
 }
 
 #[cfg(target_os = "linux")]
