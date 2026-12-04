@@ -3,12 +3,13 @@
 use super::{BODY, LABEL, MICRO, Palette, button, button_node, field, ink};
 use crate::{
     keybook::{
-        Choice, Fingerprint, ForgeReview, GroupAction, GroupRemoval, GroupReview, LocalReview, Tab,
+        Choice, Fingerprint, ForgeReview, GroupAction, GroupRemoval, GroupReview, LocalReview,
+        SelectionReview, Tab,
     },
     model::State,
 };
 use rune::{El, ScrollSpec, col, row, tok::TextStyle};
-use vaelcrypt_core::{Member, Recipient};
+use vaelcrypt_core::Member;
 
 pub(super) fn render(s: &State, p: &Palette) -> El {
     let book = &s.keybook;
@@ -44,8 +45,8 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
         .child(
             col().w_full().gap(10.0).padding(14.0).radius(13.0).fill(p.surface).border(1.0, p.border)
                 .child(match book.tab {
-                    Tab::Browse => match book.selection_review.as_deref() {
-                        Some(keys) => selection_review(s, p, keys),
+                    Tab::Browse => match &book.selection_review {
+                        Some(review) => selection_review(s, p, review),
                         None => browse(s, p),
                     },
                     Tab::Local => match &book.local_review {
@@ -59,7 +60,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                     Tab::Groups => match (&book.group_review, &book.group_removal, &book.group_delete) {
                         (Some(review), _, _) => group_review(s, p, review),
                         (_, Some(removal), _) => group_removal(s, p, removal),
-                        (_, _, Some(name)) => group_delete(s, p, name),
+                        (_, _, Some(inspection)) => group_delete(s, p, inspection.name()),
                         _ => groups(s, p),
                     },
                 })
@@ -237,7 +238,7 @@ fn choice_row(s: &State, p: &Palette, choice: Choice, fingerprints: &[Fingerprin
         .child(toggle)
 }
 
-fn selection_review(s: &State, p: &Palette, keys: &[Recipient]) -> El {
+fn selection_review(s: &State, p: &Palette, review: &SelectionReview) -> El {
     col()
         .gap(10.0)
         .child(ink("REVIEW OFFLINE SELECTION", MICRO, p.accent))
@@ -245,7 +246,7 @@ fn selection_review(s: &State, p: &Palette, keys: &[Recipient]) -> El {
             ink(
                 format!(
                     "Verify these {} distinct cached public keys. These exact keys will be added alongside any pasted recipients. Your Include my key setting is unchanged.",
-                    keys.len()
+                    review.keys.len()
                 ),
                 BODY,
                 p.quiet,
@@ -254,16 +255,24 @@ fn selection_review(s: &State, p: &Palette, keys: &[Recipient]) -> El {
         )
         .child(scroll(
             "book-selection-list",
-            col()
-                .gap(5.0)
-                .children(keys.iter().map(|key| fingerprint(p, "", &key.into()))),
+            col().gap(4.0)
+                .child(ink("Checked contacts and groups", LABEL, p.ink))
+                .children(review.choices.iter().map(|choice| ink(choice.label(), BODY, p.ink).wrap_anywhere()))
+                .child(ink("Fingerprints and their sources", LABEL, p.ink))
+                .children(review.keys.iter().map(|key| {
+                    col().gap(4.0).padding(8.0).radius(8.0).fill(p.field)
+                        .child(fingerprint(p, "", &(&key.recipient).into()))
+                        .children(key.source_indices.iter().map(|&index| {
+                            ink(format!("From {}", review.choices[index].label()), BODY, p.quiet).wrap_anywhere()
+                        }))
+                })),
         ))
         .child(
             row()
                 .w_full()
                 .flex_wrap()
                 .gap(8.0)
-                .child(button(p, "book-back", "Back", false, s.editable(), State::discard_review))
+                .child(button(p, "book-back", "Edit checks", false, s.editable(), State::discard_review))
                 .child(button(
                     p,
                     "book-use-selection",
@@ -436,7 +445,7 @@ fn groups(s: &State, p: &Palette) -> El {
         .child(field(
             p,
             "book-group-name",
-            "Group name",
+            "Group to create, inspect or edit",
             &book.group_name,
             enabled,
             |s| &mut s.keybook.group_name,
@@ -474,7 +483,8 @@ fn groups(s: &State, p: &Palette) -> El {
                     ink("Showing the first 40 groups. Enter a name above to inspect any group.", BODY, p.quiet).wrap()
                 })),
         )))
-        .children(book.group_detail.as_ref().map(|(name, members)| {
+        .children(book.inspected_group().map(|group| {
+            let (name, members) = (group.name(), group.members());
             col().gap(8.0).child(scroll(
                 "book-group-members",
                 col()
@@ -503,38 +513,51 @@ fn groups(s: &State, p: &Palette) -> El {
 }
 
 fn group_review(s: &State, p: &Palette, review: &GroupReview) -> El {
+    let enabled = s.editable();
     col()
         .gap(10.0)
         .child(ink(format!("Review additions to {}", review.name), LABEL, p.ink).wrap_anywhere())
         .child(ink(
-            "This is the complete list, even if some checks were hidden by the search. These recipients will be available in future uses of the group.",
+            "This includes checks hidden by search. Uncheck any unwanted members before adding them.",
             BODY,
             p.quiet,
         ).wrap())
         .child(scroll(
             "book-group-review-list",
-            col().gap(6.0).children(review.choices.iter().map(|choice| {
-                let (kind, name) = match choice {
-                    Choice::Contact(name) => ("Contact", name),
-                    Choice::Group(name) => ("Nested group", name),
+            col().gap(6.0).children(review.choices.iter().enumerate().map(|(index, choice)| {
+                let summary = match choice {
+                    Choice::Group(name) => format!("Nested group · {name}"),
+                    _ => choice.label(),
                 };
-                ink(format!("{kind} · {name}"), BODY, p.ink).wrap_anywhere()
-            })),
+                let node = button_node(p, format!("book-group-uncheck-{index}"), "Uncheck", false, enabled)
+                    .label(format!("Uncheck {summary}"));
+                let node = if enabled {
+                    let choice = choice.clone();
+                    node.on_press(move |s: &mut State| s.uncheck_group_choice(&choice))
+                } else {
+                    node
+                };
+                row().w_full().items_center().gap(8.0)
+                    .child(ink(summary, BODY, p.ink).wrap_anywhere().grow(1.0).min_w(0.0))
+                    .child(node)
+            }))
+            .children(review.choices.is_empty().then(|| ink("No members checked.", BODY, p.quiet))),
         ))
         .child(row().w_full().flex_wrap().gap(8.0)
-            .child(button(p, "book-group-cancel", "Cancel", false, s.editable(), State::discard_review))
-            .child(button(p, "book-group-apply", "Add these members", true, s.editable(), State::apply_group_review)))
+            .child(button(p, "book-group-cancel", "Back to groups", false, enabled, State::discard_review))
+            .child(button(p, "book-group-edit-checks", "Edit checks in Browse", false, enabled, |s, _| s.choose_keybook_tab(Tab::Browse)))
+            .child(button(p, "book-group-apply", "Add these members", true, enabled && !review.choices.is_empty(), State::apply_group_review)))
 }
 
 fn group_removal(s: &State, p: &Palette, removal: &GroupRemoval) -> El {
     col()
         .gap(10.0)
         .child(ink(
-            format!("Remove from {}", removal.name),
+            format!("Remove from {}", removal.inspection.name()),
             LABEL,
             p.ink,
         ).wrap_anywhere())
-        .child(ink(member_summary(&removal.member), BODY, p.ink).wrap_anywhere())
+        .child(ink(member_summary(&removal.inspection.members()[removal.index]), BODY, p.ink).wrap_anywhere())
         .child(ink(
             "This removes only the direct membership. The recipient could still belong to the group through other members. Already confirmed queue keys do not change.",
             BODY,

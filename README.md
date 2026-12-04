@@ -266,6 +266,8 @@ The desktop and CLI share the default local SQLite keybook. On Linux it is
 does not open alternate databases selected with the CLI’s `--db` option. Keep
 the data directory under your control: the database holds public keys, account
 names, and groups, not private identities or passphrases.
+Update both clients together: the keybook upgrades automatically to schema 2
+for checked group edits. Older builds will refuse the upgraded database.
 
 1. In **Keybook → Import key**, enter a local name and paste one age or
    supported SSH public key, not a private identity. Select **Review
@@ -289,7 +291,8 @@ names, and groups, not private identities or passphrases.
    forge. To build a group, check contacts or other groups in
    **Browse cache**, then use **Manage groups** to create a group. Choose
    **Review checked members** to see the target and every checked member,
-   including checks hidden by the search, then choose **Add these members**.
+   including checks hidden by the search. Uncheck unwanted members there
+   before choosing **Add these members**.
    Use **Inspect members** or select a saved group in **Manage groups** to see
    the direct members. To remove one, choose
    **Remove…** next to it and confirm **Remove this member**. The same
@@ -299,13 +302,18 @@ names, and groups, not private identities or passphrases.
    **Delete group…**, then confirm **Delete this group**. This also removes
    references to it from other groups, but keeps the saved keys and other
    groups. CLI equivalents are `vcrypt group remove GROUP MEMBER` and
-   `vcrypt group delete GROUP`.
+   `vcrypt group delete GROUP`. For an inline public-key member, copy the
+   full line from `vcrypt group show --raw-members GROUP` and quote it as
+   one `group remove` operand; the default listing shows only fingerprints.
+   If a group changes after inspection, Rune refuses the pending removal or
+   deletion and asks you to inspect it again.
    Groups cannot contain cycles, and an empty group cannot be used to encrypt.
 4. In **Encrypt → Age or SSH key**, choose **Choose cached…**. Check one or
    more contacts or groups, choose **Review selection**, then **Use these keys
-   for queue**. Review shows the exact keys resolved offline, including nested
-   members. A public key reached more than once is used only once. The queue
-   shows the confirmed fingerprints, which stay fixed
+   for queue**. Review lists all checked contacts and groups, including hidden
+   checks, and attributes each fingerprint to the selections that contribute
+   it. A key reached through multiple selections or nested groups is used
+   only once. The queue shows the confirmed fingerprints, which stay fixed
    even if the keybook changes. Retrying the same queue entries keeps that
    approval. If you add files, confirm the displayed keys for the current
    files, choose new keys, or choose **Clear cached** before starting. Clearing
@@ -666,6 +674,8 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 bash eng/scripts/headless-smoke.sh
+# Concurrent CLI replacement while a desktop deletion confirmation is open:
+python3 eng/scripts/keybook-stale-confirmation.py target/debug/vcrypt target/debug/vaelcrypt-ui
 # Separate disk-streaming check; needs >4 GiB of free space:
 cargo test --locked -p vaelcrypt-core --lib streams_native_archive_larger_than_four_gib -- --ignored
 # Sparse input; tests decoded size without writing expanded data:

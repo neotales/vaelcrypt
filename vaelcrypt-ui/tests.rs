@@ -25,7 +25,9 @@ use {
 const TEST_SIZE: (f32, f32) = (700.0, 1000.0);
 
 fn click(rt: &mut Runtime<State>, key: &str) {
-    let (x, y) = rt.find(key).expect("visible control");
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("control not visible: {key}"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.02);
@@ -733,10 +735,21 @@ fn cached_keys_cover_retries_but_not_new_queue_entries() {
     rt.update(|s, _| {
         s.add_sources(&[one]);
         s.keybook.open = true;
-        s.keybook.selection_review = Some(vec![key.clone()]);
+        s.keybook.selection_review = Some(crate::keybook::SelectionReview {
+            choices: vec![crate::keybook::Choice::Contact("alice".into())],
+            keys: vec![vaelcrypt_core::ResolvedRecipient {
+                recipient: key.clone(),
+                source_indices: vec![0],
+            }],
+        });
     });
-    rt.frame(0.02);
+    // Let the keybook finish sliding onscreen before hitting the review button.
+    for _ in 0..24 {
+        rt.frame(0.02);
+    }
     click(&mut rt, "book-use-selection");
+    assert!(!rt.state.keybook.open, "approval must return to the queue");
+    assert!(rt.state.keybook.for_queue.is_some());
     rt.update(|s, _| s.queue[0].result = Some(Err(Failure::Exists)));
     rt.frame(0.02);
     assert!(rt.find("reconfirm-cached").is_none());
@@ -769,6 +782,9 @@ fn cached_keys_cover_retries_but_not_new_queue_entries() {
 #[test]
 fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
     use crate::keybook::{Choice, Tab};
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = vaelcrypt_core::Keybook::open(&dir.path().join("keybook.sqlite3")).unwrap();
+    book.create_group("team").unwrap();
     for (width, scale) in [(390.0, 1.0), (600.0, 1.5)] {
         let mut state = State::default();
         state.keybook.open = true;
@@ -782,6 +798,7 @@ fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
             .selected
             .insert(Choice::Group("engineering".into()));
         state.keybook.group_name = rune::TextEdit::new("team");
+        state.keybook.group_detail = Some(book.inspect_group("team").unwrap());
         let mut rt = Runtime::new(state, render, (width, 844.0), Env::new(true, scale));
         rt.frame(0.0);
         let within = |rt: &Runtime<State>, id: &str| {
@@ -801,16 +818,31 @@ fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
         ] {
             within(&rt, id);
         }
+        within(&rt, "book-group-delete");
+        rt.update(|s, _| s.keybook.group_name = rune::TextEdit::new("other-team"));
+        rt.frame(0.02);
+        assert!(rt.find("book-group-delete").is_none());
+        assert!(rt.find("book-group-remove-0").is_none());
         click(&mut rt, "book-group-review");
         let tree = format!("{:?}", rt.accessibility_tree());
         for name in [
-            "Review additions to team",
+            "Review additions to other-team",
             "Contact · alice",
             "Nested group · engineering",
         ] {
             assert!(tree.contains(name));
         }
         within(&rt, "book-group-apply");
+        click(&mut rt, "book-group-uncheck-0");
+        let tree = format!("{:?}", rt.accessibility_tree());
+        assert!(!tree.contains("Contact · alice"));
+        assert!(tree.contains("Nested group · engineering"));
+        assert!(
+            !rt.state
+                .keybook
+                .selected
+                .contains(&Choice::Contact("alice".into()))
+        );
         click(&mut rt, "book-group-cancel");
         assert!(rt.find("book-group-apply").is_none());
         rt.update(|s, _| {

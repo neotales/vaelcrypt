@@ -3,7 +3,10 @@
 use crate::model::{Credential, Mode, Phase, State};
 use rune::{TextEdit, Tx};
 use std::collections::BTreeSet;
-use vaelcrypt_core::{Error, FetchedKeys, Keybook, Member, PinUpdate, Recipient, fetch_keys};
+use vaelcrypt_core::{
+    Error, FetchedKeys, GroupInspection, Keybook, Member, PinUpdate, Recipient, ResolvedRecipient,
+    fetch_keys,
+};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Choice {
@@ -16,6 +19,14 @@ impl Choice {
         match self {
             Self::Contact(name) => Member::Contact(name.clone()),
             Self::Group(name) => Member::Group(name.clone()),
+        }
+    }
+
+    /// Labels the selection without conflating a contact and group with the same name.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Contact(name) => format!("Contact · {name}"),
+            Self::Group(name) => format!("Group · {name}"),
         }
     }
 }
@@ -134,8 +145,14 @@ pub(crate) struct GroupReview {
 }
 
 pub(crate) struct GroupRemoval {
-    pub(crate) name: String,
-    pub(crate) member: Member,
+    pub(crate) inspection: GroupInspection,
+    pub(crate) index: usize,
+}
+
+/// Frozen inputs and the exact keys resolved from that same snapshot.
+pub(crate) struct SelectionReview {
+    pub(crate) choices: Vec<Choice>,
+    pub(crate) keys: Vec<ResolvedRecipient>,
 }
 
 pub(crate) struct CachedSelection {
@@ -154,15 +171,24 @@ pub(crate) struct KeybookPage {
     pub(crate) local_key: TextEdit,
     pub(crate) local_review: Option<LocalReview>,
     pub(crate) group_name: TextEdit,
-    pub(crate) group_detail: Option<(String, Vec<Member>)>,
+    pub(crate) group_detail: Option<GroupInspection>,
     pub(crate) group_review: Option<GroupReview>,
     pub(crate) group_removal: Option<GroupRemoval>,
-    pub(crate) group_delete: Option<String>,
+    pub(crate) group_delete: Option<GroupInspection>,
     pub(crate) selected: BTreeSet<Choice>,
     pub(crate) forge_review: Option<ForgeReview>,
-    pub(crate) selection_review: Option<Vec<Recipient>>,
+    pub(crate) selection_review: Option<SelectionReview>,
     pub(crate) for_queue: Option<CachedSelection>,
     pub(crate) message: &'static str,
+}
+
+impl KeybookPage {
+    /// Only expose inspected members when they match the current edit target.
+    pub(crate) fn inspected_group(&self) -> Option<&GroupInspection> {
+        self.group_detail
+            .as_ref()
+            .filter(|group| group.name() == self.group_name.text.trim_ascii())
+    }
 }
 
 impl Default for KeybookPage {
@@ -265,10 +291,6 @@ impl State {
         }
     }
 
-    fn selected_members(&self) -> Vec<Member> {
-        self.keybook.selected.iter().map(Choice::member).collect()
-    }
-
     pub(crate) fn accepts_cached_recipients(&self) -> bool {
         self.mode == Mode::Encrypt && self.credential == Credential::Identity
     }
@@ -282,12 +304,16 @@ impl State {
         {
             return;
         }
-        let members = self.selected_members();
+        let choices: Vec<_> = self.keybook.selected.iter().cloned().collect();
         self.book_task(
             "Resolving selected recipients offline…",
-            move || Keybook::for_user()?.resolve(&members),
+            move || {
+                let members: Vec<_> = choices.iter().map(Choice::member).collect();
+                let keys = Keybook::for_user()?.resolve_with_sources(&members)?;
+                Ok(SelectionReview { choices, keys })
+            },
             |s, result| match result {
-                Ok(keys) => s.keybook.selection_review = Some(keys),
+                Ok(review) => s.keybook.selection_review = Some(review),
                 Err(error) => s.keybook.message = book_error(&error),
             },
         );
@@ -298,10 +324,10 @@ impl State {
             && self.keybook.open
             && self.keybook.tab == Tab::Browse
             && self.accepts_cached_recipients()
-            && let Some(keys) = self.keybook.selection_review.take()
+            && let Some(review) = self.keybook.selection_review.take()
         {
             self.keybook.for_queue = Some(CachedSelection {
-                keys,
+                keys: review.keys.into_iter().map(|key| key.recipient).collect(),
                 entries: self.pending_entry_ids().collect(),
             });
             self.keys.open = false;
@@ -358,9 +384,8 @@ impl State {
             return;
         }
         let name = self.keybook.local_name.text.trim_ascii();
-        if name.is_empty() || name.len() > 64 {
-            self.keybook.message =
-                "Enter a local name of 1–64 ASCII letters, digits, dots, hyphens or underscores.";
+        if Keybook::validate_local_name(name).is_err() {
+            self.keybook.message = "Use 1–64 ASCII letters or digits, with dots, hyphens or underscores only inside the name. The name can’t start with age1.";
             return;
         }
         let Ok(key) = self.keybook.local_key.text.trim_ascii().parse() else {
@@ -507,15 +532,10 @@ impl State {
             "Working on the local group…",
             move || {
                 let mut book = Keybook::for_user()?;
-                let detail = match action {
-                    GroupAction::Inspect => book.group_members(&name)?,
-                    GroupAction::Create => {
-                        book.create_group(&name)?;
-                        Vec::new()
-                    }
-                    GroupAction::ReviewSelected => unreachable!("review staged without I/O"),
-                };
-                Ok((name, detail))
+                if created {
+                    book.create_group(&name)?;
+                }
+                book.inspect_group(&name)
             },
             move |s, result| match result {
                 Ok(detail) => {
@@ -542,12 +562,29 @@ impl State {
         }
     }
 
+    /// Uncheck one reviewed choice, including one hidden by the browse search.
+    pub(crate) fn uncheck_group_choice(&mut self, choice: &Choice) {
+        if self.editable()
+            && self.keybook.open
+            && self.keybook.tab == Tab::Groups
+            && let Some(review) = &mut self.keybook.group_review
+        {
+            review.choices.retain(|checked| checked != choice);
+            self.keybook.selected.remove(choice);
+        }
+    }
+
     /// Apply only the group name and members staged in the displayed review.
     pub(crate) fn apply_group_review(&mut self, _: &mut Tx) {
         if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Groups {
             return;
         }
-        let Some(review) = self.keybook.group_review.take() else {
+        let Some(review) = self
+            .keybook
+            .group_review
+            .take()
+            .filter(|review| !review.choices.is_empty())
+        else {
             return;
         };
         let members: Vec<_> = review.choices.iter().map(Choice::member).collect();
@@ -571,12 +608,12 @@ impl State {
         if self.editable()
             && self.keybook.open
             && self.keybook.tab == Tab::Groups
-            && let Some((name, members)) = &self.keybook.group_detail
-            && let Some(member) = members.get(index)
+            && let Some(inspection) = self.keybook.inspected_group()
+            && index < inspection.members().len()
         {
             self.keybook.group_removal = Some(GroupRemoval {
-                name: name.clone(),
-                member: member.clone(),
+                inspection: inspection.clone(),
+                index,
             });
             self.keybook.message = "";
         }
@@ -587,15 +624,13 @@ impl State {
         if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Groups {
             return;
         }
-        let Some(removal) = &self.keybook.group_removal else {
+        let Some(removal) = self.keybook.group_removal.take() else {
             return;
         };
-        let (name, member) = (removal.name.clone(), removal.member.clone());
         self.book_task(
             "Removing reviewed group member…",
-            move || Keybook::for_user()?.remove_member(&name, &member),
+            move || Keybook::for_user()?.remove_inspected_member(&removal.inspection, removal.index),
             |s, result| {
-                s.keybook.group_removal = None;
                 s.keybook.group_detail = None;
                 s.keybook.message = match result {
                     Ok(()) => "Reviewed member removed. Previously confirmed queue keys have not changed. Inspect members to see the updated group.",
@@ -611,9 +646,9 @@ impl State {
         if self.editable()
             && self.keybook.open
             && self.keybook.tab == Tab::Groups
-            && let Some((name, _)) = &self.keybook.group_detail
+            && let Some(inspection) = self.keybook.inspected_group()
         {
-            self.keybook.group_delete = Some(name.clone());
+            self.keybook.group_delete = Some(inspection.clone());
             self.keybook.message = "";
         }
     }
@@ -623,14 +658,14 @@ impl State {
         if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Groups {
             return;
         }
-        let Some(name) = self.keybook.group_delete.take() else {
+        let Some(inspection) = self.keybook.group_delete.take() else {
             return;
         };
-        let choice = Choice::Group(name.clone());
+        let choice = Choice::Group(inspection.name().to_owned());
         self.keybook.group_detail = None;
         self.book_task(
             "Deleting the reviewed group…",
-            move || Keybook::for_user()?.delete_group(&name),
+            move || Keybook::for_user()?.delete_inspected_group(&inspection),
             move |s, result| match result {
                 Ok(()) => {
                     s.keybook.selected.remove(&choice);
@@ -690,6 +725,9 @@ fn book_error(error: &Error) -> &'static str {
             "A selected group is empty. Add members or remove it from your selection."
         }
         Error::GroupCycle => "Groups can’t contain themselves, including through other groups.",
+        Error::StaleGroup => {
+            "The group changed since inspection. Nothing was removed. Inspect the group and review again."
+        }
         Error::Limit => {
             "Too many keys or nested groups. A batch can use at most 128 distinct recipients."
         }

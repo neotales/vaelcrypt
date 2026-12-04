@@ -132,6 +132,14 @@ fixtures["keybook-run"] = keybook_open + [
     {"t": 2.4, "type": "tap", "key": "book-use-selection"},
     {"t": 2.7, "type": "tap", "key": "start"},
 ]
+fixtures["keybook-selection-preview"] = fixtures["keybook-run"][:-2]
+fixtures["keybook-sender-overlap"] = [
+    event for event in fixtures["keybook-run"][:-1] if event.get("key") != "include-sender"
+] + [
+    {"t": 2.7, "type": "tap", "key": "recipient"},
+    {"t": 2.9, "paste": sys.argv[2]},
+    {"t": 3.2, "type": "tap", "key": "start"},
+]
 fixtures["keybook-new-file"] = fixtures["keybook-run"] + [
     {"t": 3.2, "drop_files": {"paths": [str(work / "new.txt")], "key": "source-drop"}},
     {"t": 3.6, "type": "tap", "key": "start"},
@@ -252,6 +260,15 @@ printf 'alice\nbob\n' | cmp - <("$target/debug/vcrypt" group show team)
 grep -q 'team.*2 direct members' "$work/keybook-tree.json"
 "$target/debug/vcrypt" group create overlap
 "$target/debug/vcrypt" group add overlap @team
+render --script "$work/keybook-selection-preview.json" --frames 145 --realtime --tree "$work/keybook-selection-tree.json"
+selection_tree="$work/keybook-selection-tree.json"
+grep -Fq 'Checked contacts and groups' "$selection_tree"
+grep -Fq 'Verify these 2 distinct cached public keys.' "$selection_tree"
+for source in 'Contact · alice' 'Group · overlap' 'Group · team'; do
+    grep -Fq "\"text\": \"$source\"" "$selection_tree"
+    grep -Fq "From $source" "$selection_tree"
+done
+test ! -e "$work/one.txt.age"
 render --script "$work/keybook-run.json" --frames 216 --realtime --tree "$work/keybook-run-tree.json"
 grep -q '2 confirmed cached keys' "$work/keybook-run-tree.json"
 age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
@@ -265,6 +282,17 @@ render --script "$work/keybook-new-file.json" --frames 250 --realtime --tree "$w
 test -f "$work/one.txt.age"
 test ! -e "$work/new.txt.age"
 grep -q 'Review the cached keys before using them for newly queued files' "$work/keybook-new-file-tree.json"
+rm "$work/one.txt.age"
+"$target/debug/vcrypt" key self set "$(age-keygen -y "$work/identity")"
+render --script "$work/keybook-sender-overlap.json" --frames 250 --realtime --tree "$work/keybook-sender-overlap-tree.json"
+python3 - "$work/one.txt.age" <<'PY'
+import pathlib, sys
+header, _ = pathlib.Path(sys.argv[1]).read_bytes().split(b"\n--- ", 1)
+assert sum(line.startswith(b"-> X25519 ") for line in header.splitlines()) == 2
+PY
+age --decrypt -i "$work/identity" "$work/one.txt.age" | cmp "$work/one.txt" -
+age --decrypt -i "$work/bob" "$work/one.txt.age" | cmp "$work/one.txt" -
+"$target/debug/vcrypt" key self set "$(age-keygen -y "$work/sender")"
 rm "$work/one.txt.age"
 render --script "$work/keybook-remove-preview.json" --frames 120 --realtime --tree "$work/keybook-remove-preview-tree.json"
 grep -q 'Remove from team' "$work/keybook-remove-preview-tree.json"
