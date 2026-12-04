@@ -87,14 +87,14 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
         .focus_group()
         .children(
             [
-                (Page::Queue, "nav-queue", format!("Queue ({})", s.pending())),
-                (Page::Groups, "nav-groups", "Groups".into()),
-                (Page::Keys, "nav-keys", "Keys".into()),
-                (Page::Documents, "nav-documents", "Documents".into()),
+                (Page::Queue, format!("Queue ({})", s.pending())),
+                (Page::Groups, "Groups".into()),
+                (Page::Keys, "Keys".into()),
+                (Page::Documents, "Documents".into()),
             ]
             .into_iter()
-            .map(|(page, key, label)| {
-                let node = button_node(p, key, label, s.page == page, enabled)
+            .map(|(page, label)| {
+                let node = button_node(p, page.control(), label, s.page == page, enabled)
                     .role("radio")
                     .checked(s.page == page)
                     .focus_selected(s.page == page);

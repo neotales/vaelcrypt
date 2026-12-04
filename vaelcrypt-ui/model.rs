@@ -30,6 +30,18 @@ pub(crate) enum Page {
     Documents,
 }
 
+impl Page {
+    /// Stable navigation button key used to preserve keyboard focus across areas.
+    pub(crate) fn control(self) -> &'static str {
+        match self {
+            Self::Queue => "nav-queue",
+            Self::Groups => "nav-groups",
+            Self::Keys => "nav-keys",
+            Self::Documents => "nav-documents",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Credential {
     #[default]
@@ -186,6 +198,7 @@ impl State {
         self.keys.open = false;
         self.over = false;
         self.page = page;
+        tx.focus(page.control(), tx.focus_visible());
         if matches!(page, Page::Groups | Page::Keys) {
             self.keybook.open = true;
             self.keybook.tab = if page == Page::Groups {

@@ -1069,6 +1069,29 @@ fn keyboard_mode_selection_is_exposed_and_close_request_explains_the_wait() {
     assert!(rt.state.closing());
 }
 
+#[test]
+fn arrow_navigation_keeps_the_selected_area_focused_after_remount() {
+    use crate::model::Page;
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::default());
+    rt.frame(0.0);
+    click(&mut rt, "nav-queue");
+    for target in [Page::Groups, Page::Keys, Page::Documents] {
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(0.02);
+        assert!(rt.state.page == target);
+    }
+    rt.key(KeyEvent {
+        key: Key::Left,
+        mods: Mods::default(),
+    });
+    rt.frame(0.02);
+    assert!(rt.state.page == Page::Keys);
+    assert!(rt.state.queue.is_empty());
+}
+
 #[cfg(any(
     target_os = "linux",
     all(
