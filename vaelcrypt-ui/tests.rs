@@ -785,6 +785,8 @@ fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
     let dir = tempfile::tempdir().unwrap();
     let mut book = vaelcrypt_core::Keybook::open(&dir.path().join("keybook.sqlite3")).unwrap();
     book.create_group("team").unwrap();
+    book.create_group("other-team").unwrap();
+    book.create_group("engineering").unwrap();
     for (width, scale) in [(390.0, 1.0), (600.0, 1.5)] {
         let mut state = State::default();
         state.keybook.open = true;
@@ -823,7 +825,15 @@ fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
         rt.frame(0.02);
         assert!(rt.find("book-group-delete").is_none());
         assert!(rt.find("book-group-remove-0").is_none());
-        click(&mut rt, "book-group-review");
+        // The headless smoke test drives the asynchronous preparation; this
+        // runtime has no application handle, so stage a real core proposal here.
+        let members = vec![
+            vaelcrypt_core::Member::Contact("alice".into()),
+            vaelcrypt_core::Member::Group("engineering".into()),
+        ];
+        let review = book.review_add_members("other-team", members).unwrap();
+        rt.update(|s, _| s.keybook.group_review = Some(review));
+        rt.frame(0.02);
         let tree = format!("{:?}", rt.accessibility_tree());
         for name in [
             "Review additions to other-team",

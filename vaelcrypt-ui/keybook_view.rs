@@ -3,13 +3,13 @@
 use super::{BODY, LABEL, MICRO, Palette, button, button_node, field, ink};
 use crate::{
     keybook::{
-        Choice, Fingerprint, ForgeReview, GroupAction, GroupRemoval, GroupReview, LocalReview,
-        SelectionReview, Tab,
+        Choice, Fingerprint, ForgeReview, GroupAction, GroupRemoval, LocalReview, SelectionReview,
+        Tab,
     },
     model::State,
 };
 use rune::{El, ScrollSpec, col, row, tok::TextStyle};
-use vaelcrypt_core::Member;
+use vaelcrypt_core::{GroupAddition, Member};
 
 pub(super) fn render(s: &State, p: &Palette) -> El {
     let book = &s.keybook;
@@ -512,11 +512,11 @@ fn groups(s: &State, p: &Palette) -> El {
         }))
 }
 
-fn group_review(s: &State, p: &Palette, review: &GroupReview) -> El {
+fn group_review(s: &State, p: &Palette, review: &GroupAddition) -> El {
     let enabled = s.editable();
     col()
         .gap(10.0)
-        .child(ink(format!("Review additions to {}", review.name), LABEL, p.ink).wrap_anywhere())
+        .child(ink(format!("Review additions to {}", review.target()), LABEL, p.ink).wrap_anywhere())
         .child(ink(
             "This includes checks hidden by search. Uncheck any unwanted members before adding them.",
             BODY,
@@ -524,16 +524,12 @@ fn group_review(s: &State, p: &Palette, review: &GroupReview) -> El {
         ).wrap())
         .child(scroll(
             "book-group-review-list",
-            col().gap(6.0).children(review.choices.iter().enumerate().map(|(index, choice)| {
-                let summary = match choice {
-                    Choice::Group(name) => format!("Nested group · {name}"),
-                    _ => choice.label(),
-                };
+            col().gap(6.0).children(review.members().iter().enumerate().map(|(index, member)| {
+                let summary = member_summary(member);
                 let node = button_node(p, format!("book-group-uncheck-{index}"), "Uncheck", false, enabled)
                     .label(format!("Uncheck {summary}"));
                 let node = if enabled {
-                    let choice = choice.clone();
-                    node.on_press(move |s: &mut State| s.uncheck_group_choice(&choice))
+                    node.on_press(move |s: &mut State| s.uncheck_group_choice(index))
                 } else {
                     node
                 };
@@ -541,12 +537,12 @@ fn group_review(s: &State, p: &Palette, review: &GroupReview) -> El {
                     .child(ink(summary, BODY, p.ink).wrap_anywhere().grow(1.0).min_w(0.0))
                     .child(node)
             }))
-            .children(review.choices.is_empty().then(|| ink("No members checked.", BODY, p.quiet))),
+            .children(review.members().is_empty().then(|| ink("No members checked.", BODY, p.quiet))),
         ))
         .child(row().w_full().flex_wrap().gap(8.0)
             .child(button(p, "book-group-cancel", "Back to groups", false, enabled, State::discard_review))
             .child(button(p, "book-group-edit-checks", "Edit checks in Browse", false, enabled, |s, _| s.choose_keybook_tab(Tab::Browse)))
-            .child(button(p, "book-group-apply", "Add these members", true, enabled && !review.choices.is_empty(), State::apply_group_review)))
+            .child(button(p, "book-group-apply", "Add these members", true, enabled && !review.members().is_empty(), State::apply_group_review)))
 }
 
 fn group_removal(s: &State, p: &Palette, removal: &GroupRemoval) -> El {

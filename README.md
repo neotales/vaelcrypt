@@ -266,8 +266,10 @@ The desktop and CLI share the default local SQLite keybook. On Linux it is
 does not open alternate databases selected with the CLI’s `--db` option. Keep
 the data directory under your control: the database holds public keys, account
 names, and groups, not private identities or passphrases.
-Update both clients together: the keybook upgrades automatically to schema 2
-for checked group edits. Older builds will refuse the upgraded database.
+Quit both clients before upgrading. The first new open upgrades a schema 1
+keybook to schema 2, even for a read. Older builds refuse to reopen the
+upgraded database, but an already-open older client can still issue some old
+SQL. Back up the keybook before upgrading if you may need to roll back.
 
 1. In **Keybook → Import key**, enter a local name and paste one age or
    supported SSH public key, not a private identity. Select **Review
@@ -306,7 +308,9 @@ for checked group edits. Older builds will refuse the upgraded database.
    full line from `vcrypt group show --raw-members GROUP` and quote it as
    one `group remove` operand; the default listing shows only fingerprints.
    If a group changes after inspection, Rune refuses the pending removal or
-   deletion and asks you to inspect it again.
+   deletion and asks you to inspect it again. Additions are also refused if
+   the target or any still-checked group changed or was replaced after
+   review. CLI `group add` continues to use the current groups by name.
    Groups cannot contain cycles, and an empty group cannot be used to encrypt.
 4. In **Encrypt → Age or SSH key**, choose **Choose cached…**. Check one or
    more contacts or groups, choose **Review selection**, then **Use these keys
@@ -674,7 +678,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 bash eng/scripts/headless-smoke.sh
-# Concurrent CLI replacement while a desktop deletion confirmation is open:
+# Concurrent CLI replacement during desktop deletion or membership addition:
 python3 eng/scripts/keybook-stale-confirmation.py target/debug/vcrypt target/debug/vaelcrypt-ui
 # Separate disk-streaming check; needs >4 GiB of free space:
 cargo test --locked -p vaelcrypt-core --lib streams_native_archive_larger_than_four_gib -- --ignored

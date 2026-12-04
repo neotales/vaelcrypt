@@ -4,8 +4,8 @@ use crate::model::{Credential, Mode, Phase, State};
 use rune::{TextEdit, Tx};
 use std::collections::BTreeSet;
 use vaelcrypt_core::{
-    Error, FetchedKeys, GroupInspection, Keybook, Member, PinUpdate, Recipient, ResolvedRecipient,
-    fetch_keys,
+    Error, FetchedKeys, GroupAddition, GroupInspection, Keybook, Member, PinUpdate, Recipient,
+    ResolvedRecipient, fetch_keys,
 };
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -139,11 +139,6 @@ pub(crate) enum GroupAction {
     ReviewSelected,
 }
 
-pub(crate) struct GroupReview {
-    pub(crate) name: String,
-    pub(crate) choices: Vec<Choice>,
-}
-
 pub(crate) struct GroupRemoval {
     pub(crate) inspection: GroupInspection,
     pub(crate) index: usize,
@@ -172,7 +167,7 @@ pub(crate) struct KeybookPage {
     pub(crate) local_review: Option<LocalReview>,
     pub(crate) group_name: TextEdit,
     pub(crate) group_detail: Option<GroupInspection>,
-    pub(crate) group_review: Option<GroupReview>,
+    pub(crate) group_review: Option<GroupAddition>,
     pub(crate) group_removal: Option<GroupRemoval>,
     pub(crate) group_delete: Option<GroupInspection>,
     pub(crate) selected: BTreeSet<Choice>,
@@ -518,11 +513,18 @@ impl State {
         let name = name.to_owned();
         if matches!(action, GroupAction::ReviewSelected) {
             if !self.keybook.selected.is_empty() {
-                self.keybook.group_review = Some(GroupReview {
-                    name,
-                    choices: self.keybook.selected.iter().cloned().collect(),
-                });
-                self.keybook.message = "";
+                let members = self.keybook.selected.iter().map(Choice::member).collect();
+                self.book_task(
+                    "Checking the target and selected groups…",
+                    move || Keybook::for_user()?.review_add_members(&name, members),
+                    |s, result| match result {
+                        Ok(review) => {
+                            s.keybook.group_review = Some(review);
+                            s.keybook.message = "";
+                        }
+                        Err(error) => s.keybook.message = book_error(&error),
+                    },
+                );
             }
             return;
         }
@@ -563,18 +565,23 @@ impl State {
     }
 
     /// Uncheck one reviewed choice, including one hidden by the browse search.
-    pub(crate) fn uncheck_group_choice(&mut self, choice: &Choice) {
+    pub(crate) fn uncheck_group_choice(&mut self, index: usize) {
         if self.editable()
             && self.keybook.open
             && self.keybook.tab == Tab::Groups
             && let Some(review) = &mut self.keybook.group_review
+            && let Some(member) = review.uncheck(index)
         {
-            review.choices.retain(|checked| checked != choice);
-            self.keybook.selected.remove(choice);
+            let choice = match member {
+                Member::Contact(name) => Choice::Contact(name),
+                Member::Group(name) => Choice::Group(name),
+                Member::Key(_) => return, // Browse does not stage raw keys.
+            };
+            self.keybook.selected.remove(&choice);
         }
     }
 
-    /// Apply only the group name and members staged in the displayed review.
+    /// Apply only the reviewed membership proposal, rejecting stale groups.
     pub(crate) fn apply_group_review(&mut self, _: &mut Tx) {
         if !self.editable() || !self.keybook.open || self.keybook.tab != Tab::Groups {
             return;
@@ -583,19 +590,21 @@ impl State {
             .keybook
             .group_review
             .take()
-            .filter(|review| !review.choices.is_empty())
+            .filter(|review| !review.members().is_empty())
         else {
             return;
         };
-        let members: Vec<_> = review.choices.iter().map(Choice::member).collect();
         self.keybook.group_detail = None;
         self.book_task(
             "Adding reviewed group members…",
-            move || Keybook::for_user()?.add_members(&review.name, &members),
+            move || Keybook::for_user()?.apply_group_addition(review),
             |s, result| {
                 s.keybook.message = match result {
                     Ok(()) => {
                         "Reviewed members added. Previously confirmed queue keys have not changed."
+                    }
+                    Err(Error::StaleGroup) => {
+                        "The target or a checked group changed since review. Nothing was added. Review the checked members again."
                     }
                     Err(error) => book_error(&error),
                 };
