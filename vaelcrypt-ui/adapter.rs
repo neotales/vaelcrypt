@@ -94,7 +94,7 @@ impl Failure {
                 "Choose a trusted folder on a fixed local NTFS volume, outside junctions, links, or cloud placeholders. Private files must support an owner-only Windows DACL."
             }
             Self::UnnamedOutputFilesystem => {
-                "This destination cannot stage private data safely. Choose a folder on a filesystem that supports unnamed temporary files."
+                "This destination cannot publish unlinked private files. Linux requires O_TMPFILE support; macOS requires local APFS with descriptor cloning."
             }
             Self::UnnamedOutputProcfs => {
                 "The desktop cannot safely publish private files. Run it in a Linux session with accessible procfs."

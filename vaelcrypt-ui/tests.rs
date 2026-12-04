@@ -804,7 +804,7 @@ fn keyboard_mode_selection_is_exposed_and_close_request_explains_the_wait() {
     assert!(rt.state.closing());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn confirmed_force_quit_does_not_wait_for_stalled_private_output() {
     use std::{
@@ -822,7 +822,7 @@ fn confirmed_force_quit_does_not_wait_for_stalled_private_output() {
         let destination = directory.join("not-yet-published");
         let (ready, staged) = mpsc::sync_channel(0);
         thread::spawn(move || {
-            core::write_new_unnamed_file(&destination, |output| {
+            vaelcrypt_core::write_new_file(&destination, |output| {
                 output.write_all(b"stalled synthetic private output")?;
                 ready.send(()).unwrap();
                 loop {
@@ -832,7 +832,10 @@ fn confirmed_force_quit_does_not_wait_for_stalled_private_output() {
             .unwrap();
         });
         staged.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(&directory).unwrap().count(),
+            if cfg!(windows) { 2 } else { 1 }
+        );
 
         let key = std::env::var(OPERATION).unwrap() == "keys";
         let mut state = State {
@@ -859,8 +862,15 @@ fn confirmed_force_quit_does_not_wait_for_stalled_private_output() {
             "Unpublished plaintext"
         };
         assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
-            node.description()
-                .is_some_and(|text| text.contains(warning))
+            node.description().is_some_and(|text| {
+                text.contains(warning)
+                    && if cfg!(windows) {
+                        text.contains("named, owner-only")
+                            && text.contains("system or storage failure")
+                    } else {
+                        text.contains("no temporary filename")
+                    }
+            })
         }));
         click(&mut rt, "exit-confirm");
         panic!("confirmed force quit returned");

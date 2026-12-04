@@ -508,12 +508,16 @@ fn exit_dialog(s: &State, p: &Palette) -> El {
     };
     let staging = if s.keybook.busy {
         "Force quitting cannot undo any completed keybook change. Read the local keybook after restarting."
+    } else if s.keys.busy && cfg!(windows) {
+        "Unpublished private keys use a named, owner-only file marked for deletion when Vaelcrypt exits. A system or storage failure can leave private staging behind. Saved keys remain unencrypted."
     } else if s.keys.busy {
         "Unpublished private keys have no temporary filename. If a private key was already saved, it remains unencrypted."
     } else if s.mode == Mode::Encrypt {
         "Force quitting may leave a ciphertext temporary file, which may be incomplete. It does not undo saved outputs."
     } else if s.archive {
         "Force quitting may leave an owner-only plaintext staging directory. Successfully extracted folders are not removed."
+    } else if cfg!(windows) {
+        "Unpublished plaintext uses a named, owner-only file marked for deletion when Vaelcrypt exits. A system or storage failure can leave private staging behind. Saved files remain unencrypted."
     } else {
         "Unpublished plaintext has no temporary filename. If a decrypted file was already saved, it remains unencrypted."
     };
