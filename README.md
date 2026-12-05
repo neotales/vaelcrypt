@@ -1,6 +1,7 @@
 # Vaelcrypt
 
-Vaelcrypt encrypts local files in the age format. The Cargo workspace shares one
+Vaelcrypt encrypts local files in standard age by default. It also offers an
+opt-in `.vcrypt` wrapper with public metadata. The Cargo workspace shares one
 implementation between the command line and the Rune desktop app:
 
 - [`vaelcrypt`](vaelcrypt/) — the `vcrypt` CLI, including pinned recipients and archives.
@@ -26,17 +27,120 @@ cargo run --locked -p vaelcrypt-ui --release
 ```
 
 On Windows, launch `vaelcrypt-ui.exe` as a desktop app without a console.
-Run `vcrypt.exe` from a terminal for CLI commands and prompts.
+CLI password entry requires a [supported attached console](#cli-password-prompts).
 macOS and Windows desktop builds browse Documents by default, but do not
 publish Queue output or generate private keys. See the [experimental Rune
 features](#documents-library) before building a native test version.
+
+## Standard age and `.vcrypt` documents
+
+Choose standard age for interoperability with stock age. CLI `encrypt` writes
+binary age unless you pass `--armor`; `decrypt` reads either form. Neither
+command implicitly wraps or unwraps `.vcrypt` files.
+
+Choose `.vcrypt` only when you want the declared MIME type and the writer's UTC
+encryption time to be readable without a key. These claims, the version and
+the suite are public even after renaming. The v1 wrapper starts with
+`vaelcrypt:`. Suite 1 uses binary age v1: age's keyed authentication protects
+a domain tag and the SHA-256 of the exact public header alongside the original
+bytes. This binds the header to the ciphertext; it does not verify the sender,
+the accuracy of MIME or time, or the freshness of the file.
+
+- **`document seal`** requires `--public-metadata`. Use `--mime` to declare
+  a type without parameters; the default is `application/octet-stream`.
+- **`document inspect`** needs no key and reads only the bounded header.
+  **Declared / unverified** can appear even when the encrypted body is
+  missing or truncated.
+- **`document recover`** checks the binding and authenticates the full stream
+  before publishing the exact original bytes through private staging.
+- **`document export-age`** checks the same binding and re-encrypts only the
+  original bytes into fresh binary age for explicitly chosen credentials.
+  It does not add your configured public key. Use `--export-passphrase`
+  instead of recipients to enter a separate output passphrase.
+
+These operations never replace an existing output. Stock age can open the
+export, not the wrapper. Stripping the public header is not an export: the
+inner plaintext would still contain the binding bytes.
+
+### Try both formats on Linux
+
+With `vcrypt`, `age`, and `age-keygen` on `PATH`, run this in a shell. Your
+home filesystem must support Linux [private output](#desktop-workflow).
+The example creates synthetic input and temporary identities and removes
+them on exit.
+
+```sh
+(
+  set -eu
+  umask 077
+  demo="$(mktemp -d "$HOME/.vaelcrypt-doc.XXXXXXXX")"
+  trap 'rm -rf -- "$demo"' EXIT
+  cd "$demo"
+  printf 'Synthetic document example\n' > input.txt
+  age-keygen -o source.identity
+  age-keygen -o export.identity
+  recipient="$(age-keygen -y source.identity)"
+  export_recipient="$(age-keygen -y export.identity)"
+
+  vcrypt encrypt --no-self --to="$recipient" -o ordinary.age input.txt
+  vcrypt document seal --public-metadata --mime=text/plain --no-self \
+    --to="$recipient" -o wrapped.vcrypt input.txt
+  vcrypt document inspect wrapped.vcrypt
+  vcrypt document recover -i source.identity -o recovered.txt wrapped.vcrypt
+  vcrypt document export-age -i source.identity --to="$export_recipient" \
+    -o exported.age wrapped.vcrypt
+
+  age --decrypt -i source.identity -o verified-ordinary.txt ordinary.age
+  age --decrypt -i export.identity -o verified-export.txt exported.age
+  cmp input.txt recovered.txt
+  cmp input.txt verified-ordinary.txt
+  cmp input.txt verified-export.txt
+)
+```
+
+### CLI password prompts
+
+On macOS and Windows, standard age can prompt on a qualifying terminal in
+default builds, including for locked SSH identities on enabled decrypt or
+extract paths. Password entry for `.vcrypt` requires
+`experimental-native-terminal-prompts` on those platforms. Separately,
+`experimental-private-output` is required there for `document recover` or
+ordinary single-file decryption. Keyless inspection, recipient sealing, and
+recipient export with an unlocked identity do not need either opt-in.
+
+If secure prompt preflight cannot start, ordinary age decrypt/extract can
+skip a locked SSH identity and try another supplied key. If no key works,
+nothing is published. Cancellation (including Ctrl+C during entry), prompt
+contention, and failures after guarded setup begins abort rather than try
+another key. `.vcrypt` does not skip a locked identity on terminal failure.
+There is no fallback to stdin or the old reader that emitted the prompt
+before disabling echo.
+
+The guarded backend does not accept every terminal the old reader accepted.
+Linux needs a foreground controlling terminal, procfs, and per-device
+open-file-description locks on its `/dev/tty` node. A restricted PTY can
+prompt even if its slave pathname cannot be opened. The lock coordinates
+Vaelcrypt processes using this protocol and the same `/dev/tty` inode. PTYs
+in separate devpts instances sharing that inode can contend if they reuse a
+device number. This is not a
+guarantee across separate device aliases or mount namespaces. macOS needs
+a foreground session owned by the effective user and an eligible system-selected
+private temporary directory. Windows needs an identifiable attached console
+and `ReadConsoleInputExW` for nonblocking input. Passwords are limited to 65,536
+UTF-8 bytes and a 120-second input deadline, not a timeout around all platform
+calls. If an older `.age` file or locked SSH key needs migration, use a
+trusted compatible age or OpenSSH client on a private copy. Keep the
+original and verify the replacement. Stock age cannot migrate `.vcrypt`.
+
+Native prompt and filesystem parity has not been verified. See the
+[document and terminal release gate](#document-and-terminal-release-gate).
 
 ## Desktop workflow
 
 1. Drop regular files into the queue or select **Add files…**. This only queues
    them. Choose Encrypt or Decrypt and enter the matching credentials.
-2. Check the source and output path shown for each entry. Encryption adds
-   `.age` and defaults to the active Documents library. **Choose folder…**
+2. Check the source and output path shown for each entry. Standard encryption
+   adds `.age` and defaults to the active Documents library. **Choose folder…**
    changes the batch output folder; **Output…** overrides a single entry.
    Decryption removes `.age` or adds `.decrypted` and never defaults to the
    library. Choose a separate folder for plaintext from Documents.
@@ -153,7 +257,8 @@ was replaced, choose it again to approve the new object. Inventory checks at mos
 
 On Linux, automatic ciphertext output supports private, user-owned libraries
 on local Btrfs under trusted, non-symlink ancestors. It covers single age
-files, native encrypted TAR archives, and recipient ZIP delivery folders.
+files, `.vcrypt` seals and standard-age exports, native encrypted TAR archives,
+and recipient ZIP delivery folders.
 An eligible chosen subfolder of the native library can be the active default.
 Browsing does not verify eligibility; Queue checks when you start. Linux
 explicit ciphertext destinations also need an existing, owner-only parent
@@ -171,10 +276,10 @@ not enable Rune's controls.
 
 | Rune features on macOS and Windows | Operations enabled for native testing |
 | --- | --- |
-| None, or archive/private features without `experimental-library-output` | Browse Documents; no checked Queue output or private-key generation |
-| `experimental-library-output` | Explicit native Documents creation; checked age-file and TAR encryption to Documents or a verified explicit destination |
+| None, or archive/private features without `experimental-library-output` | Browse Documents and inspect public `.vcrypt` headers; no checked Queue output or private-key generation |
+| `experimental-library-output` | Explicit native Documents creation; checked age-file and TAR encryption, `.vcrypt` sealing, and standard-age export to Documents or a verified explicit destination |
 | Library + `experimental-archive-output` | Also recipient ZIP to Documents or a verified explicit destination; TAR extraction outside Documents |
-| Library + `experimental-private-output` | Also individual file decryption and private-key generation outside Documents |
+| Library + `experimental-private-output` | Also individual file decryption, `.vcrypt` recovery, and private-key generation outside Documents |
 
 For example, `cargo build --locked -p vaelcrypt-ui --features experimental-library-output`
 builds the ciphertext-only test configuration. See the [native Rune publication
@@ -196,11 +301,11 @@ destination. A reviewed regular-file obstruction must still match the
 held file and parent by full file IDs; repair the obstruction if those IDs
 are unavailable or no longer match. Do not treat it as an absent library.
 
-Labels distinguish age markers, TAR filename hints, ZIP first-entry encryption
-flags, and ZIP delivery folders containing ZIP and age markers. These
-checks are not authentication or extraction. Rune does not extract ZIP or
-support 7z. Recognized age files can be queued for decryption or extraction
-when the corresponding output backend is enabled.
+Labels distinguish age markers, `.vcrypt` headers, TAR filename hints, ZIP
+first-entry encryption flags, and ZIP delivery folders containing ZIP and
+age markers. These checks are not authentication or extraction. Rune does
+not extract ZIP or support 7z. Recognized age files can be queued for
+decryption or extraction when the corresponding output backend is enabled.
 Rune counts entries with reserved staging names separately from recognized
 documents. The count is not proof of a save or that Rune owns an entry.
 Inspect names in the file manager; do not remove an entry based only on its name.
@@ -219,6 +324,23 @@ For Rust callers migrating from the Linux-only API,
 than `()`. Keep that directory handle live while comparing the next reviewed
 object, then drop it. `require_library_filesystem` now takes `&mut self`; bind
 the target with `let mut` to retain the library checks through publication.
+
+#### `.vcrypt` in Rune
+
+In **Queue → Encrypt**, keep **Standard .age** for ordinary files or select
+**Public-header .vcrypt** and declare the MIME type to seal documents. In
+**Documents**, select a recognized wrapper to view its public claims without
+a key or any change to the Queue. Catalog scans may open regular files with
+unrelated names to recognize renamed wrappers: the byte limit does not
+bound filesystem latency or prevent a storage provider from recalling a file.
+
+To process a wrapper, choose **Queue .vcrypt for recovery or export…** or,
+for a separately added file, **Decrypt → Public-header .vcrypt**. Use
+**Inspect only** for keyless inspection. Choose **Recover original** and an
+output outside Documents, or choose **Export standard age** with exactly one
+pending file. Enter fresh output recipient keys and confirm the reviewed
+source, destination, and fingerprints. Rune export is recipient-only; use
+the CLI for a separate output passphrase.
 
 ### Native encrypted archives
 
@@ -859,6 +981,57 @@ fixtures to observe recall-on-open and offline behavior at selected roots,
 ancestors, children and destination leaves. Test the enumerate/open window
 and distinguish refusal before a provider fetch from refusal after one.
 Cross-builds do not qualify either platform for release.
+
+### Document and terminal release gate
+
+Do not enable the native opt-ins or claim parity with the previous password
+reader until the [private-output](#native-private-output-release-gate) and
+[Rune publication](#native-rune-publication-gate) gates pass on actual
+hosts, alongside the tests below. Use disposable private fixtures and an
+ordinary account. Cross-compiles do not count as native acceptance.
+
+On Linux use a supported private `TMPDIR` and run as a non-root user. The
+PTY fixture verifies prompting, separate leases and same-terminal refusal
+even when the slave pathname cannot be reopened:
+
+```sh
+cargo build --locked -p vaelcrypt --bin vcrypt
+cargo test --locked -p vaelcrypt-core -p vaelcrypt --test document
+python3 eng/scripts/document-tty-smoke.py target/debug/vcrypt
+python3 eng/scripts/document-tty-smoke.py target/debug/vcrypt --standard-only --private-output
+bash eng/scripts/document-headless-smoke.sh
+```
+
+On macOS set `TMPDIR` and `VAELCRYPT_TEST_PRIVATE_ROOT` to suitable fixtures
+on ownership-enabled APFS. Repeat for case-sensitive and insensitive APFS:
+
+```sh
+cargo test --locked -p vaelcrypt --test document --test native_prompt_disabled
+cargo build --locked -p vaelcrypt --features experimental-private-output
+python3 eng/scripts/document-tty-smoke.py target/debug/vcrypt --standard-only --private-output
+cargo build --locked -p vaelcrypt --features experimental-native-terminal-prompts,experimental-private-output
+python3 eng/scripts/document-tty-smoke.py target/debug/vcrypt
+cargo test --locked -p vaelcrypt-core --features experimental-private-output --test document
+```
+
+On Windows set `VAELCRYPT_TEST_PRIVATE_ROOT` to a trusted fixed local NTFS
+fixture. The test creates isolated classic consoles; also repeat prompt
+ordering, redirected stdio, cancellation and restoration in actual ConPTY:
+
+```powershell
+cargo test --locked -p vaelcrypt --test document --test native_prompt_disabled
+cargo test --locked -p vaelcrypt --features experimental-private-output --test native_console -- --ignored --exact native_windows_prompt_order_restoration_and_ssh_abort
+cargo test --locked -p vaelcrypt --features experimental-private-output,experimental-native-terminal-prompts --test native_console -- --ignored --exact native_windows_prompt_order_restoration_and_ssh_abort
+cargo test --locked -p vaelcrypt-core --features experimental-private-output --test document
+```
+
+Compare ordinary prompting with the previous implementation on each claimed
+OS and terminal configuration. Verify stock-age recovery, locked SSH unlock,
+detached fallback to a matching second key, and no publication after
+cancelling entry. In native Rune, verify file choosers, default-build viewing
+of a renamed header-only file, checked seal/export, private recovery outside
+Documents, refusal on tampering or a collision, and exchange between hosts.
+Record provider recall and any compatibility exclusions before release.
 
 ### Linux verification
 
