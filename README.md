@@ -16,9 +16,10 @@ the pinned Rune revision. The first build needs access to crates.io and Rune’s
 Git repository. Cargo resolves the entire workspace, so a CLI-only build or
 install still fetches Rune on a cold cache, but does not compile it. Install
 the CLI with `cargo install --locked --path vaelcrypt` from the root (not `--path .`).
-Automated desktop checks run on Linux. On Linux a native window needs a supported GPU
-backend and a Wayland or X11 session. Native file choosers use the XDG Desktop
-Portal and require a running FileChooser backend.
+Default CLI and desktop CI targets Linux, macOS and Windows. That CI does not
+exercise native window launch, rendering or file choosers. On Linux a native
+window needs a supported GPU backend and a Wayland or X11 session. Native file
+choosers use the XDG Desktop Portal and require a running FileChooser backend.
 
 ```sh
 cargo build --locked --workspace
@@ -835,6 +836,10 @@ its formats, or its builds as a whole.
 
 ## Checks
 
+See [CI and native test fixtures](eng/README.md) for the hosted default matrix,
+optional automated acceptance lanes, and runner setup. A passing default matrix
+does not qualify an experimental backend for release.
+
 ### Windows executable subsystems
 
 On Linux, with the Rust `x86_64-pc-windows-msvc` target, `cargo-xwin`, Clang,
@@ -865,10 +870,10 @@ trusted writable fixture directory on the indicated filesystem. The script
 refuses an incorrect fixture rather than skipping tests:
 
 ```text
-python3 eng/scripts/private-output-native.py ext4 <directory>
-python3 eng/scripts/private-output-native.py apfs-sensitive <directory>
-python3 eng/scripts/private-output-native.py apfs-insensitive <directory>
-python eng/scripts/private-output-native.py ntfs <directory>
+python3 eng/scripts/native-acceptance.py ext4 --private-only --root <directory>
+python3 eng/scripts/native-acceptance.py apfs-sensitive --private-only --root <directory>
+python3 eng/scripts/native-acceptance.py apfs-insensitive --private-only --root <directory>
+python eng/scripts/native-acceptance.py ntfs --private-only --root <directory>
 ```
 
 Before enabling the experimental CLI backends in a release, collect those

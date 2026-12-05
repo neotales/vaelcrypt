@@ -1,0 +1,64 @@
+name: Native fixture acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: Pre-provisioned native runner and fixture
+        required: true
+        type: choice
+        options:
+          - ext4
+          - linux-btrfs
+          - apfs-sensitive
+          - apfs-insensitive
+          - ntfs
+          - windows-distinct-volumes
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    name: Require protected branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          PROTECTED_REF: ${{ github.ref_protected }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ "$PROTECTED_REF" != true || "$REF_TYPE" != branch ]]; then
+            echo "::error::Dispatch only reviewed code on a protected branch."
+            exit 1
+          fi
+          echo 'This lane covers its automated fixtures only; manual release gates are not run.' >> "$GITHUB_STEP_SUMMARY"
+  acceptance:
+    name: Fixture acceptance (${{ inputs.lane }})
+    needs: dispatch
+    environment: native-acceptance
+    runs-on:
+      group: vaelcrypt-acceptance
+      labels: ${{ inputs.lane }}
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Select pinned Rust toolchain
+        run: rustup show
+      - name: Run selected acceptance suite
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          LANE: ${{ inputs.lane }}
+        run: python3 eng/scripts/native-acceptance.py "$LANE"
+      - name: Run selected acceptance suite on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LANE: ${{ inputs.lane }}
+        run: python eng/scripts/native-acceptance.py $env:LANE
