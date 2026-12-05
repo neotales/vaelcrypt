@@ -252,6 +252,10 @@ def test_ssh_unlock_abort(binary, root, *, standard_only=False):
         tty.answer(SSH_PROMPT, WRONG)
         tty.finish()
     assert (root / "wrong-ssh-fallback").read_bytes() == (root / "input").read_bytes()
+    with terminal([binary, "decrypt", "-i", "ssh", "-o", "ssh-ordinary", "ssh-multi.age"], root) as tty:
+        tty.answer(SSH_PROMPT, SSH)
+        tty.finish()
+    assert (root / "ssh-ordinary").read_bytes() == (root / "input").read_bytes()
 
 
 def test_terminal_lock_scope(binary, root):

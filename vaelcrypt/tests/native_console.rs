@@ -417,6 +417,14 @@ fn native_windows_prompt_order_restoration_and_ssh_abort() {
     }
     if PRIVATE_FILE_OUTPUT_AVAILABLE {
         flows.push((vec!["decrypt"], "multi.age"));
+        let mut open = console.run(
+            root,
+            &["decrypt", "-i", "ssh", "-o", "ssh-original", "multi.age"],
+        );
+        console.expect_prompt(0, "SSH identity passphrase: ");
+        console.send(SSH.encode_utf16().chain([13]));
+        console.finish(&mut open, 0, None);
+        assert_eq!(fs::read(root.join("ssh-original")).unwrap(), PLAIN);
     }
     for (index, (command, source)) in flows.into_iter().enumerate() {
         for external in [false, true] {
