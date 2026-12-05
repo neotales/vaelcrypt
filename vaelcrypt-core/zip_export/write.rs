@@ -37,6 +37,7 @@ pub(super) fn create(
         delivery,
         progress,
         &|_| Ok(()),
+        false,
     )
 }
 
@@ -46,6 +47,7 @@ pub(super) fn create_to(
     delivery: ZipPasswordDelivery<'_>,
     progress: &mut Progress<'_>,
     check: &dyn Fn(&[File]) -> Result<()>,
+    verified_inputs: bool,
 ) -> Result<Publication> {
     progress.phase(ProgressEvent::Preparing);
     let names = input_names(inputs)?;
@@ -78,6 +80,7 @@ pub(super) fn create_to(
                 &names,
                 password,
                 progress,
+                verified_inputs,
             )?;
             if let Some(encryptor) = encryptor {
                 let file = stage.create_file(Path::new("password.age"))?;
@@ -164,13 +167,14 @@ fn write_zip(
     names: &[&str],
     password: &str,
     progress: &mut Progress<'_>,
+    verified_inputs: bool,
 ) -> Result<sha2::digest::Output<Sha256>> {
     let output = HashWriter(BufWriter::with_capacity(128 * 1024, file), Sha256::new());
     // Seeking would let the writer switch larger entries to AE-1. This keeps AE-2,
     // zero CRCs, and records sizes in data descriptors and central records.
     let mut zip = ZipWriter::new_stream(output);
     for (input, &name) in inputs.iter().zip(names) {
-        let mut reader = platform_tree::open_regular(input)?;
+        let mut reader = platform_tree::open_regular(input, verified_inputs)?;
         let size = reader.metadata()?.len();
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)

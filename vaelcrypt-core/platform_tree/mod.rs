@@ -19,6 +19,8 @@ mod os;
 #[path = "windows.rs"]
 mod os;
 #[cfg(all(windows, feature = "experimental-library-output"))]
+pub(crate) use os::{ArchiveRoot, next_archive_name};
+#[cfg(all(windows, feature = "experimental-library-output"))]
 pub use os::{ReviewedWindowsPath, review_windows_path, windows_file_identity};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -327,6 +329,33 @@ impl<'a> VerifiedCiphertextTarget<'a> {
     /// Check a new direct child of a private local parent. The check receives
     /// the held ancestry at acquisition, before staging, and before commit.
     /// It must not retain or alter the borrowed descriptors.
+    ///
+    /// This API is available on Linux, and on macOS or Windows with the
+    /// default-off `experimental-library-output` feature. For a Documents
+    /// destination, the check must compare the actual parent to the still-held
+    /// reviewed object; a path string alone is not approval.
+    ///
+    /// ```
+    /// use std::{io::Read, path::Path};
+    /// use vaelcrypt_core::{Encryption, Publication, Recipient, Result, VerifiedCiphertextTarget, encrypt};
+    ///
+    /// fn save(
+    ///     input: impl Read,
+    ///     output: &Path,
+    ///     recipients: &[Recipient],
+    /// ) -> Result<Publication> {
+    ///     // This caller explicitly requests a trusted path, not a reviewed library.
+    ///     let target = VerifiedCiphertextTarget::acquire(output, |_| Ok(()))?;
+    ///     target.seal(|stage| encrypt(input, stage, Encryption::Recipients(recipients), false))
+    /// }
+    ///
+    /// fn saved_message(publication: Publication) -> &'static str {
+    ///     match publication {
+    ///         Publication::Synced => "Saved.",
+    ///         Publication::DurabilityUnconfirmed => "Saved; verify the output and do not retry.",
+    ///     }
+    /// }
+    /// ```
     pub fn acquire(path: &Path, check: impl Fn(&[File]) -> Result<()> + Send + 'a) -> Result<Self> {
         if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
             return Err(Error::ArchiveDestination(
@@ -352,6 +381,7 @@ impl<'a> VerifiedCiphertextTarget<'a> {
 
     /// Apply the stricter private library and local filesystem policy to the
     /// held output parent. It is checked again before reservation and commit.
+    /// Bind the target mutably to retain this policy through publication.
     pub fn require_library_filesystem(&mut self) -> Result<()> {
         self.destination
             .policy
@@ -423,6 +453,11 @@ impl<'a> VerifiedCiphertextTarget<'a> {
     #[cfg(unix)]
     pub(crate) fn parent_metadata(&self) -> io::Result<std::fs::Metadata> {
         self.destination.parent().metadata()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn parent_identity(&self) -> io::Result<(u64, [u8; 16])> {
+        os::windows_file_identity(self.destination.parent())
     }
 }
 
@@ -595,12 +630,8 @@ fn cleanup_error(primary: Error, cleanup: io::Result<()>) -> Error {
 }
 
 /// Anchor ZIP's explicit regular inputs without following links.
-#[cfg(any(
-    target_os = "linux",
-    feature = "experimental-archive-output",
-    all(windows, feature = "experimental-library-output")
-))]
-pub(crate) fn open_regular(path: &Path) -> Result<File> {
+#[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
+pub(crate) fn open_regular(path: &Path, _verified: bool) -> Result<File> {
     #[cfg(target_os = "linux")]
     return os::open_linux_input(path).map_err(|_| Error::ZipInput);
 
@@ -608,7 +639,12 @@ pub(crate) fn open_regular(path: &Path) -> Result<File> {
     {
         let (parent, leaf) = split(path).map_err(|_| Error::ZipInput)?;
         #[cfg(all(windows, feature = "experimental-library-output"))]
-        let policy = os::Policy::new_verified().map_err(|_| Error::ZipInput)?;
+        let policy = if _verified {
+            os::Policy::new_verified()
+        } else {
+            os::Policy::new()
+        }
+        .map_err(|_| Error::ZipInput)?;
         #[cfg(not(all(windows, feature = "experimental-library-output")))]
         let policy = os::Policy::new().map_err(|_| Error::ZipInput)?;
         let parents = policy.parents(parent, false).map_err(|_| Error::ZipInput)?;

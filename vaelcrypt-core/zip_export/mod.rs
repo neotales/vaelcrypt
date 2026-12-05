@@ -47,6 +47,7 @@ pub fn create_recipient_zip_to(
         ZipPasswordDelivery::Recipients(recipients),
         &mut crate::progress::Progress::new(None),
         check.as_ref(),
+        true,
     )
 }
 

@@ -56,6 +56,125 @@ const INSPECT: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL;
 const RECALL_ON_OPEN: u32 = 0x0004_0000;
 const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
+/// Held Windows TAR input root and the handles that anchor its spelling.
+#[cfg(feature = "experimental-library-output")]
+pub(crate) struct ArchiveRoot {
+    policy: Policy,
+    _parents: Vec<File>,
+    pub(crate) file: File,
+}
+
+#[cfg(feature = "experimental-library-output")]
+impl ArchiveRoot {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let (parent, leaf) = super::split(path)?;
+        let policy = Policy::new_verified()?;
+        let parents = policy.parents(parent, false)?;
+        let file = Self::child(&policy, parents.last().expect("root"), leaf)?;
+        Ok(Self {
+            policy,
+            _parents: parents,
+            file,
+        })
+    }
+
+    pub(crate) fn open_child(&self, parent: &File, leaf: &str) -> Result<File> {
+        Self::child(&self.policy, parent, leaf)
+    }
+
+    fn child(policy: &Policy, parent: &File, leaf: &str) -> Result<File> {
+        super::name(leaf.as_ref())?;
+        // Directory-list and file-read permissions use the same access bit.
+        // Deny shared writes and deletion for the lifetime of the read handle.
+        let file = open_relative(
+            parent,
+            &mut wide(leaf),
+            FILE_GENERIC_READ | FILE_TRAVERSE,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            0,
+            null_mut(),
+        )?;
+        let kind = if file.metadata()?.is_dir() {
+            Kind::Directory
+        } else {
+            Kind::File
+        };
+        inspect(&file, kind)?;
+        if !same_volume(parent, &file)? {
+            return Err(Error::ArchiveDestination("archive input crosses volumes"));
+        }
+        // Unlike the outer existing-edge walk, an enumerated directory may
+        // not let untrusted principals add children or change its contents.
+        policy.acl(&file, AclPolicy::Ancestor)?;
+        Ok(file)
+    }
+}
+
+/// Return one name from the opened directory's kernel enumeration cursor.
+#[cfg(feature = "experimental-library-output")]
+pub(crate) fn next_archive_name(directory: &File, restart: bool) -> io::Result<Option<String>> {
+    use windows_sys::{
+        Wdk::Storage::FileSystem::{
+            FILE_NAMES_INFORMATION, FileNamesInformation, NtQueryDirectoryFile,
+        },
+        Win32::{
+            Foundation::{RtlNtStatusToDosError, STATUS_NO_MORE_FILES},
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+    const HEADER: usize = offset_of!(FILE_NAMES_INFORMATION, FileName);
+    // NTFS names contain at most 255 UTF-16 units. Aligned room for the
+    // complete record; request only one to avoid an unbounded directory list.
+    let mut buffer = [0u64; 72];
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: directory is a live synchronous handle opened for listing.
+    // All buffers are writable and the optional event/filter/APC are absent.
+    let status = unsafe {
+        NtQueryDirectoryFile(
+            directory.as_raw_handle(),
+            null_mut(),
+            None,
+            std::ptr::null(),
+            &mut status_block,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            FileNamesInformation,
+            true,
+            std::ptr::null(),
+            restart,
+        )
+    };
+    if status == STATUS_NO_MORE_FILES {
+        return Ok(None);
+    }
+    if status != 0 {
+        // SAFETY: accepts arbitrary NTSTATUS values.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    let used = status_block.Information;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    if !(HEADER..=size_of_val(&buffer)).contains(&used) {
+        return Err(invalid());
+    }
+    // SAFETY: the initialized storage is aligned; check both the returned
+    // byte count and the name length before viewing the variable tail.
+    let record = buffer.as_ptr().cast::<FILE_NAMES_INFORMATION>();
+    let length = unsafe { (*record).FileNameLength as usize };
+    if length == 0 || length % 2 != 0 || length > used - HEADER || length > 510 {
+        return Err(invalid());
+    }
+    let units = unsafe {
+        std::slice::from_raw_parts(
+            buffer.as_ptr().cast::<u8>().add(HEADER).cast::<u16>(),
+            length / 2,
+        )
+    };
+    String::from_utf16(units).map(Some).map_err(|_| invalid())
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Id(u64, [u8; 16]);
 
@@ -519,6 +638,7 @@ pub(super) fn exists(parent: &File, leaf: &str) -> io::Result<bool> {
     }
 }
 
+#[cfg(feature = "experimental-archive-output")]
 pub(super) fn open_regular(parent: &File, leaf: &str) -> io::Result<File> {
     // FILE_NON_DIRECTORY_FILE disallows directories; ancestry and type checks
     // exclude Win32 device namespaces, named pipes and reparse objects.

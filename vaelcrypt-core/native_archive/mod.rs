@@ -42,7 +42,7 @@ pub fn create_archive(inputs: &[PathBuf], destination: &Path, mode: Encryption<'
 
 /// Stream an age-wrapped TAR to an already verified ciphertext target.
 /// A selected directory may not contain the held output parent or stage.
-/// Windows verified publication currently accepts only regular-file inputs.
+/// Windows opens file and directory inputs relative to retained NTFS handles.
 #[cfg(any(
     target_os = "linux",
     all(
@@ -62,25 +62,21 @@ pub fn create_archive_to(
         .iter()
         .map(|path| path.components().collect())
         .collect();
+    #[cfg(unix)]
     for path in &inputs {
         if path.symlink_metadata()?.is_dir() {
-            #[cfg(windows)]
-            return Err(Error::ArchiveUnsupported(
-                "verified Windows TAR currently accepts only regular-file inputs",
-            ));
-            #[cfg(unix)]
-            {
-                let dir = pack::open_input_dir(path).map_err(archive_error)?;
-                if target.contains_directory(&dir.into())? {
-                    return Err(Error::ArchiveDestination(
-                        "output is inside a selected tree",
-                    ));
-                }
+            let dir = pack::open_input_dir(path).map_err(archive_error)?;
+            if target.contains_directory(&dir.into())? {
+                return Err(Error::ArchiveDestination(
+                    "output is inside a selected tree",
+                ));
             }
         }
     }
     #[cfg(unix)]
     let parent = target.parent_metadata()?;
+    #[cfg(windows)]
+    let parent = target.parent_identity()?;
     let mut progress = Progress::new(None);
     target.seal(|output| {
         #[cfg(unix)]
@@ -93,7 +89,7 @@ pub fn create_archive_to(
             #[cfg(unix)]
             forbidden_parent: Some(&parent),
             #[cfg(windows)]
-            verified_stage: Some(&staging),
+            windows_exclusions: Some((&staging, &parent)),
         };
         crate::crypto::encrypt_with(output, mode, false, &mut progress, |output, progress| {
             pack::pack_checked(output, &inputs, &checks, progress).map_err(archive_error)?;

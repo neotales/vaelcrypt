@@ -221,30 +221,45 @@ fn retained_parent_blocks_rename_and_a_late_open_file_is_not_overwritten() {
 }
 
 #[test]
-fn verified_tar_accepts_regular_inputs_and_refuses_an_unsafe_directory() {
+fn verified_tar_round_trips_a_separate_tree_and_refuses_its_output_parent() {
     let fixture = fixture();
-    let input = fixture.path().join("source.txt");
+    let tree = fixture.path().join("source");
+    fs::create_dir(&tree).unwrap();
+    fs::create_dir(tree.join("empty")).unwrap();
+    let input = tree.join("source.txt");
     fs::write(&input, b"synthetic").unwrap();
     let output = fixture.path().join("result.tar.zst.age");
-    let recipients = [age::x25519::Identity::generate()
-        .to_public()
-        .to_string()
-        .parse()
-        .unwrap()];
+    let key = age::x25519::Identity::generate();
+    let recipients = [key.to_public().to_string().parse().unwrap()];
     let mode = || Encryption::Recipients(&recipients);
     let acquire = |path: &Path| VerifiedCiphertextTarget::acquire(path, |_| Ok(())).unwrap();
     let error =
         create_archive_to(&[fixture.path().to_owned()], acquire(&output), mode()).unwrap_err();
-    assert!(matches!(
-        error,
-        Error::ArchiveDestination(_) | Error::ArchiveUnsupported(_)
-    ));
+    assert!(matches!(error, Error::ArchiveDestination(_)));
     assert!(!output.exists());
     assert_eq!(fixture.path().read_dir().unwrap().count(), 1);
-    committed(create_archive_to(&[input], acquire(&output), mode()));
-    assert!(
-        fs::read(&output)
-            .unwrap()
-            .starts_with(b"age-encryption.org/v1\n")
-    );
+    committed(create_archive_to(&[tree], acquire(&output), mode()));
+    let identity = Identity::read(key.to_string().expose_secret().as_bytes(), NoCallbacks).unwrap();
+    let mut compressed = Vec::new();
+    decrypt(
+        fs::File::open(output).unwrap(),
+        &mut compressed,
+        Credentials::Identities(&identity),
+    )
+    .unwrap();
+    let mut archive = tar::Archive::new(zstd::Decoder::new(compressed.as_slice()).unwrap());
+    let mut found_empty = false;
+    let mut restored = Vec::new();
+    for entry in archive.entries().unwrap() {
+        use std::io::Read;
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap();
+        if path == Path::new("source/empty") {
+            found_empty = entry.header().entry_type().is_dir();
+        } else if path == Path::new("source/source.txt") {
+            entry.read_to_end(&mut restored).unwrap();
+        }
+    }
+    assert!(found_empty);
+    assert_eq!(restored, b"synthetic");
 }

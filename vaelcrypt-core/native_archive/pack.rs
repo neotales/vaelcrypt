@@ -67,7 +67,7 @@ pub fn pack<W: Write>(
             #[cfg(unix)]
             forbidden_parent: None,
             #[cfg(all(windows, feature = "experimental-library-output"))]
-            verified_stage: None,
+            windows_exclusions: None,
             #[cfg(not(any(unix, all(windows, feature = "experimental-library-output"))))]
             _unused: None,
         },
@@ -81,10 +81,13 @@ pub(super) struct InputChecks<'a> {
     #[cfg(unix)]
     pub(super) forbidden_parent: Option<&'a fs::Metadata>,
     #[cfg(all(windows, feature = "experimental-library-output"))]
-    pub(super) verified_stage: Option<&'a (u64, [u8; 16])>,
+    pub(super) windows_exclusions: Option<(&'a WindowsId, &'a WindowsId)>,
     #[cfg(not(any(unix, all(windows, feature = "experimental-library-output"))))]
     _unused: Option<&'a fs::Metadata>,
 }
+
+#[cfg(all(windows, feature = "experimental-library-output"))]
+type WindowsId = (u64, [u8; 16]);
 
 pub(super) fn pack_checked<W: Write>(
     writer: W,
@@ -107,8 +110,47 @@ pub(super) fn pack_checked<W: Write>(
     let mut has_children = HashSet::<String>::new();
 
     for input in inputs {
-        let metadata = fs::symlink_metadata(input)?;
         let name = root_name(input)?;
+        #[cfg(all(windows, feature = "experimental-library-output"))]
+        if let Some((staging, parent)) = checks.windows_exclusions {
+            use crate::platform_tree::ArchiveRoot;
+            let root = ArchiveRoot::open(input).map_err(|_| unsafe_windows_input(&name))?;
+            walk_windows(
+                &root,
+                &root.file,
+                &name,
+                1,
+                staging,
+                parent,
+                &mut |entry, file, is_dir| {
+                    add_name(
+                        &mut seen,
+                        &mut seen_folded,
+                        &mut has_children,
+                        entry,
+                        if is_dir {
+                            EntryKind::Directory
+                        } else {
+                            EntryKind::File
+                        },
+                    )?;
+                    if is_dir {
+                        append_dir(&mut archive, entry, mtime(&file.metadata()?), &mut summary)
+                    } else {
+                        append_file(
+                            &mut archive,
+                            file.try_clone()?,
+                            entry,
+                            &mut summary,
+                            checks,
+                            progress,
+                        )
+                    }
+                },
+            )?;
+            continue;
+        }
+        let metadata = fs::symlink_metadata(input)?;
 
         if metadata.is_file() {
             add_name(
@@ -118,26 +160,9 @@ pub(super) fn pack_checked<W: Write>(
                 &name,
                 EntryKind::File,
             )?;
-            #[cfg(all(windows, feature = "experimental-library-output"))]
-            let file = if checks.verified_stage.is_some() {
-                crate::platform_tree::open_regular(input).map_err(|_| ArchiveError::UnsupportedInput {
-                    path: input.clone(),
-                    reason: "verified archive input must be a regular file on trusted local NTFS",
-                })?
-            } else {
-                open_input_file(input)?
-            };
-            #[cfg(not(all(windows, feature = "experimental-library-output")))]
             let file = open_input_file(input)?;
             append_file(&mut archive, file, &name, &mut summary, checks, progress)?;
         } else if metadata.is_dir() {
-            #[cfg(all(windows, feature = "experimental-library-output"))]
-            if checks.verified_stage.is_some() {
-                return Err(ArchiveError::UnsupportedInput {
-                    path: input.clone(),
-                    reason: "verified Windows TAR currently accepts only regular-file inputs",
-                });
-            }
             #[cfg(unix)]
             let root_fd = open_input_dir(input)?;
 
@@ -226,6 +251,59 @@ pub(super) fn pack_checked<W: Write>(
     Ok(summary)
 }
 
+#[cfg(all(windows, feature = "experimental-library-output"))]
+fn unsafe_windows_input(name: &str) -> ArchiveError {
+    ArchiveError::UnsupportedInput {
+        path: PathBuf::from(name),
+        reason: "verified TAR requires ordinary files and directories on trusted local NTFS",
+    }
+}
+
+#[cfg(all(windows, feature = "experimental-library-output"))]
+fn walk_windows(
+    root: &crate::platform_tree::ArchiveRoot,
+    file: &File,
+    name: &str,
+    depth: usize,
+    excluded_stage: &WindowsId,
+    excluded_parent: &WindowsId,
+    visit: &mut impl FnMut(&str, &File, bool) -> Result<(), ArchiveError>,
+) -> Result<(), ArchiveError> {
+    if depth > super::MAX_PATH_DEPTH || name.len() > super::MAX_PATH_BYTES {
+        return Err(ArchiveError::LimitExceeded("path depth or length limit"));
+    }
+    let identity = crate::windows_file_identity(file)?;
+    if &identity == excluded_stage || &identity == excluded_parent {
+        return Err(ArchiveError::StagingInInput);
+    }
+    let is_dir = file.metadata()?.is_dir();
+    visit(name, file, is_dir)?;
+    if is_dir {
+        let mut restart = true;
+        while let Some(leaf) = crate::platform_tree::next_archive_name(file, restart)? {
+            restart = false;
+            if leaf == "." || leaf == ".." {
+                continue;
+            }
+            check_input_component(&leaf)?;
+            let child = root
+                .open_child(file, &leaf)
+                .map_err(|_| unsafe_windows_input(&leaf))?;
+            let child_name = format!("{name}/{leaf}");
+            walk_windows(
+                root,
+                &child,
+                &child_name,
+                depth + 1,
+                excluded_stage,
+                excluded_parent,
+                visit,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryKind {
     File,
@@ -309,12 +387,6 @@ fn append_file<W: Write>(
         if (metadata.dev(), metadata.ino()) == (staging.dev(), staging.ino()) {
             return Err(ArchiveError::StagingInInput);
         }
-    }
-    #[cfg(all(windows, feature = "experimental-library-output"))]
-    if let Some(staging) = _checks.verified_stage
-        && *staging == crate::windows_file_identity(&file)?
-    {
-        return Err(ArchiveError::StagingInInput);
     }
     if !metadata.is_file() {
         return Err(ArchiveError::UnsupportedInput {
