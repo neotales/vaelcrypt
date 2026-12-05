@@ -16,6 +16,8 @@ use rune::{
     accesskit::{Role, Toggled},
 };
 use std::fs;
+#[path = "keybook_manual_test.rs"]
+mod keybook_manual;
 #[cfg(target_os = "linux")]
 use {
     std::path::Path,

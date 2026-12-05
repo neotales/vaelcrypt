@@ -91,24 +91,6 @@ keybook_open = [
     {"t": 0.5, "type": "tap", "key": "include-sender"},
     {"t": 0.7, "type": "tap", "key": "choose-cached"},
 ]
-def manual_key(t, name, key):
-    return [
-        {"t": t, "type": "tap", "key": "book-local-name"},
-        {"t": t + 0.2, "paste": name},
-        {"t": t + 0.4, "type": "tap", "key": "book-local-key"},
-        {"t": t + 0.6, "paste": key},
-        {"t": t + 0.8, "type": "tap", "key": "book-local-review"},
-    ]
-fixtures["keybook-manual-preview"] = [
-    {"t": 0.1, "type": "tap", "key": "nav-keys"},
-    {"t": 0.5, "type": "tap", "key": "book-local"},
-] + manual_key(0.7, "offline-age", sys.argv[2])
-fixtures["keybook-manual-save"] = fixtures["keybook-manual-preview"] + [
-    {"t": 1.8, "type": "tap", "key": "book-local-save"},
-    {"t": 2.4, "type": "tap", "key": "book-local"},
-] + manual_key(2.7, "offline-ssh", (work / "ssh-identity.pub").read_text().strip()) + [
-    {"t": 3.8, "type": "tap", "key": "book-local-save"},
-]
 group_members = [
     {"t": 1.9, "type": "tap", "key": "book-group-add"},
     {"t": 2.1, "type": "tap", "key": "book-contact-bob"},
@@ -416,13 +398,14 @@ printf 'alice\nbob\n' | cmp - <("$target/debug/vcrypt" group show team)
 render --script "$work/keybook-remove-run.json" --frames 165 --realtime --tree "$work/keybook-remove-run-tree.json"
 grep -q 'Reviewed member removed' "$work/keybook-remove-run-tree.json"
 printf 'alice\n' | cmp - <("$target/debug/vcrypt" group show team)
-render --script "$work/keybook-manual-preview.json" --frames 112 --realtime --tree "$work/keybook-manual-preview-tree.json"
-grep -Fq 'Review public key for offline-age' "$work/keybook-manual-preview-tree.json"
-test -z "$("$target/debug/vcrypt" key list --search offline-age)"
 alice_fingerprint="$("$target/debug/vcrypt" key list --search alice | awk '$1 == "age-x25519" {print $2}')"
 test -n "$alice_fingerprint"
-grep -Fq "$alice_fingerprint" "$work/keybook-manual-preview-tree.json"
-render --script "$work/keybook-manual-save.json" --frames 250 --realtime --tree "$work/keybook-manual-save-tree.json"
+# The manual import crosses async catalog reads and saves. Drive its actual
+# Rune view with gated completions instead of assuming a tap changed screens.
+VAELCRYPT_TEST_SMOKE_KEYBOOK="$XDG_DATA_HOME/vaelcrypt/keybook.sqlite3" \
+VAELCRYPT_TEST_SMOKE_AGE_PUBLIC="$(age-keygen -y "$work/identity")" \
+VAELCRYPT_TEST_SMOKE_SSH_PUBLIC="$(cat "$work/ssh-identity.pub")" \
+    cargo test --locked -j 2 -p vaelcrypt-ui manual_keybook_smoke_fixtures -- --ignored
 "$target/debug/vcrypt" key list --search offline-age | grep -Fq "$alice_fingerprint"
 ssh_fingerprint="$(ssh-keygen -lf "$work/ssh-identity.pub" | awk '{print $2}')"
 "$target/debug/vcrypt" key list --search offline-ssh | grep -Fq "$ssh_fingerprint"

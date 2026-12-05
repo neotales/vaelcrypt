@@ -60,8 +60,7 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    fn load() -> vaelcrypt_core::Result<Self> {
-        let book = Keybook::for_user()?;
+    fn load(book: Keybook) -> vaelcrypt_core::Result<Self> {
         Ok(Self {
             contacts: book
                 .contacts(None)?
@@ -163,7 +162,20 @@ struct SuspendedPicker {
     checks: BTreeSet<Choice>,
 }
 
+pub(crate) type BookUpdate = Box<dyn FnOnce(&mut State, &mut Tx) + Send>;
+
+#[cfg(test)]
+pub(crate) type BookWork = Box<dyn FnOnce() -> BookUpdate + Send>;
+
+#[cfg(test)]
+pub(crate) struct TestBookWorker {
+    pub(crate) database: std::path::PathBuf,
+    pub(crate) pending: std::sync::mpsc::Sender<BookWork>,
+}
+
 pub(crate) struct KeybookPage {
+    #[cfg(test)]
+    pub(crate) test_worker: Option<TestBookWorker>,
     pub(crate) open: bool,
     pub(crate) busy: bool,
     pub(crate) tab: Tab,
@@ -216,6 +228,8 @@ impl KeybookPage {
 impl Default for KeybookPage {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            test_worker: None,
             open: false,
             busy: false,
             tab: Tab::Browse,
@@ -367,16 +381,18 @@ impl State {
     }
 
     pub(crate) fn reload_keybook(&mut self) {
-        if !self.editable() || !self.keybook.open || self.keybook.catalog_loading {
+        if !self.editable()
+            || !self.keybook.open
+            || self.keybook.catalog_loading
+            || !self.has_book_worker()
+        {
             return;
         }
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
+        let open = self.book_opener();
         self.keybook.catalog_loading = true;
-        if std::thread::Builder::new().name("keybook-catalog".into()).spawn(move || {
-            let result = Catalog::load();
-            handle.update(move |s, _| {
+        if !self.start_book_worker("keybook-catalog", move || {
+            let result = open().and_then(Catalog::load);
+            Box::new(move |s, _| {
                 let book = &mut s.keybook;
                 book.catalog_loading = false;
                 match result {
@@ -395,8 +411,8 @@ impl State {
                         book.message = "Couldn’t read the local keybook. Check the data directory and try reloading.";
                     }
                 }
-            });
-        }).is_err() {
+            })
+        }) {
             self.keybook.catalog_loading = false;
             self.keybook.catalog_failed = true;
             self.keybook.message = "Couldn’t start the keybook reader. Reload to try again.";
@@ -552,9 +568,10 @@ impl State {
         let Some(review) = self.keybook.local_review.take() else {
             return;
         };
+        let open = self.book_opener();
         self.book_task(
             "Saving the reviewed public key…",
-            move || Keybook::for_user()?.add_local(&review.name, &review.key),
+            move || open()?.add_local(&review.name, &review.key),
             |s, result| match result {
                 Ok(()) => {
                     s.keybook.local_name.clear();
@@ -1001,33 +1018,73 @@ impl State {
         );
     }
 
+    fn has_book_worker(&self) -> bool {
+        #[cfg(test)]
+        if self.keybook.test_worker.is_some() {
+            return true;
+        }
+        self.handle.is_some()
+    }
+
+    fn book_opener(&self) -> impl FnOnce() -> vaelcrypt_core::Result<Keybook> + use<> {
+        #[cfg(test)]
+        let database = self
+            .keybook
+            .test_worker
+            .as_ref()
+            .map(|w| w.database.clone());
+        move || {
+            #[cfg(test)]
+            if let Some(path) = database {
+                return Keybook::open(&path);
+            }
+            Keybook::for_user()
+        }
+    }
+
+    // Detached Rune integration tests control when pending work and its UI update run.
+    fn start_book_worker(
+        &self,
+        name: &str,
+        work: impl FnOnce() -> BookUpdate + Send + 'static,
+    ) -> bool {
+        #[cfg(test)]
+        if let Some(worker) = &self.keybook.test_worker {
+            return worker.pending.send(Box::new(work)).is_ok();
+        }
+        let Some(handle) = self.handle.clone() else {
+            return false;
+        };
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || handle.update(work()))
+            .is_ok()
+    }
+
     fn book_task<T: Send + 'static, E: Send + 'static>(
         &mut self,
         pending: &'static str,
         work: impl FnOnce() -> Result<T, E> + Send + 'static,
         finish: impl FnOnce(&mut Self, Result<T, E>) + Send + 'static,
     ) {
-        if !self.editable() || !self.keybook.open || self.keybook.catalog_loading {
+        if !self.editable()
+            || !self.keybook.open
+            || self.keybook.catalog_loading
+            || !self.has_book_worker()
+        {
             return;
         }
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
         self.keybook.busy = true;
         let previous = std::mem::replace(&mut self.keybook.message, pending);
-        if std::thread::Builder::new()
-            .name("public-keybook".into())
-            .spawn(move || {
-                let result = work();
-                handle.update(move |s, tx| {
-                    s.keybook.busy = false;
-                    s.keybook.message = previous;
-                    finish(s, result);
-                    s.finish_closing(tx);
-                });
+        if !self.start_book_worker("public-keybook", move || {
+            let result = work();
+            Box::new(move |s, tx| {
+                s.keybook.busy = false;
+                s.keybook.message = previous;
+                finish(s, result);
+                s.finish_closing(tx);
             })
-            .is_err()
-        {
+        }) {
             self.keybook.busy = false;
             self.keybook.message = "Couldn’t start the keybook worker. Try again.";
         }

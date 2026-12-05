@@ -868,6 +868,9 @@ Archive and vault tests need a home directory with safe ancestors as described
 above. The headless smoke test also needs Python 3 with the standard `sqlite3`
 module, a checkout on local Btrfs for the automatic Documents fixture, and a
 working headless GPU backend (a software Vulkan device is sufficient).
+The manual public-key portion of the smoke runs through Rune's rendered
+controls with separately gated catalog and save workers, then checks the
+persisted fingerprints with the CLI. That portion does not use timed replay.
 
 ```sh
 cargo fmt --all -- --check
