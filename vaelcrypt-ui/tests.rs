@@ -423,6 +423,7 @@ fn sender_added_rotated_or_removed_requires_explicit_acknowledgment() {
     assert!(matches!(rt.state.phase, Phase::Idle));
 }
 
+#[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
 #[test]
 fn archive_mode_queues_mixed_sources_and_selects_one_destination_without_starting() {
     let temp = tempfile::tempdir().unwrap();
@@ -481,6 +482,30 @@ fn archive_mode_queues_mixed_sources_and_selects_one_destination_without_startin
     assert!(rt.state.packing());
     assert_eq!(rt.state.destination(&rt.state.queue[0]), output);
     assert_eq!(fs::read_dir(library).unwrap().count(), 0);
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn portable_rune_controls_follow_its_own_features_not_core_unification() {
+    use crate::adapter::{
+        ARCHIVE_OUTPUT_AVAILABLE, PRIVATE_OUTPUT_AVAILABLE, VERIFIED_OUTPUT_AVAILABLE,
+    };
+    let library = cfg!(feature = "experimental-library-output");
+    let archives = library && cfg!(feature = "experimental-archive-output");
+    let private = library && cfg!(feature = "experimental-private-output");
+    assert_eq!(
+        (
+            VERIFIED_OUTPUT_AVAILABLE,
+            ARCHIVE_OUTPUT_AVAILABLE,
+            PRIVATE_OUTPUT_AVAILABLE
+        ),
+        (library, archives, private)
+    );
+    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.find("zip-mode").is_some(), archives);
+    click(&mut rt, "archive-mode");
+    assert_eq!(rt.find("add-folder").is_some(), library);
 }
 
 #[cfg(target_os = "linux")]

@@ -369,7 +369,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 if s.zip_export {
                     "Creates archive.zip and an age-encrypted password.age together under a private parent with stable, link-free ancestors. ZIP metadata is visible and not authenticated by the ZIP. The envelope does not identify the sender. ZIP extraction is not supported."
                 } else if s.packing() && cfg!(windows) {
-                    "Experimental Windows TAR can pack regular files only. Folder inputs are not supported."
+                    "Experimental Windows TAR reads files and folders on trusted local NTFS. Links, reparse points, and writable shared source trees are refused. Save outside the selected folders."
                 } else if s.packing() {
                     "Packs pending files and folders into one binary age archive. Keep sources unchanged and save outside the selected folders."
                 } else if s.archive && cfg!(target_os = "linux") {

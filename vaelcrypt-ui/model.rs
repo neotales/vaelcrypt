@@ -323,11 +323,11 @@ impl State {
     }
 
     pub(crate) fn packing(&self) -> bool {
-        self.zip_export || self.accepts_folders()
+        self.zip_export || (self.archive && self.mode == Mode::Encrypt)
     }
 
     pub(crate) fn accepts_folders(&self) -> bool {
-        self.archive && self.mode == Mode::Encrypt
+        self.archive && self.mode == Mode::Encrypt && adapter::VERIFIED_OUTPUT_AVAILABLE
     }
 
     fn reset_operation(&mut self) {

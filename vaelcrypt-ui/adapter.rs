@@ -10,11 +10,23 @@ use vaelcrypt_core::{
     Recipient, SecretString,
 };
 
-pub(crate) const VERIFIED_OUTPUT_AVAILABLE: bool = core::VERIFIED_CIPHERTEXT_OUTPUT_AVAILABLE;
-pub(crate) const ARCHIVE_OUTPUT_AVAILABLE: bool =
-    VERIFIED_OUTPUT_AVAILABLE && core::ARCHIVE_OUTPUT_AVAILABLE;
-pub(crate) const PRIVATE_OUTPUT_AVAILABLE: bool =
-    VERIFIED_OUTPUT_AVAILABLE && core::PRIVATE_FILE_OUTPUT_AVAILABLE;
+pub(crate) const VERIFIED_OUTPUT_AVAILABLE: bool = cfg!(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-library-output",
+        any(target_os = "macos", windows)
+    )
+));
+pub(crate) const ARCHIVE_OUTPUT_AVAILABLE: bool = VERIFIED_OUTPUT_AVAILABLE
+    && cfg!(any(
+        target_os = "linux",
+        feature = "experimental-archive-output"
+    ));
+pub(crate) const PRIVATE_OUTPUT_AVAILABLE: bool = VERIFIED_OUTPUT_AVAILABLE
+    && cfg!(any(
+        target_os = "linux",
+        feature = "experimental-private-output"
+    ));
 
 pub(crate) const LIBRARY_FILESYSTEM: &str = if cfg!(target_os = "linux") {
     "Library output requires local Btrfs."
@@ -221,7 +233,7 @@ pub(crate) fn pack_zip(
     operation: Operation,
     mut notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
-    if !core::ARCHIVE_OUTPUT_AVAILABLE {
+    if !cfg!(feature = "experimental-archive-output") {
         return Err(Failure::ZipUnsupported);
     }
     notify(Progress::Preparing);
@@ -298,6 +310,9 @@ pub(crate) fn run(job: Job, mut notify: impl FnMut(Progress)) -> Result<Completi
 /// Unlocks and extracts one archive via the core, not through a plaintext file or pipe.
 #[cfg(all(test, any(target_os = "macos", windows)))]
 pub(crate) fn unpack(job: Job, mut notify: impl FnMut(Progress)) -> Result<Completion, Failure> {
+    if !cfg!(feature = "experimental-archive-output") {
+        return Err(Failure::ArchiveUnsupported);
+    }
     run_file(job, None, None, true, &mut notify)
 }
 
@@ -311,6 +326,17 @@ pub(crate) fn run_checked(
 ) -> Result<Completion, Failure> {
     if !VERIFIED_OUTPUT_AVAILABLE {
         return Err(Failure::VerifiedOutputUnsupported);
+    }
+    if unpack && !ARCHIVE_OUTPUT_AVAILABLE {
+        return Err(Failure::ArchiveUnsupported);
+    }
+    if matches!(
+        &job.operation,
+        Operation::DecryptPassphrase(_) | Operation::DecryptIdentity { .. }
+    ) && !unpack
+        && !PRIVATE_OUTPUT_AVAILABLE
+    {
+        return Err(Failure::PrivateOutputUnsupported);
     }
     run_file(job, source, Some(policy), unpack, notify)
 }
