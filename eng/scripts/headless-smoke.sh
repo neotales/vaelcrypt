@@ -467,6 +467,7 @@ cmp "$work/first-archive.age" "$docs/archive.tar.zst.age"
 "$target/debug/vcrypt" extract -i "$work/identity" -o "$archive_work/retried" "$archive_work/retried.tar.zst.age"
 cmp "$archive_work/extra.txt" "$archive_work/retried/extra.txt"
 render --script "$work/archive-extract-missing.json" --frames 165 --realtime --tree "$work/archive-extract-missing-tree.json"
+grep -Fq 'Couldn’t pin the output parent.' "$work/archive-extract-missing-tree.json"
 grep -Fq 'existing private parent (mode 0700)' "$work/archive-extract-missing-tree.json"
 if grep -Fq 'Staging cleanup also failed' "$work/archive-extract-missing-tree.json"; then
     echo 'The missing-parent error falsely claimed rollback failed.' >&2

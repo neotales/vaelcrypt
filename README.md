@@ -173,7 +173,7 @@ not enable Rune's controls.
 | --- | --- |
 | None, or archive/private features without `experimental-library-output` | Browse Documents; no checked Queue output or private-key generation |
 | `experimental-library-output` | Explicit native Documents creation; checked age-file and TAR encryption to Documents or a verified explicit destination |
-| Library + `experimental-archive-output` | Also recipient ZIP publication and TAR extraction outside Documents |
+| Library + `experimental-archive-output` | Also recipient ZIP to Documents or a verified explicit destination; TAR extraction outside Documents |
 | Library + `experimental-private-output` | Also individual file decryption and private-key generation outside Documents |
 
 For example, `cargo build --locked -p vaelcrypt-ui --features experimental-library-output`
@@ -237,9 +237,15 @@ uninspectable sources are refused. The walker checks directory records for
 offline and recall flags before opening children and rechecks the opened
 handles. Regular files need read access, not execute access; directories
 need listing and traversal access. Keep sources stable during the job.
-Provider-backed placeholder behavior has not been qualified on native
-Windows. The checked Windows desktop input rules do not change the legacy
-CLI TAR command.
+The enumeration record is a snapshot, not an atomic check with the later
+open. In particular, an attribute visible only during enumeration may
+change before the open and cannot be rechecked through the file handle.
+The final-leaf vacancy probe is also a separate metadata open. Rune does
+not guarantee that a cloud provider will never fetch a placeholder. These
+checks apply to the checked archive and library-review paths, not to
+ordinary single-file Queue input, inventory reads or legacy CLI backends.
+Provider behavior is unqualified on native Windows; keep the opt-ins off
+in release builds.
 
 From a private directory under a stable path (for example, in your Linux home
 directory), with a previously generated age identity:
@@ -321,6 +327,9 @@ In Rune, choose **Encrypt → ZIP export**, queue regular files, select public
 recipients (pasted or confirmed via the keybook), and review the bundle path.
 It defaults to `zip-delivery` in Documents. Use **Archive output…** to change
 it. **Create encrypted ZIP** starts the job.
+The experimental checked Windows ZIP path applies the same trusted-local-NTFS
+source checks as Windows TAR, but accepts regular files only. These additional
+checks do not change the legacy CLI ZIP input policy.
 Rune never displays the password and has no plaintext handoff mode. CLI
 `--to`, `--group`, `--db`, and `--no-self` follow the same recipient rules
 as other age encryption commands; verify keys through a trusted channel.
@@ -811,13 +820,25 @@ cargo test --locked -p vaelcrypt-core --features experimental-library-output --t
 cargo test --locked -p vaelcrypt-ui --features experimental-library-output,experimental-archive-output,experimental-private-output portable_documents_checked_worker
 ```
 
-On Windows, also set `VAELCRYPT_TEST_OTHER_VOLUME_ROOT` to a disposable
-directory on a separate fixed local FAT, FAT32, exFAT or ReFS volume. Keep
-`VAELCRYPT_TEST_PRIVATE_ROOT` on NTFS. Run the ignored test explicitly; a
-missing fixture must fail this lane, not count as a skipped pass:
+On Windows, keep `VAELCRYPT_TEST_PRIVATE_ROOT` on trusted local NTFS. For
+the separate-volume tests, supply disposable directories on **different
+fixed local FAT, FAT32, exFAT or ReFS volumes from the NTFS output volume**.
+Select each fixture by capabilities observed on the Windows test host, not
+by filesystem name alone:
+
+| Fixture variable | Required evidence |
+| --- | --- |
+| `VAELCRYPT_TEST_OTHER_VOLUME_ROOT` | Volume confinement can be verified. No file-ID requirement for the unobstructed library. |
+| `VAELCRYPT_TEST_OTHER_VOLUME_WITH_FILE_IDS_ROOT` | Volume confinement can be verified, and `GetFileInformationByHandleEx(FileIdInfo)` succeeds for both the obstruction file and its parent. |
+| `VAELCRYPT_TEST_OTHER_VOLUME_WITHOUT_FILE_IDS_ROOT` | Volume confinement can be verified, but `GetFileInformationByHandleEx(FileIdInfo)` fails for the obstruction file or its parent. |
+
+Run all three ignored tests explicitly. Missing or wrong fixtures fail the
+lane; a test not run does not count as a pass:
 
 ```sh
 cargo test --locked -p vaelcrypt-ui --features experimental-library-output,experimental-private-output portable_windows_distinct_volume_allows_explicit_ciphertext_only -- --ignored
+cargo test --locked -p vaelcrypt-ui --features experimental-library-output portable_windows_obstruction_with_full_ids_allows_explicit_ciphertext -- --ignored
+cargo test --locked -p vaelcrypt-ui --features experimental-library-output portable_windows_obstruction_without_full_ids_refuses_publication -- --ignored
 ```
 
 These are backend and control-state tests, not acceptance of native resolver
@@ -829,12 +850,15 @@ and unconfirmed durability treated as a saved result. On Windows, also verify
 that an attested non-NTFS library refuses implicit output before an explicit
 NTFS chooser succeeds; changed or unavailable attestation must refuse
 publication. Test present, missing and browsed-obstructed separate-volume
-libraries and verify that an unmatchable obstruction blocks publication.
+libraries. At separate barriers, try replacing the obstruction between
+review and acquisition and between staging and commit. Verify that sharing
+prevents the replacement or that the stale proof blocks publication.
 Test nested output-parent rejection, linked and otherwise unsafe source
 inputs, and the read-without-execute permission case. Use real provider-backed
-fixtures to verify recall-on-open and offline rejection before a content open,
-including selected roots and library ancestry. Cross-builds do not qualify
-either platform for release.
+fixtures to observe recall-on-open and offline behavior at selected roots,
+ancestors, children and destination leaves. Test the enumerate/open window
+and distinguish refusal before a provider fetch from refusal after one.
+Cross-builds do not qualify either platform for release.
 
 ### Linux verification
 

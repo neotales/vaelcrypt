@@ -187,7 +187,11 @@ impl Failure {
                 }
             }
             Self::ArchiveDestinationIo(io::ErrorKind::NotFound) => {
-                "The extraction destination could not be reached. Use Output… to choose a new directory name under an existing private parent."
+                if cfg!(windows) {
+                    "The extraction destination could not be reached. Use Output… to choose a new directory name under an existing private parent on fixed local NTFS with trusted ACLs."
+                } else {
+                    "The extraction destination could not be reached. Use Output… to choose a new directory name under an existing private parent (mode 0700)."
+                }
             }
             Self::ArchiveDestinationIo(io::ErrorKind::PermissionDenied) => {
                 "Permission denied while saving the extraction. Check access to the private parent or use Output… to choose another."

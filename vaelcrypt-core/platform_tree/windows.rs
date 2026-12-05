@@ -620,15 +620,20 @@ pub struct WindowsLibraryVolume {
 
 #[cfg(feature = "experimental-library-output")]
 impl WindowsLibraryVolume {
-    /// Compare two live volume attestations, not their drive letters.
-    pub fn same_as(&self, other: &Self) -> io::Result<bool> {
-        if self.guid != other.guid {
+    /// Revalidate a held proof (`self`) against a fresh proof (`current`),
+    /// using the volume GUID, not a drive letter. If the held proof includes
+    /// an obstruction, the current proof must match its held file and parent.
+    /// Returns `Ok(false)` on a mismatch or an I/O error if identity evidence
+    /// cannot be obtained. A held proof without an obstruction only requires
+    /// the same volume; this is not symmetric equality.
+    pub fn same_as(&self, current: &Self) -> io::Result<bool> {
+        if self.guid != current.guid {
             return Ok(false);
         }
         // An obstruction that was reviewed must remain the held object.
         // Full object IDs are required for this more specific assertion.
         match self.obstruction() {
-            Some((ancestor, next, file)) => other.matches_obstruction(ancestor, next, file),
+            Some((ancestor, next, file)) => current.matches_obstruction(ancestor, next, file),
             None => Ok(true),
         }
     }

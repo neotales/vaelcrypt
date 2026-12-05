@@ -2038,8 +2038,11 @@ mod tests {
             Err(vaelcrypt_core::Error::LibraryOutputBoundary)
         ));
         assert!(!plain.exists());
+    }
 
-        let obstruction = library.path().join("obstruction");
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    fn reviewed_windows_obstruction(fixture: &tempfile::TempDir) -> Documents {
+        let obstruction = fixture.path().join("obstruction");
         fs::write(&obstruction, b"ordinary file").unwrap();
         let blocked_library = obstruction.join("docs");
         let mut reviewed = Documents {
@@ -2051,14 +2054,51 @@ mod tests {
             scan_reviewed_inventory(&blocked_library, None, &AtomicBool::new(false), SCAN_LIMIT);
         assert!(matches!(result, Err(Problem::Obstructed(_))));
         reviewed.apply_scan(result, false);
+        reviewed
+    }
+
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    #[test]
+    #[ignore = "requires a distinct fixed local non-NTFS fixture that returns FileIdInfo for the file and parent"]
+    fn portable_windows_obstruction_with_full_ids_allows_explicit_ciphertext() {
+        use adapter::{Completion, Job, Operation, OutputPolicy};
+
+        let ntfs =
+            std::env::var_os("VAELCRYPT_TEST_PRIVATE_ROOT").expect("configure the NTFS fixture");
+        let other = std::env::var_os("VAELCRYPT_TEST_OTHER_VOLUME_WITH_FILE_IDS_ROOT")
+            .expect("configure a distinct fixed local non-NTFS fixture with working FileIdInfo");
+        let output = tempfile::tempdir_in(ntfs).unwrap();
+        let library = tempfile::tempdir_in(other).unwrap();
+        let mut reviewed = reviewed_windows_obstruction(&library);
+        let blocked_library = reviewed.root.as_ref().unwrap();
+        let Some(Problem::Obstructed(obstruction)) = &reviewed.problem else {
+            panic!("expected a browsed obstruction");
+        };
+        let proof = vaelcrypt_core::review_windows_library_volume(blocked_library)
+            .expect("fixture must support volume confinement");
+        assert!(
+            proof
+                .matches_obstruction(
+                    &obstruction.ancestor.try_clone().unwrap().into_std_file(),
+                    &obstruction.next,
+                    &obstruction.file.try_clone().unwrap().into_std(),
+                )
+                .expect(
+                    "fixture must return FileIdInfo for both the held and re-opened file and parent"
+                ),
+            "fixture must report consistent full IDs"
+        );
         let fence = LibraryReview::for_documents(&reviewed).inspect().unwrap();
-        assert!(fence.default_problem(&blocked_library).is_some());
+        assert!(fence.default_problem(blocked_library).is_some());
+        let selection = OutputSelection::pin(output.path().to_owned(), true).unwrap();
+        let source = output.path().join("fixture.txt");
+        fs::write(&source, b"synthetic").unwrap();
         let destination = output.path().join("after-review.age");
         let key = age::x25519::Identity::generate();
         assert_eq!(
             adapter::run_checked(
                 Job {
-                    source: output.path().join("fixture.txt"),
+                    source,
                     destination: destination.clone(),
                     operation: Operation::EncryptRecipients(vec![
                         key.to_public().to_string().parse().unwrap()
@@ -2075,7 +2115,125 @@ mod tests {
             Ok(Completion::DurabilityUnconfirmed)
         );
         assert!(destination.is_file());
-        assert_eq!(fs::read(obstruction).unwrap(), b"ordinary file");
+        assert_eq!(
+            fs::read(library.path().join("obstruction")).unwrap(),
+            b"ordinary file"
+        );
+
+        // Deterministically present a stale held file under the same reviewed
+        // parent/name. No race or rename-sharing behavior is needed.
+        fs::write(library.path().join("different"), b"another file").unwrap();
+        let stale = Obstruction {
+            ancestor: obstruction.ancestor.try_clone().unwrap(),
+            next: obstruction.next.clone(),
+            file: regular(&obstruction.ancestor, OsStr::new("different")).unwrap(),
+        };
+        assert_ne!(
+            held_file_identity(&stale.file).unwrap(),
+            held_file_identity(&obstruction.file).unwrap()
+        );
+        reviewed.problem = Some(Problem::Obstructed(Arc::new(stale)));
+        assert!(LibraryReview::for_documents(&reviewed).inspect().is_err());
+        assert_eq!(output.path().read_dir().unwrap().count(), 2);
+    }
+
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    #[test]
+    #[ignore = "requires a distinct fixed local non-NTFS fixture without FileIdInfo for the file or parent"]
+    fn portable_windows_obstruction_without_full_ids_refuses_publication() {
+        let ntfs =
+            std::env::var_os("VAELCRYPT_TEST_PRIVATE_ROOT").expect("configure the NTFS fixture");
+        let other = std::env::var_os("VAELCRYPT_TEST_OTHER_VOLUME_WITHOUT_FILE_IDS_ROOT")
+            .expect("configure a distinct fixed local non-NTFS fixture without FileIdInfo");
+        let output = tempfile::tempdir_in(ntfs).unwrap();
+        let library = tempfile::tempdir_in(other).unwrap();
+        let reviewed = reviewed_windows_obstruction(&library);
+        let Some(Problem::Obstructed(obstruction)) = &reviewed.problem else {
+            panic!("expected a browsed obstruction");
+        };
+        let proof = vaelcrypt_core::review_windows_library_volume(reviewed.root.as_ref().unwrap())
+            .expect("fixture must support volume confinement independently of file identity");
+        let selection = OutputSelection::pin(output.path().to_owned(), true).unwrap();
+        let parent = selection
+            .parent
+            .as_ref()
+            .unwrap()
+            .try_clone()
+            .unwrap()
+            .into_std_file();
+        assert!(
+            !proof.contains(&parent).unwrap(),
+            "fixture must be on a different volume"
+        );
+        let held_parent = obstruction.ancestor.try_clone().unwrap().into_std_file();
+        let held_file = obstruction.file.try_clone().unwrap().into_std();
+        assert!(proof.contains(&held_parent).unwrap() && proof.contains(&held_file).unwrap());
+        assert!(
+            proof
+                .matches_obstruction(&held_parent, &obstruction.next, &held_file)
+                .is_err(),
+            "wrong fixture: expected unavailable FileIdInfo, not a successful lookup or an identity mismatch"
+        );
+
+        let error = LibraryReview::for_documents(&reviewed)
+            .inspect()
+            .err()
+            .expect("the Queue preflight must refuse the unverifiable obstruction");
+        assert_eq!(
+            error.to_string(),
+            "repair the separate library's obstruction before publishing"
+        );
+        assert_eq!(output.path().read_dir().unwrap().count(), 0);
+        assert_eq!(
+            fs::read(library.path().join("obstruction")).unwrap(),
+            b"ordinary file"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_extraction_parent_reports_unix_guidance_without_staging() {
+        use adapter::{Failure, Job, Operation, OutputPolicy};
+
+        let home = directories::BaseDirs::new().unwrap();
+        let fixture = tempfile::tempdir_in(home.home_dir()).unwrap();
+        let library = fixture.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let docs = Documents {
+            native_root: Some(library.clone()),
+            root: Some(library),
+            ..Documents::default()
+        };
+        let fence = LibraryReview::for_documents(&docs).inspect().unwrap();
+        let source = fixture.path().join("test.age");
+        fs::write(&source, AGE).unwrap();
+        let parent = fixture.path().join("missing");
+        let failure = adapter::run_checked(
+            Job {
+                source,
+                destination: parent.join("extracted"),
+                operation: Operation::DecryptPassphrase("unused fixture".into()),
+            },
+            None,
+            OutputPolicy {
+                fence: &fence,
+                selection: None,
+            },
+            true,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure,
+            Failure::ArchiveDestinationIo(io::ErrorKind::NotFound)
+        );
+        assert!(
+            failure
+                .message()
+                .contains("existing private parent (mode 0700)")
+        );
+        assert!(!parent.exists());
+        assert_eq!(fixture.path().read_dir().unwrap().count(), 2);
     }
 
     #[cfg(target_os = "linux")]
