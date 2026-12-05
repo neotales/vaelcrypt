@@ -84,7 +84,9 @@ empty selected test harnesses fail. Backend checks validate ACL and filesystem
 capabilities beyond the runner's initial checks.
 
 Run `python3 eng/scripts/native-acceptance-test.py` to verify the launcher
-and checkpoint failure paths without native fixtures. The launcher and its
+and checkpoint failure paths without native fixtures. The document smoke
+requires the replacement to be the only queued document before checking that
+the old export confirmation disappeared. The launcher and its
 regression tests use standard-library Python to match the existing native
 Python/Bash smoke scripts; this exception does not add a new scripting runtime
 or third-party packages.

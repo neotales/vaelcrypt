@@ -120,14 +120,10 @@ from pathlib import Path
 import sys
 
 path = Path(sys.argv[1])
-try:
-    tree = json.loads(path.read_text(encoding="utf-8"))
-    elements = tree.get("elements") if isinstance(tree, dict) else None
-    root = tree.get("accessibility") if isinstance(tree, dict) else None
-    if not isinstance(elements, list) or not elements:
-        raise ValueError("expected nonempty Rune elements")
-    if not isinstance(root, dict) or not isinstance(root.get("children"), list) or not root["children"]:
-        raise ValueError("expected a populated accessibility root")
+limit = 4 * 1024 * 1024
+
+
+def accessibility_nodes(root):
     pending = [root]
     while pending:
         node = pending.pop()
@@ -136,20 +132,50 @@ try:
         children = node.get("children", [])
         if not isinstance(children, list):
             raise ValueError("accessibility children are not a list")
+        yield node
         pending.extend(children)
-except (OSError, ValueError) as error:
+
+
+try:
+    # Read only one bounded snapshot for both the Queue and confirmation checks.
+    with path.open("rb") as snapshot:
+        data = snapshot.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("snapshot exceeds 4 MiB")
+    tree = json.loads(data.decode("utf-8"))
+    elements = tree.get("elements") if isinstance(tree, dict) else None
+    root = tree.get("accessibility") if isinstance(tree, dict) else None
+    if not isinstance(elements, list) or not elements or not all(isinstance(e, dict) for e in elements):
+        raise ValueError("expected nonempty Rune elements")
+    if not isinstance(root, dict) or not isinstance(root.get("children"), list) or not root["children"]:
+        raise ValueError("expected a populated accessibility root")
+    nodes = list(accessibility_nodes(root))
+except (OSError, ValueError, RecursionError) as error:
     sys.exit(f"Invalid changed-review tree: {path}: {error}")
+
+# The replay drops the second file and removes entry-0. Assert the actual
+# Queue row and filename, not a matching string elsewhere in the window.
+queues = [node for node in nodes if node.get("key") == "queue-scroll" and node["role"] == "scroll-view"]
+rows = queues[0].get("children", []) if len(queues) == 1 else []
+if len(rows) != 1 or rows[0].get("key") != "entry-1" or rows[0]["role"] != "group":
+    sys.exit("Changed-review Queue must contain only the replacement row, not the original row.")
+row = list(accessibility_nodes(rows[0]))
+labels = [node.get("name") for node in row if node["role"] == "label"]
+if "other.vcrypt" not in labels or "input.vcrypt" in labels or any(
+    node.get("key") == "entry-0" or node.get("name") == "Remove input.vcrypt" for node in row
+):
+    sys.exit("Changed-review Queue must show other.vcrypt and no longer show input.vcrypt.")
+
+confirmation = "Confirm export for this document"
+if any(
+    node.get("key") == "export-confirm" or any(
+        isinstance(node.get(field), str) and confirmation in node[field]
+        for field in ("name", "label", "text")
+    )
+    for node in nodes + elements
+):
+    sys.exit("An earlier review survived a change of queued document.")
 PY
-if grep -F -- 'Confirm export for this document' "$changed_tree" >/dev/null; then
-    echo 'An earlier review survived a change of queued document.' >&2
-    exit 1
-else
-    status=$?
-    if [[ "$status" -ne 1 ]]; then
-        echo "Could not search changed-review tree (grep exited $status): $changed_tree" >&2
-        exit 1
-    fi
-fi
 for output in "$docs/input.vcrypt.age" "$docs/other.vcrypt.age"; do
     if [[ -e "$output" || -L "$output" ]]; then
         echo "Review invalidation failed to prevent premature export: ${output##*/}" >&2
