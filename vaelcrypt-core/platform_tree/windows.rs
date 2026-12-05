@@ -472,24 +472,36 @@ fn volume_guid(file: &File, require_root: bool) -> io::Result<[u16; VOLUME_ROOT_
         FILE_NAME_OPENED, GetFinalPathNameByHandleW, VOLUME_NAME_GUID,
     };
     const FLAGS: u32 = FILE_NAME_OPENED | VOLUME_NAME_GUID;
-    // SAFETY: a live handle; NULL with zero capacity requests the needed size.
-    let required = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), null_mut(), 0, FLAGS) };
-    if required == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if required as usize > 32_768 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut buffer = vec![0; required as usize];
-    // SAFETY: live handle and writable UTF-16 buffer of the advertised size.
-    let written = unsafe {
-        GetFinalPathNameByHandleW(file.as_raw_handle(), buffer.as_mut_ptr(), required, FLAGS)
+    let query = |buffer: &mut [u16]| -> io::Result<usize> {
+        // SAFETY: live handle and a real writable UTF-16 output buffer.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                FLAGS,
+            )
+        };
+        if written == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(written as usize)
+        }
     };
-    if written == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let len = written as usize;
-    if written >= required || len < VOLUME_ROOT_LEN || (require_root && len != VOLUME_ROOT_LEN) {
+    let mut short = [0; 260];
+    let mut len = query(&mut short)?;
+    let mut long;
+    let buffer: &[u16] = if len >= short.len() {
+        if len > 32_768 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        long = vec![0; len];
+        len = query(&mut long)?;
+        &long
+    } else {
+        &short
+    };
+    if len >= buffer.len() || len < VOLUME_ROOT_LEN || (require_root && len != VOLUME_ROOT_LEN) {
         return Err(io::ErrorKind::Unsupported.into());
     }
     // VOLUME_NAME_GUID is an OS volume identifier, not an NTFS serial
