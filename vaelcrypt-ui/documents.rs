@@ -3,7 +3,7 @@
 use crate::{
     adapter,
     filter::Filter,
-    model::{Mode, Page, State},
+    model::{DocumentAction, Mode, Page, State},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -28,6 +28,7 @@ const SCAN_LIMIT: usize = 16_384;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
+    Bound,
     Age,
     ArchiveHint,
     Zip,
@@ -38,6 +39,7 @@ impl Kind {
     /// Describes what the bounded probe found, not a guarantee of decryptability.
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Bound => ".vcrypt wrapper · public header unverified",
             Self::Age => "age marker · contents unknown",
             Self::ArchiveHint => "age marker · TAR filename hint",
             Self::Zip => "ZIP · first-entry encryption flag",
@@ -91,7 +93,7 @@ impl Stamp {
     }
 }
 
-/// Identifies an age document and its original root by native filesystem identity.
+/// Identifies a ciphertext and its original parent by native filesystem identity.
 #[derive(Clone)]
 pub(crate) struct DocumentSource {
     root: PathBuf,
@@ -99,11 +101,53 @@ pub(crate) struct DocumentSource {
     root_handle: Arc<Dir>,
     name: OsString,
     stamp: Stamp,
+    reviewed_file: Option<Arc<File>>,
+    library: bool,
 }
 
 impl DocumentSource {
+    /// Pin a standalone export source; refuse linked, special or ambiguous paths.
+    pub(crate) fn pin(path: &Path) -> io::Result<Self> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let root = open_inventory_root(parent)?;
+        Ok(Self {
+            root: parent.to_owned(),
+            root_object: inventory_identity(&root)?,
+            stamp: Stamp::of(&regular(&root, name)?.metadata()?)?,
+            root_handle: Arc::new(root),
+            name: name.to_owned(),
+            reviewed_file: None,
+            library: false,
+        })
+    }
+
+    /// Freeze an actual file object until the export worker finishes.
+    pub(crate) fn retain_for_export(mut self) -> io::Result<Self> {
+        let file = self.open_cap()?;
+        // Require usable native IDs now, not only after confirmation.
+        directory_identity(&self.root_handle)?;
+        held_file_identity(&file)?;
+        self.reviewed_file = Some(Arc::new(file));
+        Ok(self)
+    }
+
+    /// Whether this source was handed off by the Documents inventory.
+    pub(crate) fn is_library_source(&self) -> bool {
+        self.library
+    }
+
+    /// Whether a file object is still held for an approved export.
+    pub(crate) fn is_retained_export(&self) -> bool {
+        self.reviewed_file.is_some()
+    }
+
     /// Open the same regular document for the worker or refuse a stale or linked source.
     pub(crate) fn open(&self) -> io::Result<std::fs::File> {
+        Ok(self.open_cap()?.into_std())
+    }
+
+    fn open_cap(&self) -> io::Result<File> {
         let directory = open_inventory_root(&self.root)?;
         if inventory_identity(&directory)? != self.root_object {
             return Err(io::ErrorKind::InvalidData.into());
@@ -112,7 +156,13 @@ impl DocumentSource {
         if Stamp::of(&file.metadata()?)? != self.stamp {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(file.into_std())
+        if let Some(reviewed) = &self.reviewed_file
+            && (directory_identity(&self.root_handle)? != directory_identity(&directory)?
+                || held_file_identity(reviewed)? != held_file_identity(&file)?)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
     }
 
     /// Fast UI hint; the publisher checks the actual opened ancestry.
@@ -858,12 +908,25 @@ fn delivery_headers(dir: &Dir) -> io::Result<bool> {
 
 fn classify(dir: &Dir, name: &OsStr) -> io::Result<Option<(Kind, Stamp)>> {
     let name_lower = name.to_string_lossy().to_ascii_lowercase();
-    let mut file =
-        if name_lower.ends_with(".age") || name_lower.ends_with(".zip") || is_tar(&name_lower) {
-            regular(dir, name)?
-        } else {
-            return Ok(None);
-        };
+    let mut file = regular(dir, name)?;
+    let mut magic = [0; vaelcrypt_core::DOCUMENT_MAGIC.len()];
+    match file.read_exact(&mut magic) {
+        Ok(()) if &magic == vaelcrypt_core::DOCUMENT_MAGIC => {
+            file.rewind()?;
+            return match vaelcrypt_core::inspect_document_header(&mut file) {
+                Ok(_) => Ok(Some((Kind::Bound, Stamp::of(&file.metadata()?)?))),
+                Err(vaelcrypt_core::Error::Io(error)) => Err(error),
+                Err(_) => Ok(None),
+            };
+        }
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+        Err(error) => return Err(error),
+    }
+    if !name_lower.ends_with(".age") && !name_lower.ends_with(".zip") && !is_tar(&name_lower) {
+        return Ok(None);
+    }
+    file.rewind()?;
     let kind = if age_header(&mut file)? {
         if is_tar(name_lower.strip_suffix(".age").unwrap_or(&name_lower)) {
             Kind::ArchiveHint
@@ -1226,6 +1289,15 @@ impl State {
 
     /// Place one inspected age file into the existing queue without starting work.
     pub(crate) fn queue_document(&mut self, archive: bool, tx: &mut Tx) {
+        self.handoff_document(archive, false, tx);
+    }
+
+    /// Transfer one recognized wrapper to the keyless, explicitly selected Queue mode.
+    pub(crate) fn queue_bound_document(&mut self, tx: &mut Tx) {
+        self.handoff_document(false, true, tx);
+    }
+
+    fn handoff_document(&mut self, archive: bool, bound: bool, tx: &mut Tx) {
         let docs = &self.documents;
         let (Some(root), Some(inventory), Some(i)) = (&docs.root, &docs.inventory, docs.detail)
         else {
@@ -1239,10 +1311,20 @@ impl State {
         {
             return;
         }
-        let Some(row) = inventory.rows.get(i).filter(|row| row.kind.is_age()) else {
+        let Some(row) = inventory.rows.get(i).filter(|row| {
+            if bound {
+                row.kind == Kind::Bound
+            } else {
+                row.kind.is_age()
+            }
+        }) else {
             return;
         };
-        if !self.queue.is_empty() && (self.mode != Mode::Decrypt || self.archive != archive) {
+        if !self.queue.is_empty()
+            && (self.mode != Mode::Decrypt
+                || self.archive != archive
+                || (self.document_action != DocumentAction::Standard) != bound)
+        {
             self.documents.notice = Some(
                 "Queue uses a different operation. Keep it unchanged, or switch its mode yourself before adding this document.",
             );
@@ -1254,6 +1336,8 @@ impl State {
             root_handle: inventory.root_handle.clone(),
             name: row.name.clone(),
             stamp: row.stamp,
+            reviewed_file: None,
+            library: true,
         };
         let path = root.join(&row.name);
         if source.open().is_err() {
@@ -1262,6 +1346,12 @@ impl State {
             return;
         }
         self.set_mode(Mode::Decrypt);
+        if bound && self.document_action == DocumentAction::Standard {
+            self.select_document_action(DocumentAction::Inspect);
+        }
+        if !bound && self.document_action != DocumentAction::Standard {
+            self.select_document_action(DocumentAction::Standard);
+        }
         if self.archive != archive {
             self.toggle_archive(tx);
         }
@@ -1297,7 +1387,11 @@ impl State {
         }
         entry.document_source = Some(source);
         self.navigate(Page::Queue, tx);
-        self.queue_notice = Some("Documents handoff is pending only. Choose a plaintext output outside Documents before starting.".into());
+        self.queue_notice = Some(if bound {
+            "Documents handoff is pending only. Inspect the declared header, or explicitly choose recovery or export."
+        } else {
+            "Documents handoff is pending only. Choose a plaintext output outside Documents before starting."
+        }.into());
     }
 }
 
@@ -1313,6 +1407,38 @@ mod tests {
 
     const AGE: &[u8] = b"age-encryption.org/v1\nsynthetic marker-only fixture";
     const ZIP: &[u8] = b"PK\x03\x04\x33\x00\x01\x00\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+    #[test]
+    fn inventory_recognizes_renamed_bound_header_without_accessing_a_body() {
+        let fixture = fixture_root();
+        let header = b"vaelcrypt:\x01\x00\x21\x01\0\0\0\0\0\0\0\0\x0atext/plain";
+        fs::write(fixture.path().join("renamed"), header).unwrap();
+        let mut unsupported = *header;
+        unsupported[10] = 2;
+        fs::write(fixture.path().join("future.age"), unsupported).unwrap();
+        fs::write(fixture.path().join("not-a-wrapper.vcrypt"), b"ordinary").unwrap();
+        let inventory = inventory(fixture.path()).unwrap();
+        assert_eq!(inventory.rows.len(), 1);
+        assert_eq!(inventory.rows[0].name, "renamed");
+        assert!(inventory.rows[0].kind == Kind::Bound);
+        assert_eq!(inventory.skipped, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_export_source_refuses_a_replacement_at_the_same_path() {
+        let fixture = fixture_root();
+        let path = fixture.path().join("queued");
+        fs::write(&path, b"reviewed").unwrap();
+        let source = DocumentSource::pin(&path)
+            .unwrap()
+            .retain_for_export()
+            .unwrap();
+        assert!(source.open().is_ok());
+        fs::rename(&path, fixture.path().join("old")).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        assert!(source.open().is_err());
+    }
 
     #[test]
     fn inventory_checks_markers_and_only_the_two_expected_package_members() {

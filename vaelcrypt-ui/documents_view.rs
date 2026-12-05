@@ -61,7 +61,7 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
     };
     col().w_full().gap(10.0)
         .child(ink("Documents", TextStyle::new(25.0, 650.0), p.ink).role("heading"))
-        .child(ink("Candidates identified by format markers, not validated contents. Filenames, sizes, counts and timestamps remain visible; ZIP can also reveal archive metadata.", BODY, p.quiet).wrap())
+        .child(ink("Candidates identified by format markers, not validated contents. Filenames, sizes, counts and timestamps remain visible; .vcrypt also exposes declared MIME and encryption time, and ZIP can reveal archive metadata.", BODY, p.quiet).wrap())
         .child(ink(if VERIFIED_OUTPUT_AVAILABLE {
             format!("This is Queue’s default for new ciphertext. Browsing does not verify it for saving. Queue checks the folder when you start encryption. {LIBRARY_FILESYSTEM} Plaintext stays outside Documents.")
         } else {
@@ -98,11 +98,16 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                         .child(ink(item.kind.label(), BODY, p.ink).wrap())
                         .child(ink(if item.kind.is_age() {
                             "The marker identifies age, not what is inside. Choose decrypt for a file or extract for a TAR + Zstandard archive. No work starts until you confirm in Queue."
+                        } else if item.kind == Kind::Bound {
+                            "A readable public header does not verify the encrypted body or prove one exists. Queue this document to inspect its unverified claims."
                         } else if item.kind == Kind::Delivery {
                             "Looks like a recipient ZIP export (archive.zip and password.age). The pairing and integrity have not been verified. Rune does not extract ZIP files."
                         } else {
                             "An encryption flag was found in the first ZIP entry. Other entries have not been inspected. Rune does not extract ZIP files."
                         }, BODY, p.quiet).wrap())
+                        .children((item.kind == Kind::Bound).then(|| button(
+                            p, "document-queue-bound", "Queue .vcrypt for inspection…", false,
+                            ready && Pattern::parse(&docs.search.text).is_ok(), State::queue_bound_document)))
                         .children(item.kind.is_age().then(|| {
                             let valid = ready && Pattern::parse(&docs.search.text).is_ok();
                             row().w_full().flex_wrap().gap(8.0)

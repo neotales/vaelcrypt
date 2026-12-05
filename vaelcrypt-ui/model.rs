@@ -1,6 +1,9 @@
 //! Queue and worker dispatch. All feedback crosses to Rune as safe text or byte counts.
 
-use crate::adapter::{self, Job, Operation, Progress};
+use crate::{
+    adapter::{self, FileFormat, Job, Operation, Progress},
+    documents::{DocumentSource, OutputSelection},
+};
 use rune::{AppHandle, CloseResponse, FileDialogOptions, TextEdit, Tx};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,13 +15,33 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use vaelcrypt_core::{Error, Recipient, SenderSettings};
+use vaelcrypt_core::{DeclaredDocumentHeader, Error, Recipient, SenderSettings};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Mode {
     #[default]
     Encrypt,
     Decrypt,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DocumentAction {
+    #[default]
+    Standard,
+    Seal,
+    Inspect,
+    Recover,
+    ExportAge,
+}
+
+pub(crate) struct ExportReview {
+    pub(crate) id: u64,
+    entry: u64,
+    pub(crate) path: PathBuf,
+    pub(crate) destination: PathBuf,
+    pub(crate) keys: Vec<Recipient>,
+    source: DocumentSource,
+    output: OutputSelection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -108,7 +131,7 @@ pub(crate) struct Entry {
     pub(crate) id: u64,
     pub(crate) source: PathBuf,
     pub(crate) result: Option<Result<adapter::Completion, adapter::Failure>>,
-    destination_overrides: [Option<crate::documents::OutputSelection>; 3],
+    destination_overrides: [Option<OutputSelection>; 6],
     pub(crate) saved_to: Option<PathBuf>,
     pub(crate) document_source: Option<crate::documents::DocumentSource>,
 }
@@ -118,11 +141,17 @@ pub(crate) struct State {
     pub(crate) mode: Mode,
     pub(crate) archive: bool,
     pub(crate) zip_export: bool,
+    pub(crate) document_action: DocumentAction,
+    pub(crate) document_mime: TextEdit,
+    pub(crate) document_preview: Option<(u64, Result<DeclaredDocumentHeader, &'static str>)>,
+    pub(crate) export_recipients: TextEdit,
+    pub(crate) export_review: Option<ExportReview>,
+    pub(crate) next_export_review: u64,
     pub(crate) archive_outputs: [Option<crate::documents::OutputSelection>; 2],
     pub(crate) cleanup_parents: Vec<PathBuf>,
     pub(crate) credential: Credential,
     pub(crate) queue: Vec<Entry>,
-    pub(crate) output_dirs: [Option<crate::documents::OutputSelection>; 2],
+    pub(crate) output_dirs: [Option<OutputSelection>; 3],
     pub(crate) other_format: (bool, bool),
     pub(crate) documents: crate::documents::Documents,
     pub(crate) identity: Option<PathBuf>,
@@ -155,6 +184,12 @@ impl Default for State {
             mode: Mode::default(),
             archive: false,
             zip_export: false,
+            document_action: DocumentAction::Standard,
+            document_mime: TextEdit::new("application/octet-stream"),
+            document_preview: None,
+            export_recipients: TextEdit::new(""),
+            export_review: None,
+            next_export_review: 0,
             archive_outputs: Default::default(),
             cleanup_parents: Vec::new(),
             credential: Credential::default(),
@@ -188,11 +223,234 @@ impl Default for State {
 }
 
 impl State {
+    /// Whether the selected operation publishes only ciphertext.
+    pub(crate) fn saves_ciphertext(&self) -> bool {
+        self.mode == Mode::Encrypt || self.document_action == DocumentAction::ExportAge
+    }
+
+    /// Central capability and queue-size gate for the primary action.
+    pub(crate) fn can_start(&self) -> bool {
+        self.editable()
+            && adapter::VERIFIED_OUTPUT_AVAILABLE
+            && self.pending() > 0
+            && match self.document_action {
+                DocumentAction::Inspect => false,
+                DocumentAction::ExportAge => self.pending() == 1,
+                _ if self.mode == Mode::Encrypt => true,
+                _ if self.archive => adapter::ARCHIVE_OUTPUT_AVAILABLE,
+                _ => adapter::PRIVATE_OUTPUT_AVAILABLE,
+            }
+    }
+
+    /// Select an explicit framing or document action without opening the worker.
+    pub(crate) fn select_document_action(&mut self, action: DocumentAction) {
+        if !self.editable() || self.document_action == action {
+            return;
+        }
+        let allowed = match action {
+            DocumentAction::Standard => true,
+            DocumentAction::Seal => {
+                self.mode == Mode::Encrypt && adapter::VERIFIED_OUTPUT_AVAILABLE
+            }
+            DocumentAction::Inspect => self.mode == Mode::Decrypt,
+            DocumentAction::Recover => {
+                self.mode == Mode::Decrypt && adapter::PRIVATE_OUTPUT_AVAILABLE
+            }
+            DocumentAction::ExportAge => {
+                self.mode == Mode::Decrypt && adapter::VERIFIED_OUTPUT_AVAILABLE
+            }
+        };
+        if allowed {
+            self.document_action = action;
+            self.archive = false;
+            self.zip_export = false;
+            let preview = self.document_preview.take();
+            self.reset_operation();
+            if matches!(
+                action,
+                DocumentAction::Inspect | DocumentAction::Recover | DocumentAction::ExportAge
+            ) {
+                self.document_preview = preview;
+            }
+        }
+    }
+
+    /// Read only the bounded public header from the selected regular file.
+    pub(crate) fn inspect_queued_document(&mut self, id: u64) {
+        if !self.editable()
+            || !matches!(
+                self.document_action,
+                DocumentAction::Inspect | DocumentAction::Recover | DocumentAction::ExportAge
+            )
+        {
+            return;
+        }
+        let Some(entry) = self.queue.iter().find(|entry| entry.id == id) else {
+            return;
+        };
+        let result = entry.document_source.clone().map_or_else(|| DocumentSource::pin(&entry.source), Ok)
+            .and_then(|source| source.open())
+            .map_err(|_| "The selected document changed or could not be opened.")
+            .and_then(|file| vaelcrypt_core::inspect_document_header(file)
+                .map_err(|_| "No supported .vcrypt header could be read. No document bytes were recovered."));
+        self.document_preview = Some((id, result));
+    }
+
+    /// Invalidate the pending proposal before Rune applies an edit.
+    pub(crate) fn edit_export_recipients(&mut self) -> &mut TextEdit {
+        self.export_review = None;
+        &mut self.export_recipients
+    }
+
+    /// Discard unconsumed review state and fresh recipient input.
+    pub(crate) fn clear_export_review(&mut self) {
+        self.export_review = None;
+        self.export_recipients.clear();
+    }
+
+    fn document_destination(&self, source: &Path, folder: Option<&Path>) -> PathBuf {
+        let filename = source.file_name().unwrap_or_else(|| OsStr::new("document"));
+        let mut name = filename.to_owned();
+        match self.document_action {
+            DocumentAction::Seal => name.push(".vcrypt"),
+            DocumentAction::ExportAge => name.push(".age"),
+            DocumentAction::Recover => {
+                if source.extension() == Some(OsStr::new("vcrypt"))
+                    && let Some(stem) = source
+                        .file_stem()
+                        .filter(|stem| *stem != "." && *stem != "..")
+                {
+                    name = stem.to_owned();
+                } else {
+                    name.push(".recovered");
+                }
+            }
+            _ => unreachable!("a document output action is selected"),
+        }
+        if self.saves_ciphertext() && folder.is_none() {
+            // UI placeholder only: dispatch refuses a missing library. Never
+            // imply that a missing default sends ciphertext beside the input.
+            return PathBuf::from(name);
+        }
+        folder
+            .or_else(|| source.parent())
+            .unwrap_or_else(|| Path::new("."))
+            .join(name)
+    }
+
+    fn export_keys(&self) -> Result<Vec<Recipient>, &'static str> {
+        let keys = self.export_recipients.text.lines().map(str::trim)
+            .filter(|line| !line.is_empty()).take(129)
+            .map(str::parse::<Recipient>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Enter an age X25519, SSH Ed25519 or SSH RSA ≥ 2048-bit output public key on each line.")?;
+        if !(1..=128).contains(&keys.len()) {
+            return Err("Enter 1–128 fresh output public keys for this document.");
+        }
+        let mut unique = BTreeSet::new();
+        Ok(keys
+            .into_iter()
+            .filter(|key| unique.insert(key.as_str().to_owned()))
+            .collect())
+    }
+
+    fn export_entry(&self) -> Option<&Entry> {
+        (self.document_action == DocumentAction::ExportAge && self.pending() == 1)
+            .then(|| self.queue.iter().find(|entry| entry.saved_to.is_none()))
+            .flatten()
+    }
+
+    fn review_export(&mut self) {
+        if !self.can_start() {
+            return;
+        }
+        self.export_review = None;
+        let Some(entry) = self.export_entry() else {
+            return;
+        };
+        let keys = match self.export_keys() {
+            Ok(keys) => keys,
+            Err(message) => {
+                self.phase = Phase::Error(message);
+                return;
+            }
+        };
+        let path = entry.source.clone();
+        let id = entry.id;
+        let destination = self.destination(entry);
+        let source = entry
+            .document_source
+            .clone()
+            .map_or_else(|| DocumentSource::pin(&path), Ok)
+            .and_then(DocumentSource::retain_for_export);
+        let Ok(source) = source else {
+            self.phase = Phase::Error(adapter::Failure::DocumentSource.message());
+            return;
+        };
+        let output = self
+            .explicit_entry(entry)
+            .or(self.explicit_folder())
+            .cloned()
+            .unwrap_or_else(|| OutputSelection::record(destination.clone(), false));
+        if !output.is_pinned() {
+            self.phase = Phase::Error(OUTPUT_PARENT_REQUIRED);
+            return;
+        }
+        let Some(review_id) = self.next_export_review.checked_add(1) else {
+            self.phase = Phase::Error("Can’t start another review. Restart Rune.");
+            return;
+        };
+        self.next_export_review = review_id;
+        self.export_review = Some(ExportReview {
+            id: review_id,
+            entry: id,
+            path,
+            destination,
+            keys,
+            source,
+            output,
+        });
+        self.phase = Phase::Idle;
+    }
+
+    /// Consume one fresh approval; an obsolete callback cannot consume another review.
+    pub(crate) fn confirm_export(&mut self, id: u64) {
+        if !self.can_start()
+            || self
+                .export_review
+                .as_ref()
+                .is_none_or(|review| review.id != id)
+        {
+            return;
+        }
+        let review = self.export_review.take().expect("checked review");
+        let same_keys = self.export_keys().is_ok_and(|keys| {
+            keys.iter()
+                .map(Recipient::as_str)
+                .eq(review.keys.iter().map(Recipient::as_str))
+        });
+        self.clear_export_review();
+        if !same_keys
+            || !self.export_entry().is_some_and(|entry| {
+                entry.id == review.entry
+                    && entry.source == review.path
+                    && self.destination(entry) == review.destination
+            })
+        {
+            self.phase = Phase::Error("The export changed. Enter fresh keys and review it again.");
+            return;
+        }
+        self.dispatch(Some(review));
+    }
+
     /// Switch areas without changing queue membership, outputs or approval.
     pub(crate) fn navigate(&mut self, page: Page, tx: &mut Tx) {
         use crate::keybook::Tab;
         if !self.editable() {
             return;
+        }
+        if page != self.page {
+            self.clear_export_review();
         }
         if self.page == Page::Groups {
             self.suspend_group_picker();
@@ -292,6 +550,7 @@ impl State {
     pub(crate) fn set_mode(&mut self, mode: Mode) {
         if self.editable() && self.mode != mode {
             self.mode = mode;
+            self.document_action = DocumentAction::Standard;
             (self.archive, self.zip_export) =
                 std::mem::replace(&mut self.other_format, (self.archive, self.zip_export));
             if self.zip_export {
@@ -304,6 +563,7 @@ impl State {
     /// Switch formats without starting work or silently dropping queue entries.
     pub(crate) fn toggle_archive(&mut self, _: &mut Tx) {
         if self.editable() {
+            self.document_action = DocumentAction::Standard;
             self.archive = !self.archive;
             self.zip_export = false;
             self.reset_operation();
@@ -313,6 +573,7 @@ impl State {
     /// Opt into recipient-only ZIP creation, never ZIP extraction.
     pub(crate) fn toggle_zip_export(&mut self, _: &mut Tx) {
         if adapter::ARCHIVE_OUTPUT_AVAILABLE && self.editable() && self.mode == Mode::Encrypt {
+            self.document_action = DocumentAction::Standard;
             self.zip_export = !self.zip_export;
             self.archive = false;
             if self.zip_export {
@@ -332,6 +593,7 @@ impl State {
 
     fn reset_operation(&mut self) {
         self.queue_notice = None;
+        self.document_preview = None;
         for entry in &mut self.queue {
             entry.result = None;
             entry.saved_to = None;
@@ -347,6 +609,7 @@ impl State {
     }
 
     fn reset_credential(&mut self) {
+        self.clear_export_review();
         self.primary.clear();
         self.confirmation.clear();
         self.keybook.selected.clear();
@@ -428,6 +691,7 @@ impl State {
 
     /// Add only new paths. No queue editing action calls the worker.
     pub(crate) fn add_sources(&mut self, paths: &[PathBuf]) {
+        self.clear_export_review();
         let mut added = 0;
         let mut duplicate = 0;
         let mut invalid = 0;
@@ -475,6 +739,14 @@ impl State {
 
     pub(crate) fn remove(&mut self, id: u64) {
         if self.editable() {
+            self.clear_export_review();
+            if self
+                .document_preview
+                .as_ref()
+                .is_some_and(|(entry, _)| *entry == id)
+            {
+                self.document_preview = None;
+            }
             self.queue.retain(|entry| entry.id != id);
             self.queue_notice = None;
             self.summarize_queue();
@@ -484,6 +756,7 @@ impl State {
     pub(crate) fn clear_queue(&mut self, _: &mut Tx) {
         if self.editable() {
             self.queue.clear();
+            self.document_preview = None;
             self.queue_notice = None;
             self.archive_outputs = Default::default();
             self.reset_credential();
@@ -531,6 +804,7 @@ impl State {
         if !self.editable() {
             return;
         }
+        self.clear_export_review();
         self.dialog = true;
         tx.open_file(
             dialog("Choose age or OpenSSH identity file"),
@@ -550,9 +824,10 @@ impl State {
     }
 
     pub(crate) fn pick_output_dir(&mut self, tx: &mut Tx) {
-        if !self.editable() {
+        if !self.editable() || self.document_action == DocumentAction::Inspect {
             return;
         }
+        self.clear_export_review();
         self.dialog = true;
         tx.open_folder(dialog("Choose output folder"), |s: &mut Self, result, _| {
             s.dialog = false;
@@ -570,6 +845,7 @@ impl State {
 
     pub(crate) fn reset_output_dir(&mut self, _: &mut Tx) {
         if self.editable() {
+            self.clear_export_review();
             self.output_dirs[self.mode_slot()] = None;
             if self.packing() {
                 self.archive_outputs[usize::from(self.zip_export)] = None;
@@ -579,11 +855,21 @@ impl State {
     }
 
     fn mode_slot(&self) -> usize {
-        usize::from(self.mode == Mode::Decrypt)
+        if self.document_action == DocumentAction::ExportAge {
+            2
+        } else {
+            usize::from(self.mode == Mode::Decrypt)
+        }
     }
 
     fn entry_slot(&self) -> usize {
-        if self.mode == Mode::Decrypt && self.archive {
+        if self.document_action == DocumentAction::Seal {
+            3
+        } else if self.document_action == DocumentAction::Recover {
+            4
+        } else if self.document_action == DocumentAction::ExportAge {
+            5
+        } else if self.mode == Mode::Decrypt && self.archive {
             2
         } else {
             self.mode_slot()
@@ -620,7 +906,15 @@ impl State {
                 if self.packing() {
                     self.archive_destination()
                 } else {
-                    output_path(&entry.source, self.output_folder(), self.mode, self.archive)
+                    let folder = self.output_folder();
+                    match self.document_action {
+                        DocumentAction::Seal
+                        | DocumentAction::Recover
+                        | DocumentAction::ExportAge => {
+                            self.document_destination(&entry.source, folder)
+                        }
+                        _ => output_path(&entry.source, folder, self.mode, self.archive),
+                    }
                 }
             })
     }
@@ -630,7 +924,7 @@ impl State {
         self.explicit_folder()
             .map(|selection| selection.path.as_path())
             .or_else(|| {
-                if self.mode == Mode::Encrypt {
+                if self.saves_ciphertext() {
                     self.documents.root.as_deref()
                 } else {
                     None
@@ -638,9 +932,9 @@ impl State {
             })
     }
 
-    /// Pending jobs needing an output selection use the active library for encryption only.
+    /// Pending ciphertext jobs needing an output selection use the active library.
     pub(crate) fn defaults_to_library(&self) -> bool {
-        self.mode == Mode::Encrypt
+        self.saves_ciphertext()
             && self.explicit_folder().is_none()
             && if self.packing() {
                 self.explicit_archive().is_none()
@@ -710,7 +1004,7 @@ impl State {
 
     /// Choose an exact no-overwrite output path for one pending entry.
     pub(crate) fn pick_entry_output(&mut self, id: u64, tx: &mut Tx) {
-        if !self.editable() || self.packing() {
+        if !self.editable() || self.packing() || self.document_action == DocumentAction::Inspect {
             return;
         }
         let Some(entry) = self
@@ -722,6 +1016,7 @@ impl State {
         };
         let proposed = self.destination(entry);
         let name = picker_name(&proposed);
+        self.clear_export_review();
         self.dialog = true;
         tx.save_file(FileDialogOptions {
             file_name: name,
@@ -757,14 +1052,16 @@ impl State {
     }
 
     pub(crate) fn start(&mut self, _: &mut Tx) {
-        if !self.editable()
-            || self.pending() == 0
-            || (self.mode == Mode::Decrypt
-                && if self.archive {
-                    !adapter::ARCHIVE_OUTPUT_AVAILABLE
-                } else {
-                    !adapter::PRIVATE_OUTPUT_AVAILABLE
-                })
+        if self.document_action == DocumentAction::ExportAge {
+            self.review_export();
+        } else {
+            self.dispatch(None);
+        }
+    }
+
+    fn dispatch(&mut self, export: Option<ExportReview>) {
+        if !self.can_start()
+            || (self.document_action == DocumentAction::ExportAge) != export.is_some()
         {
             return;
         }
@@ -807,7 +1104,7 @@ impl State {
             );
             return;
         }
-        if self.mode == Mode::Decrypt
+        if !self.saves_ciphertext()
             && self.queue.iter().any(|entry| {
                 if entry.saved_to.is_some() {
                     return false;
@@ -825,18 +1122,18 @@ impl State {
             );
             return;
         }
-        let Some(operation) = self.prepare_operation() else {
-            return;
-        };
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
         if !adapter::VERIFIED_OUTPUT_AVAILABLE {
             self.phase = Phase::Error(
                 "Verified desktop output is unavailable on this platform; no files were processed.",
             );
             return;
         }
+        let Some(operation) = self.prepare_operation() else {
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
         let review = crate::documents::LibraryReview::for_documents(&self.documents);
         let implicit = self
             .defaults_to_library()
@@ -847,7 +1144,15 @@ impl State {
         self.over = false;
         let packing = self.packing();
         let zip_export = self.zip_export;
-        let unpacking = self.archive && !packing;
+        let format = match self.document_action {
+            DocumentAction::Seal => FileFormat::Seal(self.document_mime.text.to_string()),
+            DocumentAction::Recover => FileFormat::Recover,
+            DocumentAction::ExportAge => {
+                FileFormat::ExportAge(export.as_ref().expect("reviewed export").keys.clone())
+            }
+            _ if self.archive && !packing => FileFormat::Archive,
+            _ => FileFormat::Standard,
+        };
         let pending = self
             .queue
             .iter()
@@ -869,8 +1174,14 @@ impl State {
                         vec![i],
                         vec![e.source.clone()],
                         self.destination(e),
-                        e.document_source.clone(),
-                        self.explicit_entry(e).or(self.explicit_folder()).cloned(),
+                        export
+                            .as_ref()
+                            .map(|review| review.source.clone())
+                            .or_else(|| e.document_source.clone()),
+                        export
+                            .as_ref()
+                            .map(|review| review.output.clone())
+                            .or_else(|| self.explicit_entry(e).or(self.explicit_folder()).cloned()),
                     )
                 })
                 .collect()
@@ -915,7 +1226,8 @@ impl State {
                     let mut last = None;
                     let notify = |progress| {
                         let now = Instant::now();
-                        if matches!(progress, Progress::Streaming { read, total } if read < total)
+                        if (matches!(progress, Progress::Streaming { read, total } if read < total)
+                            || matches!(progress, Progress::DocumentBytes(_)))
                             && last.is_some_and(|then| {
                                 now.duration_since(then) < Duration::from_millis(80)
                             })
@@ -957,11 +1269,11 @@ impl State {
                                 Operation::DecryptPassphrase(_) | Operation::DecryptIdentity { .. }
                             )
                         });
-                        adapter::run_checked(
+                        adapter::run_checked_format(
                             job,
                             document.as_ref(),
                             policy,
-                            unpacking,
+                            format.clone(),
                             notify,
                         )
                     };

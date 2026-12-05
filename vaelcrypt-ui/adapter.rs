@@ -55,11 +55,23 @@ pub(crate) struct Job {
     pub(crate) operation: Operation,
 }
 
+/// The explicitly selected framing for one file, independent of its extension.
+#[derive(Clone)]
+pub(crate) enum FileFormat {
+    Standard,
+    Archive,
+    Seal(String),
+    Recover,
+    ExportAge(Vec<Recipient>),
+}
+
 /// Progress measures source bytes (encoded bytes on decryption).
 #[derive(Clone, Copy)]
 pub(crate) enum Progress {
     Preparing,
     Streaming { read: u64, total: u64 },
+    DocumentBytes(u64),
+    DocumentFinalizing(u64),
     Saving,
 }
 
@@ -84,6 +96,10 @@ impl From<Publication> for Completion {
 pub(crate) enum Failure {
     Source,
     DocumentSource,
+    DocumentHeader,
+    DocumentBinding,
+    DocumentMediaType,
+    DocumentClock,
     DocumentsDestination,
     ReviewedOutputChanged,
     VerifiedOutputUnsupported,
@@ -125,8 +141,14 @@ impl Failure {
         match self {
             Self::Source => "Couldn’t open the source as a regular file.",
             Self::DocumentSource => {
-                "The Documents source changed. Remove it from Queue, then refresh Documents and select it again."
+                "The reviewed source changed or is unreadable. Remove it and select it again; refresh Documents if it came from the library."
             }
+            Self::DocumentHeader => "Not a supported .vcrypt document header or binary payload.",
+            Self::DocumentBinding => {
+                "The public header is not bound to the encrypted document. Nothing was saved."
+            }
+            Self::DocumentMediaType => "Use a lowercase MIME type/subtype with no parameters.",
+            Self::DocumentClock => "The system time cannot be recorded in a .vcrypt document.",
             Self::DocumentsDestination => {
                 "The output or Documents boundary could not be verified. Check the library location; decrypted files and private keys must be saved outside it."
             }
@@ -320,7 +342,7 @@ impl OutputPolicy<'_> {
     any(target_os = "linux", feature = "experimental-private-output")
 ))]
 pub(crate) fn run(job: Job, mut notify: impl FnMut(Progress)) -> Result<Completion, Failure> {
-    run_file(job, None, None, false, &mut notify)
+    run_file(job, None, None, FileFormat::Standard, &mut notify)
 }
 
 /// Unlocks and extracts one archive via the core, not through a plaintext file or pipe.
@@ -329,10 +351,20 @@ pub(crate) fn unpack(job: Job, mut notify: impl FnMut(Progress)) -> Result<Compl
     if !cfg!(feature = "experimental-archive-output") {
         return Err(Failure::ArchiveUnsupported);
     }
-    run_file(job, None, None, true, &mut notify)
+    run_file(job, None, None, FileFormat::Archive, &mut notify)
 }
 
 /// Run a desktop file job with the protected library checked by the publisher.
+#[cfg(all(
+    test,
+    any(
+        target_os = "linux",
+        all(
+            feature = "experimental-library-output",
+            any(target_os = "macos", windows)
+        )
+    )
+))]
 pub(crate) fn run_checked(
     job: Job,
     source: Option<&crate::documents::DocumentSource>,
@@ -340,21 +372,53 @@ pub(crate) fn run_checked(
     unpack: bool,
     notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
+    run_checked_format(
+        job,
+        source,
+        policy,
+        if unpack {
+            FileFormat::Archive
+        } else {
+            FileFormat::Standard
+        },
+        notify,
+    )
+}
+
+/// Run the selected format through the retained desktop publication boundary.
+pub(crate) fn run_checked_format(
+    job: Job,
+    source: Option<&crate::documents::DocumentSource>,
+    policy: OutputPolicy<'_>,
+    format: FileFormat,
+    notify: impl FnMut(Progress),
+) -> Result<Completion, Failure> {
     if !VERIFIED_OUTPUT_AVAILABLE {
         return Err(Failure::VerifiedOutputUnsupported);
     }
-    if unpack && !ARCHIVE_OUTPUT_AVAILABLE {
+    if matches!(format, FileFormat::ExportAge(_)) {
+        if !source.is_some_and(crate::documents::DocumentSource::is_retained_export) {
+            return Err(Failure::DocumentSource);
+        }
+        if !policy
+            .selection
+            .is_some_and(crate::documents::OutputSelection::is_pinned)
+        {
+            return Err(Failure::ReviewedOutputChanged);
+        }
+    }
+    if matches!(format, FileFormat::Archive) && !ARCHIVE_OUTPUT_AVAILABLE {
         return Err(Failure::ArchiveUnsupported);
     }
     if matches!(
         &job.operation,
         Operation::DecryptPassphrase(_) | Operation::DecryptIdentity { .. }
-    ) && !unpack
+    ) && matches!(format, FileFormat::Standard | FileFormat::Recover)
         && !PRIVATE_OUTPUT_AVAILABLE
     {
         return Err(Failure::PrivateOutputUnsupported);
     }
-    run_file(job, source, Some(policy), unpack, notify)
+    run_file(job, source, Some(policy), format, notify)
 }
 
 /// Seals pending files and folders together, atomically publishing one ciphertext.
@@ -499,17 +563,47 @@ fn seal_checked(
     }
 }
 
+fn seal_file(
+    input: &mut Counted<'_, impl FnMut(Progress)>,
+    destination: &Path,
+    policy: Option<OutputPolicy<'_>>,
+    format: &FileFormat,
+    mode: Encryption<'_>,
+) -> core::Result<Completion> {
+    seal_checked(destination, policy, |output| {
+        match format {
+            FileFormat::Seal(mime) => core::seal_document(&mut *input, output, mime, mode, None)?,
+            FileFormat::Standard => core::encrypt(&mut *input, output, mode, false)?,
+            _ => unreachable!("invalid file seal format"),
+        }
+        (input.notify)(Progress::Saving);
+        Ok(())
+    })
+}
+
+fn document_progress(mut notify: impl FnMut(Progress)) -> impl FnMut(core::ProgressEvent) {
+    let mut bytes = 0;
+    move |event| match event {
+        core::ProgressEvent::Bytes(read) => {
+            bytes = read;
+            notify(Progress::DocumentBytes(read));
+        }
+        core::ProgressEvent::Finalizing => notify(Progress::DocumentFinalizing(bytes)),
+        _ => {}
+    }
+}
+
 fn run_file(
     job: Job,
     document: Option<&crate::documents::DocumentSource>,
     policy: Option<OutputPolicy<'_>>,
-    unpack: bool,
+    format: FileFormat,
     mut notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
-    if unpack && !core::ARCHIVE_OUTPUT_AVAILABLE {
+    if matches!(format, FileFormat::Archive) && !core::ARCHIVE_OUTPUT_AVAILABLE {
         return Err(Failure::ArchiveUnsupported);
     }
-    if !unpack
+    if matches!(format, FileFormat::Standard | FileFormat::Recover)
         && !core::PRIVATE_FILE_OUTPUT_AVAILABLE
         && matches!(
             &job.operation,
@@ -532,35 +626,25 @@ fn run_file(
         notify: &mut notify,
     };
     let identities;
-    let encrypting = matches!(
+    let ciphertext = matches!(
         job.operation,
         Operation::EncryptPassphrase(_) | Operation::EncryptRecipients(_)
-    );
+    ) || matches!(format, FileFormat::ExportAge(_));
     let result = match job.operation {
-        Operation::EncryptPassphrase(passphrase) => {
-            seal_checked(&job.destination, policy, |output| {
-                core::encrypt(
-                    &mut input,
-                    output,
-                    Encryption::Passphrase(passphrase),
-                    false,
-                )?;
-                (input.notify)(Progress::Saving);
-                Ok(())
-            })
-        }
-        Operation::EncryptRecipients(recipients) => {
-            seal_checked(&job.destination, policy, |output| {
-                core::encrypt(
-                    &mut input,
-                    output,
-                    Encryption::Recipients(&recipients),
-                    false,
-                )?;
-                (input.notify)(Progress::Saving);
-                Ok(())
-            })
-        }
+        Operation::EncryptPassphrase(passphrase) => seal_file(
+            &mut input,
+            &job.destination,
+            policy,
+            &format,
+            Encryption::Passphrase(passphrase),
+        ),
+        Operation::EncryptRecipients(recipients) => seal_file(
+            &mut input,
+            &job.destination,
+            policy,
+            &format,
+            Encryption::Recipients(&recipients),
+        ),
         operation => {
             let mode = match operation {
                 Operation::DecryptPassphrase(passphrase) => Credentials::Passphrase(passphrase),
@@ -577,7 +661,12 @@ fn run_file(
             };
             let check = |ancestry: &[File]| {
                 if let Some(policy) = policy {
-                    return policy.check(ancestry, document, &job.destination, false);
+                    return policy.check(
+                        ancestry,
+                        document.filter(|source| source.is_library_source()),
+                        &job.destination,
+                        false,
+                    );
                 }
                 if cfg!(test) {
                     Ok(())
@@ -585,16 +674,37 @@ fn run_file(
                     Err(Error::LibraryOutputBoundary)
                 }
             };
-            if unpack {
-                core::extract_checked_archive(&mut input, &job.destination, mode, None, &check)
-                    .map(Completion::from)
-            } else {
-                core::write_checked_private_file(&job.destination, &check, |output| {
-                    core::decrypt(&mut input, output, mode)?;
-                    (input.notify)(Progress::Saving);
-                    Ok(())
-                })
-                .map(|()| Completion::Saved)
+            match &format {
+                FileFormat::Archive => {
+                    core::extract_checked_archive(&mut input, &job.destination, mode, None, &check)
+                        .map(Completion::from)
+                }
+                FileFormat::Recover => core::recover_checked_document_file(
+                    input.inner,
+                    &job.destination,
+                    mode,
+                    Some(&mut document_progress(input.notify)),
+                    &check,
+                )
+                .map(|()| Completion::Saved),
+                FileFormat::ExportAge(keys) => seal_checked(&job.destination, policy, |output| {
+                    core::export_standard_age(
+                        input.inner,
+                        output,
+                        mode,
+                        Encryption::Recipients(keys),
+                        Some(&mut document_progress(input.notify)),
+                    )
+                }),
+                FileFormat::Standard => {
+                    core::write_checked_private_file(&job.destination, &check, |output| {
+                        core::decrypt(&mut input, output, mode)?;
+                        (input.notify)(Progress::Saving);
+                        Ok(())
+                    })
+                    .map(|()| Completion::Saved)
+                }
+                FileFormat::Seal(_) => unreachable!("seal requires encryption credentials"),
             }
         }
     };
@@ -610,7 +720,13 @@ fn run_file(
             Failure::Stream
         }
         Error::Encrypt(_) => Failure::Stream,
-        other if encrypting => ciphertext_error(other),
+        Error::DocumentHeader | Error::DocumentUnsupported | Error::DocumentAge => {
+            Failure::DocumentHeader
+        }
+        Error::DocumentBinding => Failure::DocumentBinding,
+        Error::DocumentMediaType => Failure::DocumentMediaType,
+        Error::DocumentClock => Failure::DocumentClock,
+        other if ciphertext => ciphertext_error(other),
         other => output_error(other),
     })
 }

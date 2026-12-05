@@ -3,7 +3,7 @@
 use crate::{
     adapter::{self, Completion, Progress},
     appearance::Palette,
-    model::{Credential, Mode, Page, Phase, SenderStatus, State, display_name},
+    model::{Credential, DocumentAction, Mode, Page, Phase, SenderStatus, State, display_name},
 };
 use rune::{
     Color, Cursor, Cx, El, GrowthSpec, Key, ScrollSpec, TextEdit, Tx, col, el, row, text,
@@ -25,7 +25,13 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
     let p = &s.appearance.palette;
     let enabled = s.editable();
     let is_encrypt = s.mode == Mode::Encrypt;
-    let action = if s.zip_export {
+    let action = if s.document_action == DocumentAction::Seal {
+        "Seal .vcrypt queue"
+    } else if s.document_action == DocumentAction::Recover {
+        "Recover original"
+    } else if s.document_action == DocumentAction::ExportAge {
+        "Review export keys…"
+    } else if s.zip_export {
         "Create encrypted ZIP"
     } else {
         match (is_encrypt, s.archive) {
@@ -62,7 +68,16 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                             ink("Vaelcrypt", TextStyle::new(27.0, 650.0), p.ink).key("app-title"),
                         )
                         .children((s.page == Page::Queue && !s.keybook.open).then(|| {
-                            ink("LOCAL FILE ENCRYPTION  /  AGE FORMAT", MICRO, p.quiet).truncate()
+                            ink(
+                                if s.document_action == DocumentAction::Standard {
+                                    "LOCAL FILE ENCRYPTION  /  AGE FORMAT"
+                                } else {
+                                    "LOCAL FILE ENCRYPTION  /  PUBLIC DOCUMENT"
+                                },
+                                MICRO,
+                                p.quiet,
+                            )
+                            .truncate()
                         })),
                 ),
         )
@@ -258,7 +273,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                             s.output_folder()
                                 .map(path_label)
                                 .unwrap_or_else(|| {
-                                    if s.mode == Mode::Encrypt {
+                                    if s.saves_ciphertext() {
                                         "Using entry overrides".into()
                                     } else {
                                         "Beside each source file".into()
@@ -340,32 +355,27 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             "start",
             action,
             true,
-            enabled
-                && adapter::VERIFIED_OUTPUT_AVAILABLE
-                && s.pending() > 0
-                && (is_encrypt
-                    || if s.archive {
-                        adapter::ARCHIVE_OUTPUT_AVAILABLE
-                    } else {
-                        adapter::PRIVATE_OUTPUT_AVAILABLE
-                    }),
+            s.can_start(),
             State::start,
         ));
 
     window(s, p, page.child(
         content
             .child(mode)
+            .children((!s.archive && !s.zip_export).then(|| document_controls(s, p)))
             .children(s.queue.iter().any(|entry| entry.result.is_some() || s.explicit_entry(entry).is_some()).then(|| {
                 ink("Switching operations clears the displayed results, not the saved files. Output choices are remembered for their operation.", BODY, p.quiet).wrap()
             }))
             .child(source)
-            .child(credential)
-            .child(destination)
-            .children((is_encrypt && adapter::VERIFIED_OUTPUT_AVAILABLE).then(|| ink(
+            .children(s.document_preview.as_ref().map(|(id, preview)| document_preview(s, p, *id, preview)))
+            .children((s.document_action != DocumentAction::Inspect).then_some(credential))
+            .children((s.document_action != DocumentAction::Inspect).then_some(destination))
+            .children((s.document_action == DocumentAction::ExportAge).then(|| export_controls(s, p)))
+            .children((s.saves_ciphertext() && adapter::VERIFIED_OUTPUT_AVAILABLE).then(|| ink(
                 "Saving encrypted output requires an existing owner-only folder, trusted link-free ancestors, and a portable UTF-8 name.",
                 BODY, p.quiet,
             ).wrap()))
-            .children((!is_encrypt || s.packing()).then(|| ink(
+            .children(((!s.saves_ciphertext() && s.document_action != DocumentAction::Inspect) || s.packing()).then(|| ink(
                 if s.zip_export {
                     "Creates archive.zip and an age-encrypted password.age together under a private parent with stable, link-free ancestors. ZIP metadata is visible and not authenticated by the ZIP. The envelope does not identify the sender. ZIP extraction is not supported."
                 } else if s.packing() && cfg!(windows) {
@@ -389,9 +399,165 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 },
                 BODY, p.warning,
             ).wrap()))
-            .child(controls)
+            .children((s.document_action != DocumentAction::Inspect).then_some(controls))
             .child(status(s, p)),
     ))
+}
+
+fn document_controls(s: &State, p: &Palette) -> El {
+    let enabled = s.editable();
+    let open = s.mode == Mode::Decrypt;
+    let document = s.document_action != DocumentAction::Standard;
+    col().key("document-controls").w_full().gap(8.0)
+        .child(row().w_full().flex_wrap().gap(8.0).role("radiogroup").label("File format").focus_group()
+            .child(choice(p, "format-age", "Standard .age", !document, enabled, |s, _| {
+                s.select_document_action(DocumentAction::Standard);
+            }))
+            .child(choice(p, "format-document", "Public-header .vcrypt", document,
+                enabled && (open || adapter::VERIFIED_OUTPUT_AVAILABLE), |s, _| {
+                    if s.document_action == DocumentAction::Standard {
+                        s.select_document_action(if s.mode == Mode::Encrypt { DocumentAction::Seal } else { DocumentAction::Inspect });
+                    }
+                })))
+        .children((document && !open).then(|| col().gap(8.0)
+            .child(ink("Anyone holding a .vcrypt file can read its declared MIME and UTC encryption time, even after renaming it. Use Standard .age to avoid this disclosure.", BODY, p.warning).wrap())
+            .child(field(p, "document-mime", "Declared MIME for this queue", &s.document_mime, enabled, |s| &mut s.document_mime))))
+        .children((document && open).then(|| col().gap(8.0)
+            .child(ink("Inspect needs no key and does not check the encrypted body. Recover and export authenticate the actual input again.", BODY, p.quiet).wrap())
+            .child(row().w_full().flex_wrap().gap(8.0).role("radiogroup").label("Document action").focus_group()
+                .child(choice(p, "document-inspect-only", "Inspect only", s.document_action == DocumentAction::Inspect, enabled,
+                    |s, _| s.select_document_action(DocumentAction::Inspect)))
+                .child(choice(p, "document-recover", "Recover original", s.document_action == DocumentAction::Recover,
+                    enabled && adapter::PRIVATE_OUTPUT_AVAILABLE, |s, _| s.select_document_action(DocumentAction::Recover)))
+                .child(choice(p, "document-export", "Export standard age", s.document_action == DocumentAction::ExportAge,
+                    enabled && adapter::VERIFIED_OUTPUT_AVAILABLE, |s, _| s.select_document_action(DocumentAction::ExportAge))))
+            .children((!adapter::PRIVATE_OUTPUT_AVAILABLE).then(|| ink("Private recovery is unavailable in this build.", BODY, p.quiet).wrap()))))
+}
+
+fn document_preview(
+    s: &State,
+    p: &Palette,
+    id: u64,
+    preview: &Result<vaelcrypt_core::DeclaredDocumentHeader, &'static str>,
+) -> El {
+    let name = s
+        .queue
+        .iter()
+        .find(|entry| entry.id == id)
+        .map_or_else(|| "Selected file".into(), |entry| path_label(&entry.source));
+    let panel = col()
+        .w_full()
+        .gap(6.0)
+        .padding(12.0)
+        .radius(8.0)
+        .fill(p.surface)
+        .child(ink(name, LABEL, p.ink).wrap_anywhere());
+    match preview {
+        Ok(header) => panel
+            .child(
+                ink(
+                    "Declared / unverified · encrypted body not checked",
+                    LABEL,
+                    p.warning,
+                )
+                .wrap(),
+            )
+            .child(
+                ink(
+                    format!(
+                        "Format version: {} · suite {} (binary age v1 with header binding)",
+                        header.format_version(),
+                        header.suite_id()
+                    ),
+                    BODY,
+                    p.ink,
+                )
+                .wrap(),
+            )
+            .child(ink(format!("MIME: {}", header.media_type()), BODY, p.ink).wrap_anywhere())
+            .child(
+                ink(
+                    format!(
+                        "Encryption time (UTC): {}",
+                        header.encryption_datetime_utc()
+                    ),
+                    BODY,
+                    p.ink,
+                )
+                .wrap(),
+            ),
+        Err(message) => panel.child(ink(*message, BODY, p.warning).wrap().role("status")),
+    }
+}
+
+fn export_controls(s: &State, p: &Palette) -> El {
+    let mut panel = col().w_full().gap(8.0).padding(12.0).radius(8.0).fill(p.surface)
+        .child(ink("Enter fresh public keys for one pending document. Export uses only the reviewed keys, not your saved recipients, sender key, or unlock password. For a new output passphrase, use a CLI build with secure prompting.", BODY, p.quiet).wrap())
+        .child(field(p, "export-recipients", "New output public keys (one per line)", &s.export_recipients, s.editable(),
+            State::edit_export_recipients));
+    if let Some(review) = &s.export_review {
+        let id = review.id;
+        panel = panel
+            .child(
+                ink(
+                    format!("Review export · {} recipient keys", review.keys.len()),
+                    LABEL,
+                    p.warning,
+                )
+                .wrap(),
+            )
+            .child(
+                ink(format!("Source: {}", path_label(&review.path)), BODY, p.ink).wrap_anywhere(),
+            )
+            .child(
+                ink(
+                    format!("New destination: {}", path_label(&review.destination)),
+                    BODY,
+                    p.ink,
+                )
+                .wrap_anywhere(),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .max_h(125.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(review.keys.iter().map(|key| {
+                        ink(
+                            format!("{} {}", key.kind(), key.fingerprint()),
+                            MICRO,
+                            p.ink,
+                        )
+                        .wrap_anywhere()
+                        .selectable(true)
+                    })),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .child(button(
+                        p,
+                        "export-cancel",
+                        "Cancel review",
+                        false,
+                        s.editable(),
+                        |s, _| s.clear_export_review(),
+                    ))
+                    .child(button(
+                        p,
+                        "export-confirm",
+                        "Confirm export for this document",
+                        true,
+                        s.editable(),
+                        move |s, _| s.confirm_export(id),
+                    )),
+            );
+    }
+    panel
 }
 
 fn cleanup_notices(s: &State, p: &Palette) -> El {
@@ -893,7 +1059,9 @@ fn queue(s: &State, p: &Palette) -> El {
                             )
                             .child(
                                 ink(
-                                    if s.defaults_to_library()
+                                    if s.document_action == DocumentAction::Inspect {
+                                        "No output · inspection only".into()
+                                    } else if s.defaults_to_library()
                                         && s.documents.root.is_none()
                                         && entry.saved_to.is_none()
                                         && s.explicit_entry(entry).is_none()
@@ -909,7 +1077,32 @@ fn queue(s: &State, p: &Palette) -> El {
                             )
                             .child(ink(detail, TextStyle::new(12.0, 400.0), color).wrap()),
                     )
-                    .children((!s.packing()).then_some(rename))
+                    .children(
+                        (!s.packing() && s.document_action != DocumentAction::Inspect)
+                            .then_some(rename),
+                    )
+                    .children(
+                        matches!(
+                            s.document_action,
+                            DocumentAction::Inspect
+                                | DocumentAction::Recover
+                                | DocumentAction::ExportAge
+                        )
+                        .then(|| {
+                            let node = button_node(
+                                p,
+                                format!("inspect-{id}"),
+                                "Inspect header",
+                                false,
+                                enabled,
+                            );
+                            if enabled {
+                                node.on_press(move |s: &mut State| s.inspect_queued_document(id))
+                            } else {
+                                node
+                            }
+                        }),
+                    )
                     .child(remove),
             );
         }
@@ -1224,7 +1417,7 @@ fn field(
     enabled: bool,
     bind: fn(&mut State) -> &mut TextEdit,
 ) -> El {
-    let multiline = key == "recipient";
+    let multiline = matches!(key, "recipient" | "export-recipients");
     let input = text_input(model, BODY);
     let input = if multiline {
         input
@@ -1444,6 +1637,10 @@ fn status(s: &State, p: &Palette) -> El {
             let (detail, fraction) = match progress {
                 Progress::Preparing => ("Preparing the age stream…".into(), None),
                 Progress::Saving => ("Finalizing the output…".into(), Some(0.99)),
+                Progress::DocumentBytes(read) => (format!("{read} original bytes read"), None),
+                Progress::DocumentFinalizing(read) => {
+                    (format!("Finalizing · {read} original bytes read"), None)
+                }
                 Progress::Streaming { read, total } if read >= total => {
                     ("Finishing the age stream…".into(), Some(0.99))
                 }
