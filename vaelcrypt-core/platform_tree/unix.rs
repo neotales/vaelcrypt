@@ -28,6 +28,11 @@ impl Policy {
         Ok(Self)
     }
 
+    #[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
+    pub(super) fn new_verified() -> io::Result<Self> {
+        Self::new()
+    }
+
     pub(super) fn parents(&self, path: &Path, output: bool) -> Result<Vec<File>> {
         let absolute = if path.is_absolute() {
             PathBuf::from(path)
@@ -121,7 +126,12 @@ impl Policy {
         #[cfg(target_os = "macos")]
         darwin::acl(file, true).map_err(Error::ArchiveDestinationIo)?;
         // Also discard inherited setgid and ensure even a restrictive file
-        // umask cannot make successfully published files unusable.
+        // umask cannot make successfully published files unusable. Don't
+        // change metadata when rechecking an already synced private stage.
+        let wanted = if directory { 0o700 } else { 0o600 };
+        if meta.mode() & 0o7777 == wanted {
+            return Ok(());
+        }
         fs::fchmod(
             file,
             if directory {
@@ -131,6 +141,23 @@ impl Policy {
             },
         )
         .map_err(|err| Error::ArchiveDestinationIo(err.into()))
+    }
+
+    #[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
+    pub(super) fn create_library_dir(&self, parent: &File, leaf: &str) -> Result<File> {
+        self.create(parent, leaf, Kind::Directory)
+    }
+
+    #[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
+    pub(super) fn require_private_parent(&self, dir: &File) -> Result<()> {
+        check_namespace(dir)?;
+        let meta = dir.metadata()?;
+        if meta.uid() != geteuid().as_raw() || meta.mode() & 0o777 != 0o700 {
+            return Err(Error::ArchiveDirectoryPermissions);
+        }
+        #[cfg(target_os = "macos")]
+        darwin::acl(dir, true).map_err(Error::ArchiveDestinationIo)?;
+        Ok(())
     }
 }
 
@@ -174,13 +201,19 @@ fn check_namespace(dir: &File) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn require_private_parent(dir: &File) -> Result<()> {
-    check_namespace(dir)?;
-    let meta = dir.metadata()?;
-    if meta.uid() != geteuid().as_raw() || meta.mode() & 0o777 != 0o700 {
-        return Err(Error::ArchiveDirectoryPermissions);
+pub(super) fn require_library_filesystem(directory: &File) -> Result<()> {
+    if fs::fstatfs(directory).map_err(io::Error::from)?.f_type as u32 != 0x9123_683E {
+        return Err(Error::LibraryFilesystemUnsupported);
     }
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "experimental-library-output"))]
+pub(super) fn require_library_filesystem(directory: &File) -> Result<()> {
+    darwin::require_local_apfs(directory).map_err(|error| match error.kind() {
+        io::ErrorKind::Unsupported => Error::LibraryFilesystemUnsupported,
+        _ => Error::ArchiveDestinationIo(error),
+    })
 }
 
 pub(super) fn id(file: &File) -> io::Result<Id> {
@@ -206,7 +239,7 @@ pub(super) fn exists(parent: &File, leaf: &str) -> io::Result<bool> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "experimental-archive-output"))]
 pub(super) fn open_regular(parent: &File, leaf: &str) -> io::Result<File> {
     let expected = fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(expected.st_mode) != FileType::RegularFile {
@@ -272,8 +305,14 @@ pub(super) fn remove_child(parent: &File, leaf: &str, kind: Kind, expected: Id) 
     fs::unlinkat(parent, leaf, flags).map_err(Into::into)
 }
 
+#[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
 pub(super) fn remove_root(root: &File, parent: &File, leaf: &str) -> io::Result<()> {
     remove_child(parent, leaf, Kind::Directory, id(root)?)
+}
+
+#[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
+pub(super) fn remove_file(file: &File, parent: &File, leaf: &str) -> io::Result<()> {
+    remove_child(parent, leaf, Kind::File, id(file)?)
 }
 
 pub(super) fn publish(root: &File, parent: &File, source: &str, target: &str) -> io::Result<()> {
@@ -292,6 +331,7 @@ pub(super) fn publish(root: &File, parent: &File, source: &str, target: &str) ->
     return darwin::publish(parent, source, target);
 }
 
+#[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
 pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
     directory.sync_all()
 }

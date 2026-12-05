@@ -55,17 +55,41 @@ pub struct PackSummary {
 pub fn pack<W: Write>(
     writer: W,
     inputs: &[PathBuf],
-    staging: Option<&fs::Metadata>,
+    _staging: Option<&fs::Metadata>,
     progress: &mut Progress<'_>,
 ) -> Result<PackSummary, ArchiveError> {
-    pack_checked(writer, inputs, staging, None, progress)
+    pack_checked(
+        writer,
+        inputs,
+        &InputChecks {
+            #[cfg(unix)]
+            staging: _staging,
+            #[cfg(unix)]
+            forbidden_parent: None,
+            #[cfg(all(windows, feature = "experimental-library-output"))]
+            verified_stage: None,
+            #[cfg(not(any(unix, all(windows, feature = "experimental-library-output"))))]
+            _unused: None,
+        },
+        progress,
+    )
+}
+
+pub(super) struct InputChecks<'a> {
+    #[cfg(unix)]
+    pub(super) staging: Option<&'a fs::Metadata>,
+    #[cfg(unix)]
+    pub(super) forbidden_parent: Option<&'a fs::Metadata>,
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    pub(super) verified_stage: Option<&'a (u64, [u8; 16])>,
+    #[cfg(not(any(unix, all(windows, feature = "experimental-library-output"))))]
+    _unused: Option<&'a fs::Metadata>,
 }
 
 pub(super) fn pack_checked<W: Write>(
     writer: W,
     inputs: &[PathBuf],
-    staging: Option<&fs::Metadata>,
-    _forbidden_parent: Option<&fs::Metadata>,
+    checks: &InputChecks<'_>,
     progress: &mut Progress<'_>,
 ) -> Result<PackSummary, ArchiveError> {
     if inputs.is_empty() {
@@ -94,9 +118,26 @@ pub(super) fn pack_checked<W: Write>(
                 &name,
                 EntryKind::File,
             )?;
+            #[cfg(all(windows, feature = "experimental-library-output"))]
+            let file = if checks.verified_stage.is_some() {
+                crate::platform_tree::open_regular(input).map_err(|_| ArchiveError::UnsupportedInput {
+                    path: input.clone(),
+                    reason: "verified archive input must be a regular file on trusted local NTFS",
+                })?
+            } else {
+                open_input_file(input)?
+            };
+            #[cfg(not(all(windows, feature = "experimental-library-output")))]
             let file = open_input_file(input)?;
-            append_file(&mut archive, file, &name, &mut summary, staging, progress)?;
+            append_file(&mut archive, file, &name, &mut summary, checks, progress)?;
         } else if metadata.is_dir() {
+            #[cfg(all(windows, feature = "experimental-library-output"))]
+            if checks.verified_stage.is_some() {
+                return Err(ArchiveError::UnsupportedInput {
+                    path: input.clone(),
+                    reason: "verified Windows TAR currently accepts only regular-file inputs",
+                });
+            }
             #[cfg(unix)]
             let root_fd = open_input_dir(input)?;
 
@@ -134,7 +175,7 @@ pub(super) fn pack_checked<W: Write>(
                     )?;
                     #[cfg(unix)]
                     let entry_mtime =
-                        verify_tree_dir(&root_fd, relative, entry.path(), _forbidden_parent)?;
+                        verify_tree_dir(&root_fd, relative, entry.path(), checks.forbidden_parent)?;
                     #[cfg(not(unix))]
                     let entry_mtime = mtime(&fs_metadata);
                     append_dir(&mut archive, &archive_name, entry_mtime, &mut summary)?;
@@ -155,7 +196,7 @@ pub(super) fn pack_checked<W: Write>(
                         file,
                         &archive_name,
                         &mut summary,
-                        staging,
+                        checks,
                         progress,
                     )?;
                 } else {
@@ -258,16 +299,22 @@ fn append_file<W: Write>(
     file: File,
     archive_name: &str,
     summary: &mut PackSummary,
-    _staging: Option<&fs::Metadata>,
+    _checks: &InputChecks<'_>,
     progress: &mut Progress<'_>,
 ) -> Result<(), ArchiveError> {
     let metadata = file.metadata()?;
     #[cfg(unix)]
-    if let Some(staging) = _staging {
+    if let Some(staging) = _checks.staging {
         use std::os::unix::fs::MetadataExt;
         if (metadata.dev(), metadata.ino()) == (staging.dev(), staging.ino()) {
             return Err(ArchiveError::StagingInInput);
         }
+    }
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    if let Some(staging) = _checks.verified_stage
+        && *staging == crate::windows_file_identity(&file)?
+    {
+        return Err(ArchiveError::StagingInInput);
     }
     if !metadata.is_file() {
         return Err(ArchiveError::UnsupportedInput {
@@ -419,7 +466,7 @@ fn open_path_file(path: &Path) -> Result<File, ArchiveError> {
 }
 
 #[cfg(unix)]
-fn open_input_dir(path: &Path) -> Result<OwnedFd, ArchiveError> {
+pub(super) fn open_input_dir(path: &Path) -> Result<OwnedFd, ArchiveError> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     rfs::openat(CWD, path, flags, Mode::empty()).map_err(|err| {
         input_error(
@@ -445,17 +492,15 @@ fn verify_tree_dir(
     root: &OwnedFd,
     relative: &Path,
     label: &Path,
-    _forbidden: Option<&fs::Metadata>,
+    forbidden: Option<&fs::Metadata>,
 ) -> Result<u64, ArchiveError> {
     let check = |stat: rfs::Stat| {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if _forbidden
-                .is_some_and(|parent| (parent.dev(), parent.ino()) == (stat.st_dev, stat.st_ino))
-            {
-                return Err(ArchiveError::StagingInInput);
-            }
+        use std::os::unix::fs::MetadataExt;
+        #[allow(clippy::unnecessary_cast)] // Darwin dev_t is signed and narrower.
+        if forbidden.is_some_and(|parent| {
+            (parent.dev(), parent.ino()) == (stat.st_dev as u64, stat.st_ino as u64)
+        }) {
+            return Err(ArchiveError::StagingInInput);
         }
         Ok(stat_mtime(&stat))
     };

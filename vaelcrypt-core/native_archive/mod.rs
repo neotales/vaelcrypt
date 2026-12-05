@@ -40,15 +40,21 @@ pub fn create_archive(inputs: &[PathBuf], destination: &Path, mode: Encryption<'
     create_archive_with_progress(inputs, destination, mode, None)
 }
 
-/// Stream an age-wrapped TAR to an already verified Linux ciphertext target.
+/// Stream an age-wrapped TAR to an already verified ciphertext target.
 /// A selected directory may not contain the held output parent or stage.
-#[cfg(target_os = "linux")]
+/// Windows verified publication currently accepts only regular-file inputs.
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-library-output",
+        any(target_os = "macos", windows)
+    )
+))]
 pub fn create_archive_to(
     inputs: &[PathBuf],
     target: crate::VerifiedCiphertextTarget<'_>,
     mode: Encryption<'_>,
 ) -> Result<Publication> {
-    use rustix::fs::{Mode, OFlags, open};
     if inputs.is_empty() || inputs.len() > MAX_ENTRIES {
         return Err(Error::ArchiveLimit("invalid input count"));
     }
@@ -58,26 +64,39 @@ pub fn create_archive_to(
         .collect();
     for path in &inputs {
         if path.symlink_metadata()?.is_dir() {
-            let dir = open(
-                path,
-                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)?;
-            if target.contains_directory(&dir.into())? {
-                return Err(Error::ArchiveDestination(
-                    "output is inside a selected tree",
-                ));
+            #[cfg(windows)]
+            return Err(Error::ArchiveUnsupported(
+                "verified Windows TAR currently accepts only regular-file inputs",
+            ));
+            #[cfg(unix)]
+            {
+                let dir = pack::open_input_dir(path).map_err(archive_error)?;
+                if target.contains_directory(&dir.into())? {
+                    return Err(Error::ArchiveDestination(
+                        "output is inside a selected tree",
+                    ));
+                }
             }
         }
     }
+    #[cfg(unix)]
     let parent = target.parent_metadata()?;
     let mut progress = Progress::new(None);
     target.seal(|output| {
+        #[cfg(unix)]
         let staging = output.metadata()?;
+        #[cfg(windows)]
+        let staging = crate::windows_file_identity(output)?;
+        let checks = pack::InputChecks {
+            #[cfg(unix)]
+            staging: Some(&staging),
+            #[cfg(unix)]
+            forbidden_parent: Some(&parent),
+            #[cfg(windows)]
+            verified_stage: Some(&staging),
+        };
         crate::crypto::encrypt_with(output, mode, false, &mut progress, |output, progress| {
-            pack::pack_checked(output, &inputs, Some(&staging), Some(&parent), progress)
-                .map_err(archive_error)?;
+            pack::pack_checked(output, &inputs, &checks, progress).map_err(archive_error)?;
             Ok(())
         })
     })
@@ -235,7 +254,7 @@ pub fn extract_checked_archive(
 fn archive_error(error: ArchiveError) -> Error {
     match error {
         ArchiveError::Io(error) => Error::Io(error),
-        #[cfg(unix)]
+        #[cfg(any(unix, all(windows, feature = "experimental-library-output")))]
         ArchiveError::StagingInInput => Error::ArchiveDestination(
             "ciphertext staging is reachable from a selected tree; avoid mount aliases",
         ),

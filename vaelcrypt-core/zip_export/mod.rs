@@ -26,8 +26,15 @@ pub enum ZipPasswordDelivery<'a> {
     PlaintextHandoff(&'a mut dyn FnMut(&str) -> io::Result<()>),
 }
 
-/// Publish a complete recipient ZIP pair to the retained Linux target.
-#[cfg(target_os = "linux")]
+/// Publish a complete recipient ZIP pair to the retained ciphertext target.
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-library-output",
+        feature = "experimental-archive-output",
+        any(target_os = "macos", windows)
+    )
+))]
 pub fn create_recipient_zip_to(
     inputs: &[PathBuf],
     target: crate::VerifiedCiphertextTarget<'_>,

@@ -1,8 +1,9 @@
 //! Reserved private directory transactions. The common layer never resolves
 //! a stage path relative to the process cwd and only cleans up tracked objects.
 
+#[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
+use std::collections::HashMap;
 use std::{
-    collections::HashMap,
     ffi::OsStr,
     fs::File,
     io,
@@ -17,6 +18,8 @@ mod os;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod os;
+#[cfg(all(windows, feature = "experimental-library-output"))]
+pub use os::{ReviewedWindowsPath, review_windows_path, windows_file_identity};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Kind {
@@ -48,13 +51,22 @@ pub(crate) struct Destination {
     parents: Vec<File>,
     leaf: String,
     policy: os::Policy,
-    #[cfg(target_os = "linux")]
     spelling: Option<PathBuf>,
+    #[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
+    library: bool,
 }
 
 impl Destination {
     /// Check the namespace before reading input, unlocking, or allocating a stage.
+    #[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::with_policy(
+            path,
+            os::Policy::new().map_err(Error::ArchiveDestinationIo)?,
+        )
+    }
+
+    fn with_policy(path: &Path, policy: os::Policy) -> Result<Self> {
         let unsafe_destination = |_| Error::ArchiveDestination("unsafe destination path");
         let (parent, leaf) = split(path).map_err(unsafe_destination)?;
         if cfg!(not(target_os = "linux")) && !leaf.as_bytes()[0].is_ascii_alphanumeric() {
@@ -62,14 +74,14 @@ impl Destination {
                 "destination must start with an ASCII letter or digit",
             ));
         }
-        let policy = os::Policy::new().map_err(Error::ArchiveDestinationIo)?;
         let parents = policy.parents(parent, true)?;
         let destination = Self {
             parents,
             leaf: leaf.to_owned(),
             policy,
-            #[cfg(target_os = "linux")]
             spelling: None,
+            #[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
+            library: false,
         };
         destination.vacant()?;
         Ok(destination)
@@ -85,21 +97,21 @@ impl Destination {
         )
     ))]
     pub(crate) fn open_extraction(path: &Path) -> Result<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            let absolute = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                std::env::current_dir()
-                    .map_err(Error::ArchiveDestinationIo)?
-                    .join(path)
-            };
-            let mut destination = Self::open(&absolute)?;
-            destination.spelling = absolute.parent().map(Path::to_path_buf);
-            Ok(destination)
-        }
-        #[cfg(not(target_os = "linux"))]
-        Self::open(path)
+        split(path).map_err(|_| Error::ArchiveDestination("unsafe destination path"))?;
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            #[cfg(windows)]
+            if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))) {
+                return Err(Error::ArchiveDestination("expected an ordinary drive path"));
+            }
+            std::env::current_dir()
+                .map_err(Error::ArchiveDestinationIo)?
+                .join(path)
+        };
+        let mut destination = Self::open(&absolute)?;
+        destination.spelling = absolute.parent().map(Path::to_path_buf);
+        Ok(destination)
     }
 
     fn parent(&self) -> &File {
@@ -107,7 +119,6 @@ impl Destination {
     }
 
     fn recheck_verified(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
         if let Some(path) = &self.spelling {
             let current = self.policy.parents(path, true)?;
             if current.len() != self.parents.len() {
@@ -118,6 +129,11 @@ impl Destination {
                     return Err(Error::ArchiveDestination("the verified directory changed"));
                 }
             }
+        }
+        #[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
+        if self.library {
+            self.policy.require_private_parent(self.parent())?;
+            os::require_library_filesystem(self.parent())?;
         }
         Ok(())
     }
@@ -131,6 +147,7 @@ impl Destination {
     }
 
     /// Check the retained ancestry before staging and again before publication.
+    #[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
     pub(crate) fn transaction_checked<T, E: From<Error>>(
         self,
         check: &dyn Fn(&[File]) -> Result<()>,
@@ -140,7 +157,7 @@ impl Destination {
     ) -> std::result::Result<(T, Publication), E> {
         check(&self.parents)?;
         self.recheck_verified()?;
-        let (root, stage_name) = self.reserve_stage()?;
+        let (root, stage_name) = self.reserve_stage(Kind::Directory)?;
         let mut stage = Stage {
             destination: self,
             root,
@@ -159,6 +176,7 @@ impl Destination {
             os::sync_directory(&stage.root).map_err(Error::ArchiveDestinationIo)?;
             before_publish()?;
             stage.destination.recheck_verified()?;
+            stage.policy().private(&stage.root, Kind::Directory)?;
             check(&stage.destination.parents)?;
             os::publish(
                 &stage.root,
@@ -199,28 +217,28 @@ impl Destination {
             Error::ArchiveDestinationIo(io::Error::other("OS randomness unavailable"))
         })?;
         let random = u128::from_ne_bytes(random);
-        Ok(if cfg!(target_os = "linux") {
+        Ok(if cfg!(unix) {
             format!(".vaelcrypt-stage-{random:032x}")
         } else {
             // An uppercase, legal 8.3 name avoids an alternate tilde alias on
             // NTFS. Choose a leading digit distinct from the destination's.
             let initial = if self.leaf.starts_with('0') { '1' } else { '0' };
             format!(
-                "{initial}{:07X}.{:03X}",
+                "{initial}{:07X}.VC{:X}",
                 random & 0x0fff_ffff,
-                (random >> 28) & 0xfff
+                (random >> 28) & 0xf
             )
         })
     }
 
-    fn reserve_stage(&self) -> Result<(File, String)> {
+    fn reserve_stage(&self, kind: Kind) -> Result<(File, String)> {
         // Retry only the reservation of private names, never final publication.
         for _ in 0..64 {
             let name = self.stage_name()?;
             if name.eq_ignore_ascii_case(&self.leaf) {
                 continue;
             }
-            match self.policy.create(self.parent(), &name, Kind::Directory) {
+            match self.policy.create(self.parent(), &name, kind) {
                 Ok(root) => return Ok((root, name)),
                 Err(Error::OutputExists) => continue,
                 Err(error) => return Err(error),
@@ -233,51 +251,77 @@ impl Destination {
     }
 }
 
-/// Linux ciphertext publication target retaining the validated directory chain.
+/// Ciphertext publication target retaining the validated directory chain.
 /// Its pathname is retained only for revalidation, not for staging or commit.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
 pub struct VerifiedCiphertextTarget<'a> {
     destination: Destination,
     check: Box<AncestryCheck<'a>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
 pub(crate) type AncestryCheck<'a> = dyn Fn(&[File]) -> Result<()> + Send + 'a;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
 impl<'a> VerifiedCiphertextTarget<'a> {
-    /// Explicitly create only the app directory and its `docs` child under
-    /// an existing trusted local data base. No paths are created on acquisition.
-    pub fn create_library(path: &Path) -> Result<()> {
-        let (app, docs) = split(path)?;
+    /// Explicitly create only the app-controlled suffix of the native library
+    /// under an existing trusted local data base. An error may leave earlier
+    /// empty private directories behind. Returns the held library so the
+    /// caller can check its identity at the next review. Acquisition never creates paths.
+    pub fn create_library(path: &Path) -> Result<File> {
+        let (app_or_data, docs) = split(path)?;
+        #[cfg(windows)]
+        let (app, data) = split(app_or_data)?;
+        #[cfg(not(windows))]
+        let app = app_or_data;
         let (base, app_name) = split(app)?;
+        #[cfg(windows)]
+        if data != "data" {
+            return Err(Error::ArchiveDestination(
+                "expected the native Vaelcrypt library",
+            ));
+        }
         if !base.is_absolute() || docs != "docs" || app_name != "vaelcrypt" {
             return Err(Error::ArchiveDestination(
                 "expected the native Vaelcrypt library",
             ));
         }
-        let policy = os::Policy::new()?;
-        let parents = policy.parents(base, false)?;
-        let mut current = parents.last().expect("base").try_clone()?;
-        for component in [app_name, docs] {
-            require_library_filesystem(&current)?;
-            let created = match policy.create(&current, component, Kind::Directory) {
+        let policy = os::Policy::new_verified()?;
+        let mut parents = policy.parents(base, false)?;
+        #[cfg(windows)]
+        let components = [app_name, data, docs];
+        #[cfg(not(windows))]
+        let components = [app_name, docs];
+        for component in components {
+            let current = parents.last().expect("base");
+            os::require_library_filesystem(current)?;
+            let created = match policy.create_library_dir(current, component) {
                 Ok(dir) => {
                     policy.private(&dir, Kind::Directory)?;
                     dir
                 }
-                Err(Error::OutputExists) => os::open_dir(&current, component)?,
+                Err(Error::OutputExists) => os::open_dir(current, component)?,
                 Err(error) => return Err(error),
             };
-            os::require_private_parent(&created)?;
-            current = created;
+            if !os::same_volume(current, &created)? {
+                return Err(Error::ArchiveDestination(
+                    "library directory crosses volumes",
+                ));
+            }
+            policy.require_private_parent(&created)?;
+            parents.push(created);
         }
-        require_library_filesystem(&current)?;
-        let verified = policy.parents(path, true)?;
-        if os::id(verified.last().expect("checked root"))? != os::id(&current)? {
+        os::require_library_filesystem(parents.last().expect("library"))?;
+        let current = policy.parents(path, true)?;
+        if current.len() != parents.len() {
             return Err(Error::ArchiveDestination("the created directory changed"));
         }
-        Ok(())
+        for (current, held) in current.iter().zip(&parents) {
+            if os::id(current)? != os::id(held)? {
+                return Err(Error::ArchiveDestination("the created directory changed"));
+            }
+        }
+        Ok(parents.pop().expect("library"))
     }
 
     /// Check a new direct child of a private local parent. The check receives
@@ -289,12 +333,11 @@ impl<'a> VerifiedCiphertextTarget<'a> {
                 "choose an absolute path without parent traversal",
             ));
         }
-        let mut destination = Destination::open(path)?;
-        if destination
-            .leaf
-            .to_ascii_lowercase()
-            .starts_with(".vaelcrypt-stage-")
-        {
+        let mut destination = Destination::with_policy(
+            path,
+            os::Policy::new_verified().map_err(Error::ArchiveDestinationIo)?,
+        )?;
+        if crate::is_ciphertext_stage_name(OsStr::new(&destination.leaf)) {
             return Err(Error::ArchiveDestination(
                 "destination name is reserved for staging",
             ));
@@ -307,11 +350,15 @@ impl<'a> VerifiedCiphertextTarget<'a> {
         })
     }
 
-    /// Explicitly gate use as the automatic library destination to the
-    /// filesystem verified by the initial Linux desktop acceptance lane.
-    pub fn require_library_filesystem(&self) -> Result<()> {
-        os::require_private_parent(self.destination.parent())?;
-        require_library_filesystem(self.destination.parent())
+    /// Apply the stricter private library and local filesystem policy to the
+    /// held output parent. It is checked again before reservation and commit.
+    pub fn require_library_filesystem(&mut self) -> Result<()> {
+        self.destination
+            .policy
+            .require_private_parent(self.destination.parent())?;
+        os::require_library_filesystem(self.destination.parent())?;
+        self.destination.library = true;
+        Ok(())
     }
 
     /// Publish one synced ciphertext file by exclusive handle-relative rename.
@@ -320,24 +367,7 @@ impl<'a> VerifiedCiphertextTarget<'a> {
         let Self { destination, check } = self;
         check(&destination.parents)?;
         destination.recheck_verified()?;
-        let (file, name) = {
-            let mut found = None;
-            for _ in 0..64 {
-                let name = destination.stage_name()?;
-                match destination
-                    .policy
-                    .create(destination.parent(), &name, Kind::File)
-                {
-                    Ok(file) => {
-                        found = Some((file, name));
-                        break;
-                    }
-                    Err(Error::OutputExists) => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            found.ok_or(Error::OutputExists)?
-        };
+        let (file, name) = destination.reserve_stage(Kind::File)?;
         let mut stage = CiphertextStage {
             file,
             parent: destination.parent(),
@@ -346,6 +376,10 @@ impl<'a> VerifiedCiphertextTarget<'a> {
         };
         let result = (|| {
             destination.policy.private(&stage.file, Kind::File)?;
+            if !os::same_volume(stage.parent, &stage.file)? {
+                return Err(Error::ArchiveDestination("staging crossed volumes"));
+            }
+            destination.vacant()?;
             write(&mut stage.file)?;
             stage.file.sync_all()?;
             destination.recheck_verified()?;
@@ -370,10 +404,12 @@ impl<'a> VerifiedCiphertextTarget<'a> {
         result.map_err(|primary| cleanup_error(primary, stage.cleanup()))
     }
 
+    #[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
     pub(crate) fn into_tree(self) -> (Destination, Box<AncestryCheck<'a>>) {
         (self.destination, self.check)
     }
 
+    #[cfg(unix)]
     pub(crate) fn contains_directory(&self, directory: &File) -> Result<bool> {
         let identity = os::id(directory)?;
         for held in &self.destination.parents {
@@ -384,21 +420,13 @@ impl<'a> VerifiedCiphertextTarget<'a> {
         Ok(false)
     }
 
+    #[cfg(unix)]
     pub(crate) fn parent_metadata(&self) -> io::Result<std::fs::Metadata> {
         self.destination.parent().metadata()
     }
 }
 
-#[cfg(target_os = "linux")]
-fn require_library_filesystem(directory: &File) -> Result<()> {
-    let filesystem = rustix::fs::fstatfs(directory).map_err(io::Error::from)?;
-    if filesystem.f_type as u32 != 0x9123_683E {
-        return Err(Error::LibraryFilesystemUnsupported);
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
 struct CiphertextStage<'a> {
     file: File,
     parent: &'a File,
@@ -406,18 +434,18 @@ struct CiphertextStage<'a> {
     active: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
 impl CiphertextStage<'_> {
     fn cleanup(&mut self) -> io::Result<()> {
         if std::mem::take(&mut self.active) {
-            os::remove_child(self.parent, &self.name, Kind::File, os::id(&self.file)?)
+            os::remove_file(&self.file, self.parent, &self.name)
         } else {
             Ok(())
         }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "experimental-library-output"))]
 impl Drop for CiphertextStage<'_> {
     fn drop(&mut self) {
         let _ = self.cleanup();
@@ -425,6 +453,7 @@ impl Drop for CiphertextStage<'_> {
 }
 
 /// A stage's directory journal is also the authority for descendant traversal.
+#[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
 pub(crate) struct Stage {
     destination: Destination,
     root: File,
@@ -434,6 +463,7 @@ pub(crate) struct Stage {
     directories: HashMap<PathBuf, os::Id>,
 }
 
+#[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
 impl Stage {
     fn policy(&self) -> &os::Policy {
         &self.destination.policy
@@ -544,6 +574,7 @@ impl Stage {
     }
 }
 
+#[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
 impl Drop for Stage {
     fn drop(&mut self) {
         if self.active {
@@ -552,7 +583,7 @@ impl Drop for Stage {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, feature = "experimental-library-output"))]
 fn cleanup_error(primary: Error, cleanup: io::Result<()>) -> Error {
     match cleanup {
         Ok(()) => primary,
@@ -564,6 +595,11 @@ fn cleanup_error(primary: Error, cleanup: io::Result<()>) -> Error {
 }
 
 /// Anchor ZIP's explicit regular inputs without following links.
+#[cfg(any(
+    target_os = "linux",
+    feature = "experimental-archive-output",
+    all(windows, feature = "experimental-library-output")
+))]
 pub(crate) fn open_regular(path: &Path) -> Result<File> {
     #[cfg(target_os = "linux")]
     return os::open_linux_input(path).map_err(|_| Error::ZipInput);
@@ -571,6 +607,9 @@ pub(crate) fn open_regular(path: &Path) -> Result<File> {
     #[cfg(not(target_os = "linux"))]
     {
         let (parent, leaf) = split(path).map_err(|_| Error::ZipInput)?;
+        #[cfg(all(windows, feature = "experimental-library-output"))]
+        let policy = os::Policy::new_verified().map_err(|_| Error::ZipInput)?;
+        #[cfg(not(all(windows, feature = "experimental-library-output")))]
         let policy = os::Policy::new().map_err(|_| Error::ZipInput)?;
         let parents = policy.parents(parent, false).map_err(|_| Error::ZipInput)?;
         os::open_regular(parents.last().expect("checked root"), leaf).map_err(|_| Error::ZipInput)

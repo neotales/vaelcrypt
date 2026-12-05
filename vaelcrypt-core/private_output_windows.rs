@@ -69,7 +69,7 @@ use windows_sys::{
         Foundation::{GENERIC_ALL, GENERIC_WRITE},
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-            Authorization::{ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT},
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
             DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
             GetSecurityDescriptorOwner, INHERIT_ONLY_ACE, IsWellKnownSid,
             OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, WinBuiltinAdministratorsSid,
@@ -108,24 +108,17 @@ struct DirectoryPolicy<'a> {
 #[cfg(feature = "experimental-private-output")]
 impl<'a> DirectoryPolicy<'a> {
     fn new(descriptor: &'a LocalAllocation) -> Result<Self> {
-        // Windows Modules Installer, a privileged OS principal.
-        // Microsoft Learn: Access Control: Understanding Windows File and Registry Permissions.
-        const INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-        let installer_sid: Vec<_> = INSTALLER.encode_utf16().chain([0]).collect();
         let mut user = null_mut();
-        let mut installer = LocalAllocation(null_mut());
-        // SAFETY: descriptor is live, installer_sid is terminated, outputs are writable.
+        // SAFETY: descriptor is live and output is writable.
         if unsafe {
-            GetSecurityDescriptorOwner(descriptor.0, &mut user, null_mut()) == 0
-                || user.is_null()
-                || ConvertStringSidToSidW(installer_sid.as_ptr(), &mut installer.0) == 0
+            GetSecurityDescriptorOwner(descriptor.0, &mut user, null_mut()) == 0 || user.is_null()
         } {
             return Err(Error::PrivateOutputWindowsDestination);
         }
         Ok(Self {
             _descriptor: descriptor,
             user,
-            installer,
+            installer: trusted_installer_sid()?,
         })
     }
 
@@ -211,6 +204,23 @@ impl<'a> DirectoryPolicy<'a> {
         }
         Ok(())
     }
+}
+
+/// Obtain the SID of the privileged Windows Modules Installer service.
+#[cfg(any(
+    feature = "experimental-private-output",
+    feature = "experimental-library-output"
+))]
+pub(crate) fn trusted_installer_sid() -> Result<LocalAllocation> {
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    const INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    let sid: Vec<_> = INSTALLER.encode_utf16().chain([0]).collect();
+    let mut allocation = LocalAllocation(null_mut());
+    // SAFETY: SID string is terminated and the output is a writable address.
+    if unsafe { ConvertStringSidToSidW(sid.as_ptr(), &mut allocation.0) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(allocation)
 }
 
 /// Build an explicit owner and protected DACL for the current process user.

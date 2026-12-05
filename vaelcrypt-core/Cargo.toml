@@ -10,6 +10,8 @@ path = "lib.rs"
 [features]
 # Not enabled in normal release builds until native filesystem acceptance.
 experimental-private-output = []
+# Separately opt in to retained ciphertext targets on APFS and NTFS.
+experimental-library-output = []
 # Separately opt in to native directory extraction and recipient ZIP export.
 experimental-archive-output = ["dep:zip"]
 

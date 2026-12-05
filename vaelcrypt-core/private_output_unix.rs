@@ -111,7 +111,11 @@ fn trusted(directory: &File, leaf: bool) -> Result<()> {
         return Err(Error::PrivateOutputUntrustedParent);
     }
     #[cfg(target_os = "macos")]
-    crate::private_output_macos::require_acl(directory, leaf)?;
+    {
+        crate::private_output_macos::require_local_apfs(directory)
+            .map_err(|_| Error::PrivateOutputMacDestination)?;
+        crate::private_output_macos::require_acl(directory, leaf)?;
+    }
     Ok(())
 }
 

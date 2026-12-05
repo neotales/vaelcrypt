@@ -12,7 +12,9 @@ use windows_sys::{
         FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
     },
     Win32::{
-        Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS},
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION,
+        },
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER,
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
@@ -42,6 +44,13 @@ use crate::{
     private_output_windows::{LocalAllocation, open_relative, owner_only_descriptor, require_ntfs},
 };
 
+#[cfg(feature = "experimental-library-output")]
+use crate::private_output_windows::trusted_installer_sid;
+#[cfg(feature = "experimental-library-output")]
+use std::ffi::OsString;
+#[cfg(feature = "experimental-library-output")]
+use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_SHARE_DELETE};
+
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE; // never FILE_SHARE_DELETE
 const INSPECT: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL;
 const RECALL_ON_OPEN: u32 = 0x0004_0000;
@@ -50,11 +59,26 @@ const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Id(u64, [u8; 16]);
 
-pub(super) struct Policy(LocalAllocation);
+pub(super) struct Policy {
+    descriptor: LocalAllocation,
+    #[cfg(feature = "experimental-library-output")]
+    installer: Option<LocalAllocation>,
+}
 
 impl Policy {
     pub(super) fn new() -> io::Result<Self> {
-        owner_only_descriptor().map(Self).map_err(as_io)
+        Ok(Self {
+            descriptor: owner_only_descriptor().map_err(as_io)?,
+            #[cfg(feature = "experimental-library-output")]
+            installer: None,
+        })
+    }
+
+    #[cfg(feature = "experimental-library-output")]
+    pub(super) fn new_verified() -> io::Result<Self> {
+        let mut policy = Self::new()?;
+        policy.installer = Some(trusted_installer_sid().map_err(as_io)?);
+        Ok(policy)
     }
 
     pub(super) fn parents(&self, path: &Path, output: bool) -> Result<Vec<File>> {
@@ -69,26 +93,10 @@ impl Policy {
             }
             std::env::current_dir()?.join(path)
         };
-        let mut parts = absolute.components();
-        let Some(Component::Prefix(prefix)) = parts.next() else {
-            return Err(invalid);
-        };
-        let Prefix::Disk(letter) = prefix.kind() else {
-            return Err(invalid);
-        };
-        if parts.next() != Some(Component::RootDir) {
-            return Err(invalid);
-        }
-        let root = OpenOptions::new()
-            .access_mode(INSPECT | FILE_TRAVERSE)
-            .share_mode(SHARE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(format!("{}:\\", char::from(letter)))?;
-        require_ntfs(&root)
-            .map_err(|_| Error::ArchiveUnsupported("a fixed local NTFS volume is required"))?;
-        inspect(&root, Kind::Directory)?;
+        let (root, parts) = open_drive(&absolute, INSPECT | FILE_TRAVERSE, SHARE)?;
         let root_id = id(&root)?;
-        self.acl(&root, AclPolicy::Ancestor)?;
+        let edge_policy = self.edge_policy();
+        self.acl(&root, edge_policy)?;
         let mut parents = vec![root];
         for part in parts {
             let Component::Normal(part) = part else {
@@ -99,7 +107,7 @@ impl Policy {
             if root_id.0 != id(&next)?.0 {
                 return Err(Error::ArchiveDestination("unexpected volume crossing"));
             }
-            self.acl(&next, AclPolicy::Ancestor)?;
+            self.acl(&next, edge_policy)?;
             parents.push(next);
         }
         if output {
@@ -122,7 +130,7 @@ impl Policy {
             SHARE,
             FILE_CREATE,
             options(kind),
-            self.0.0,
+            self.descriptor.0,
         )
         .map_err(|err| match as_io(err) {
             e if e.kind() == io::ErrorKind::AlreadyExists => Error::OutputExists,
@@ -135,6 +143,41 @@ impl Policy {
         self.acl(handle, AclPolicy::NewObject)
     }
 
+    #[cfg(feature = "experimental-library-output")]
+    pub(super) fn require_private_parent(&self, file: &File) -> Result<()> {
+        inspect(file, Kind::Directory)?;
+        self.acl(file, AclPolicy::PrivateParent)
+    }
+
+    #[cfg(feature = "experimental-library-output")]
+    pub(super) fn create_library_dir(&self, parent: &File, leaf: &str) -> Result<File> {
+        self.acl(parent, AclPolicy::Ancestor)?;
+        // Permanent empty library edges are not rollback stages. Omit DELETE
+        // so we can retain them and independently re-open the reviewed chain
+        // without needing to share deletes on either handle.
+        open_relative(
+            parent,
+            &mut wide(leaf),
+            INSPECT | FILE_TRAVERSE | FILE_LIST_DIRECTORY,
+            SHARE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+            self.descriptor.0,
+        )
+        .map_err(|error| match error {
+            Error::OutputExists => error,
+            other => Error::ArchiveDestinationIo(as_io(other)),
+        })
+    }
+
+    fn edge_policy(&self) -> AclPolicy {
+        #[cfg(feature = "experimental-library-output")]
+        if self.installer.is_some() {
+            return AclPolicy::ExistingEdge;
+        }
+        AclPolicy::Ancestor
+    }
+
     fn acl(&self, file: &File, policy: AclPolicy) -> Result<()> {
         let deny = || Error::ArchiveDestination("destination or source directory ACL is unsafe");
         let mut descriptor = LocalAllocation(null_mut());
@@ -142,7 +185,7 @@ impl Policy {
         // SAFETY: security descriptors returned by Windows own the SID and ACL
         // memory, and are retained for all uses of those borrowed pointers.
         unsafe {
-            if GetSecurityDescriptorOwner(self.0.0, &mut expected, null_mut()) == 0
+            if GetSecurityDescriptorOwner(self.descriptor.0, &mut expected, null_mut()) == 0
                 || expected.is_null()
                 || GetSecurityInfo(
                     file.as_raw_handle(),
@@ -179,11 +222,19 @@ impl Policy {
                 return Err(deny());
             }
             let current = |sid| EqualSid(expected, sid) != 0;
-            let trusted =
-                |sid| current(sid) || EqualSid(system, sid) != 0 || EqualSid(admins, sid) != 0;
-            if (policy == AclPolicy::Ancestor && !trusted(owner))
-                || (policy != AclPolicy::Ancestor && !current(owner))
-            {
+            let trusted = |sid| {
+                #[cfg(feature = "experimental-library-output")]
+                if self
+                    .installer
+                    .as_ref()
+                    .is_some_and(|installer| EqualSid(installer.0, sid) != 0)
+                {
+                    return true;
+                }
+                current(sid) || EqualSid(system, sid) != 0 || EqualSid(admins, sid) != 0
+            };
+            let private_owner = matches!(policy, AclPolicy::NewObject | AclPolicy::PrivateParent);
+            if (private_owner && !current(owner)) || (!private_owner && !trusted(owner)) {
                 return Err(deny());
             }
             if policy == AclPolicy::NewObject {
@@ -232,6 +283,16 @@ impl Policy {
                     }
                     AclPolicy::PrivateParent => trusted(sid) || ace.Mask == 0,
                     AclPolicy::Ancestor => trusted(sid) || ace.Mask & (MUTATING | !READ_ONLY) == 0,
+                    #[cfg(feature = "experimental-library-output")]
+                    AclPolicy::ExistingEdge => {
+                        // Add-file/add-directory only permit new siblings on
+                        // this directory. Neither can replace a pinned existing
+                        // child without DELETE / DELETE_CHILD, nor change its
+                        // owner, DACL, attributes, or extended attributes.
+                        // Do not use this rule to authorize creation.
+                        trusted(sid)
+                            || ace.Mask & !(READ_ONLY | FILE_WRITE_DATA | FILE_APPEND_DATA) == 0
+                    }
                 };
                 if !allowed {
                     return Err(deny());
@@ -245,8 +306,102 @@ impl Policy {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AclPolicy {
     Ancestor,
+    #[cfg(feature = "experimental-library-output")]
+    ExistingEdge,
     PrivateParent,
     NewObject,
+}
+
+fn open_drive(path: &Path, access: u32, share: u32) -> Result<(File, std::path::Components<'_>)> {
+    let invalid = Error::ArchiveDestination("expected an ordinary absolute drive path");
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(invalid);
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return Err(invalid);
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err(invalid);
+    }
+    let root = OpenOptions::new()
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(format!("{}:\\", char::from(letter)))?;
+    require_ntfs(&root)
+        .map_err(|_| Error::ArchiveUnsupported("a fixed local NTFS volume is required"))?;
+    inspect(&root, Kind::Directory)?;
+    Ok((root, parts))
+}
+
+/// Result of a read-only native review. Owns live handles, but does not attest
+/// ACL trust or confer publication authority.
+#[cfg(feature = "experimental-library-output")]
+pub enum ReviewedWindowsPath {
+    /// The requested directory was opened without following reparse points.
+    Directory(File),
+    /// A single missing edge, relative to the last opened directory.
+    Missing { ancestor: File, next: OsString },
+    /// A regular file obstructs the walk; both file and parent are held.
+    Obstructed {
+        ancestor: File,
+        next: OsString,
+        file: File,
+    },
+}
+
+/// Locate a library or selected parent without following reparse points,
+/// crossing volumes, or treating uninspectable components as absent.
+/// Review handles share deletion; revalidate identity when acquiring a job.
+#[cfg(feature = "experimental-library-output")]
+pub fn review_windows_path(path: &Path) -> Result<ReviewedWindowsPath> {
+    const ACCESS: u32 = INSPECT | FILE_TRAVERSE | FILE_LIST_DIRECTORY;
+    const REVIEW_SHARE: u32 = SHARE | FILE_SHARE_DELETE;
+    let (mut directory, parts) = open_drive(path, ACCESS, REVIEW_SHARE)?;
+    let volume = id(&directory)?.0;
+    // Validate the entire spelling before calling a prefix conclusively absent.
+    let names = parts
+        .map(|part| match part {
+            Component::Normal(leaf) => super::name(leaf).map_err(Error::ArchiveDestinationIo),
+            _ => Err(Error::ArchiveDestination("unsafe review path")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for name in names {
+        let opened = match open_relative(
+            &directory,
+            &mut wide(name),
+            ACCESS,
+            REVIEW_SHARE,
+            FILE_OPEN,
+            0,
+            null_mut(),
+        ) {
+            Ok(file) => file,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ReviewedWindowsPath::Missing {
+                    ancestor: directory,
+                    next: name.into(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        if id(&opened)?.0 != volume {
+            return Err(Error::ArchiveDestination("unexpected volume crossing"));
+        }
+        if opened.metadata()?.is_dir() {
+            inspect(&opened, Kind::Directory)?;
+            directory = opened;
+        } else {
+            inspect(&opened, Kind::File)?;
+            return Ok(ReviewedWindowsPath::Obstructed {
+                ancestor: directory,
+                next: name.into(),
+                file: opened,
+            });
+        }
+    }
+    Ok(ReviewedWindowsPath::Directory(directory))
 }
 
 fn wide(leaf: &str) -> Vec<u16> {
@@ -311,6 +466,14 @@ pub(super) fn id(file: &File) -> io::Result<Id> {
     Ok(Id(info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
+/// Query a live file or directory's volume serial and full 128-bit NTFS file ID.
+/// Compare only while holding both objects; IDs may be reused after deletion.
+#[cfg(feature = "experimental-library-output")]
+pub fn windows_file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+    let Id(volume, id) = id(file)?;
+    Ok((volume, id))
+}
+
 pub(super) fn same_volume(a: &File, b: &File) -> Result<bool> {
     Ok(id(a)?.0 == id(b)?.0)
 }
@@ -348,6 +511,9 @@ pub(super) fn exists(parent: &File, leaf: &str) -> io::Result<bool> {
     ) {
         Ok(_) => Ok(true),
         Err(Error::PrivateOutputWindowsDestination) => Ok(true),
+        Err(Error::Io(err)) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+            Ok(true)
+        }
         Err(Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(as_io(err)),
     }
@@ -391,6 +557,7 @@ fn disposition(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-archive-output")]
 pub(super) fn remove_child(parent: &File, leaf: &str, kind: Kind, expected: Id) -> io::Result<()> {
     let child = open(parent, leaf, FILE_READ_ATTRIBUTES | DELETE, options(kind))?;
     inspect(&child, kind)?;
@@ -400,8 +567,21 @@ pub(super) fn remove_child(parent: &File, leaf: &str, kind: Kind, expected: Id) 
     disposition(&child)
 }
 
+#[cfg(feature = "experimental-archive-output")]
 pub(super) fn remove_root(root: &File, _: &File, _: &str) -> io::Result<()> {
     disposition(root)
+}
+
+#[cfg(feature = "experimental-library-output")]
+pub(super) fn remove_file(file: &File, _: &File, _: &str) -> io::Result<()> {
+    disposition(file)
+}
+
+#[cfg(feature = "experimental-library-output")]
+pub(super) fn require_library_filesystem(_: &File) -> Result<()> {
+    // The enclosing chain already checked the volume root and rejected any
+    // crossing to a different volume, both at acquisition and on recheck.
+    Ok(())
 }
 
 pub(super) fn publish(root: &File, parent: &File, _: &str, target: &str) -> io::Result<()> {
@@ -436,7 +616,7 @@ pub(super) fn publish(root: &File, parent: &File, _: &str, target: &str) -> io::
         Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS) => Err(io::ErrorKind::AlreadyExists.into()),
         // NTFS can return ACCESS_DENIED for an occupied directory. This is
         // diagnostic only: no second rename follows this vacancy probe.
-        Some(ERROR_ACCESS_DENIED)
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
             if matches!(exists(parent, &String::from_utf16_lossy(&target)), Ok(true)) =>
         {
             Err(io::ErrorKind::AlreadyExists.into())
@@ -445,6 +625,7 @@ pub(super) fn publish(root: &File, parent: &File, _: &str, target: &str) -> io::
     }
 }
 
+#[cfg(feature = "experimental-archive-output")]
 pub(super) fn sync_directory(_: &File) -> io::Result<()> {
     // Files have been flushed. NTFS parent durability is not asserted.
     Ok(())

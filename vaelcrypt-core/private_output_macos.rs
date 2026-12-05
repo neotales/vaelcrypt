@@ -1,17 +1,13 @@
 //! Unlink an empty APFS file, then publish the completed plaintext by fd clone.
 
 #[cfg(feature = "experimental-private-output")]
-use std::{
-    ffi::{CStr, CString},
-    fs::File,
-    mem::MaybeUninit,
-    os::unix::ffi::OsStrExt,
-    path::Path,
-};
+use std::{ffi::CString, fs::File, os::unix::ffi::OsStrExt, path::Path};
 use std::{
     ffi::{c_int, c_void},
     io,
+    mem::MaybeUninit,
     os::fd::AsRawFd,
+    ptr::{NonNull, null_mut},
 };
 
 #[cfg(feature = "experimental-private-output")]
@@ -23,49 +19,88 @@ use crate::{Error, Result};
 #[cfg(feature = "experimental-private-output")]
 use crate::{crypto::publication_error, private_output_unix::Destination};
 
-// Darwin sys/acl.h; libc does not expose the extended ACL functions.
+// Darwin sys/{fcntl,stat,acl}.h; libc does not expose the filesec or ACL APIs.
 unsafe extern "C" {
-    fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+    fn filesec_init() -> *mut c_void;
+    fn filesec_free(security: *mut c_void);
+    #[cfg_attr(target_arch = "x86_64", link_name = "fstatx_np$INODE64")]
+    fn fstatx_np(fd: c_int, stat: *mut libc::stat, security: *mut c_void) -> c_int;
+    fn filesec_query_property(security: *mut c_void, property: c_int, valid: *mut c_int) -> c_int;
+    fn filesec_get_property(security: *mut c_void, property: c_int, value: *mut c_void) -> c_int;
     fn acl_get_entry(acl: *mut c_void, index: c_int, entry: *mut *mut c_void) -> c_int;
     fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
     fn acl_free(acl: *mut c_void) -> c_int;
 }
 
-struct Acl(*mut c_void);
+struct FileSec(NonNull<c_void>);
+
+impl Drop for FileSec {
+    fn drop(&mut self) {
+        // SAFETY: this allocation came from filesec_init and is owned by self.
+        unsafe { filesec_free(self.0.as_ptr()) };
+    }
+}
+
+pub(crate) struct Acl(NonNull<c_void>);
+
+impl Acl {
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+}
 
 impl Drop for Acl {
     fn drop(&mut self) {
-        // SAFETY: we own the non-null ACL returned by acl_get_fd_np.
-        unsafe { acl_free(self.0) };
+        // SAFETY: FILESEC_ACL extraction returned a new owned ACL allocation.
+        unsafe { acl_free(self.as_ptr()) };
     }
+}
+
+/// Read the extended ACL from the live fd; distinguish a missing ACL property
+/// from a failed stat, unavailable security support, or a failed ACL decode.
+pub(crate) fn read_acl(file: &impl AsRawFd) -> io::Result<Option<Acl>> {
+    const FILESEC_ACL: c_int = 5;
+    let fd = file.as_raw_fd();
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    let (mut valid, mut raw) = (0, null_mut::<c_void>());
+    // SAFETY: the fd remains live, and each output is valid writable storage
+    // for the requested ABI type. RAII releases the filesec on all paths.
+    unsafe {
+        if libc::fpathconf(fd, libc::_PC_EXTENDED_SECURITY_NP) != 1 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let security = FileSec(NonNull::new(filesec_init()).ok_or_else(io::Error::last_os_error)?);
+        if fstatx_np(fd, stat.as_mut_ptr(), security.0.as_ptr()) != 0
+            || filesec_query_property(security.0.as_ptr(), FILESEC_ACL, &mut valid) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if valid == 0 {
+            return Ok(None);
+        }
+        if filesec_get_property(security.0.as_ptr(), FILESEC_ACL, (&raw mut raw).cast()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // FILESEC_REMOVE_ACL (void *1) is not an allocated ACL, and is not
+        // expected as the property of a live file populated by fstatx_np.
+        if raw.addr() == 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    NonNull::new(raw)
+        .map(|raw| Some(Acl(raw)))
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 /// Require affirmative extended security support and fd-based ACL evidence.
 /// Ancestors may have deny-only ACLs; the clone parent and source must have none.
 pub(crate) fn require_acl(fd: &impl AsRawFd, require_empty: bool) -> Result<()> {
-    const ACL_TYPE_EXTENDED: c_int = 0x100;
     const ACL_FIRST_ENTRY: c_int = 0;
     const ACL_NEXT_ENTRY: c_int = -1;
     const ACL_EXTENDED_DENY: c_int = 2;
-    // SAFETY: the borrowed descriptor remains live throughout these calls.
-    let acl = unsafe {
-        if libc::fpathconf(fd.as_raw_fd(), libc::_PC_EXTENDED_SECURITY_NP) != 1 {
-            return Err(Error::PrivateOutputMacDestination);
-        }
-        // Do not interpret stale errno as ACL evidence.
-        *libc::__error() = 0;
-        acl_get_fd_np(fd.as_raw_fd(), ACL_TYPE_EXTENDED)
+    let Some(acl) = read_acl(fd).map_err(|_| Error::PrivateOutputMacDestination)? else {
+        return Ok(());
     };
-    if acl.is_null() {
-        // On an extended-security-capable filesystem, Darwin FILESEC_ACL
-        // reports ENOENT when the ACL property is absent on the opened object.
-        return if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-            Ok(())
-        } else {
-            Err(Error::PrivateOutputMacDestination)
-        };
-    }
-    let acl = Acl(acl);
     let mut index = ACL_FIRST_ENTRY;
     loop {
         let mut entry = std::ptr::null_mut();
@@ -73,7 +108,7 @@ pub(crate) fn require_acl(fd: &impl AsRawFd, require_empty: bool) -> Result<()> 
         // SAFETY: the ACL remains live; entry and tag are writable outputs.
         unsafe {
             *libc::__error() = 0;
-            let status = acl_get_entry(acl.0, index, &mut entry);
+            let status = acl_get_entry(acl.as_ptr(), index, &mut entry);
             if status == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
                 return Ok(()); // Darwin reports the end of the ACL as EINVAL.
             }
@@ -90,6 +125,29 @@ pub(crate) fn require_acl(fd: &impl AsRawFd, require_empty: bool) -> Result<()> 
     }
 }
 
+/// Check the opened mount rather than trusting the displayed pathname.
+#[cfg(any(
+    feature = "experimental-private-output",
+    feature = "experimental-archive-output",
+    feature = "experimental-library-output"
+))]
+pub(crate) fn require_local_apfs(directory: &impl AsRawFd) -> io::Result<()> {
+    let mut fs = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the directory fd is live and fs points to writable statfs storage.
+    if unsafe { libc::fstatfs(directory.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatfs succeeded and initialized fs.
+    let fs = unsafe { fs.assume_init() };
+    let fs_mask = (libc::MNT_LOCAL | libc::MNT_IGNORE_OWNERSHIP) as u32;
+    if fs.f_flags & fs_mask != libc::MNT_LOCAL as u32
+        || !fs.f_fstypename.map(|c| c as u8).starts_with(b"apfs\0")
+    {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
 #[cfg(feature = "experimental-private-output")]
 pub(crate) fn publish(
     path: &Path,
@@ -101,27 +159,9 @@ pub(crate) fn publish(
     let name = CString::new(dest.name().as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let directory = dest.directory();
-    let mut fs = MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: the directory fd is live and fs points to writable statfs storage.
-    if unsafe { libc::fstatfs(directory.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    // SAFETY: fstatfs succeeded and initialized fs.
-    let fs = unsafe { fs.assume_init() };
-    let is_apfs = CStr::from_bytes_until_nul(
-        // SAFETY: c_char is byte-sized, and the array was initialized above.
-        unsafe {
-            std::slice::from_raw_parts(fs.f_fstypename.as_ptr().cast(), fs.f_fstypename.len())
-        },
-    ) == Ok(c"apfs");
-    let fs_mask = (libc::MNT_LOCAL | libc::MNT_IGNORE_OWNERSHIP) as u32;
     let stat = fstat(directory).map_err(io::Error::from)?;
     // APFS clones inherit destination ACLs even with a mode-0600 source.
-    if !is_apfs
-        || fs.f_flags & fs_mask != libc::MNT_LOCAL as u32
-        || stat.st_uid != geteuid().as_raw()
-        || stat.st_mode & 0o022 != 0
-    {
+    if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
         return Err(Error::PrivateOutputMacDestination);
     }
     let mut random = [0; 16];

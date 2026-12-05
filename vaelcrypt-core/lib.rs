@@ -50,7 +50,10 @@ mod native_archive;
 #[cfg(any(
     target_os = "linux",
     all(
-        feature = "experimental-archive-output",
+        any(
+            feature = "experimental-archive-output",
+            feature = "experimental-library-output"
+        ),
         any(target_os = "macos", windows)
     )
 ))]
@@ -66,7 +69,8 @@ mod private_output_unix;
     windows,
     any(
         feature = "experimental-private-output",
-        feature = "experimental-archive-output"
+        feature = "experimental-archive-output",
+        feature = "experimental-library-output"
     )
 ))]
 mod private_output_windows;
@@ -75,10 +79,58 @@ mod remote;
 mod sender;
 mod zip_export;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-library-output",
+        any(target_os = "macos", windows)
+    )
+))]
+pub use native_archive::create_archive_to;
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-library-output",
+        any(target_os = "macos", windows)
+    )
+))]
 pub use platform_tree::VerifiedCiphertextTarget;
-#[cfg(target_os = "linux")]
-pub use {native_archive::create_archive_to, zip_export::create_recipient_zip_to};
+#[cfg(all(windows, feature = "experimental-library-output"))]
+pub use platform_tree::{ReviewedWindowsPath, review_windows_path, windows_file_identity};
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-library-output",
+        feature = "experimental-archive-output",
+        any(target_os = "macos", windows)
+    )
+))]
+pub use zip_export::create_recipient_zip_to;
+
+/// Whether this build includes retained ciphertext targets. APFS and NTFS
+/// opt-ins are for native qualification, not indications of release support.
+pub const VERIFIED_CIPHERTEXT_OUTPUT_AVAILABLE: bool = cfg!(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-library-output",
+        any(target_os = "macos", windows)
+    )
+));
+
+/// Whether a leaf is in the publisher's reserved staging namespace. Readers
+/// must not treat such entries as committed output or delete them by name.
+pub fn is_ciphertext_stage_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    let prefix = b".vaelcrypt-stage-";
+    name.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        || (cfg!(windows)
+            && name.len() == 12
+            && matches!(name[0], b'0' | b'1')
+            && name[1..8].iter().all(u8::is_ascii_hexdigit)
+            && name[8..11].eq_ignore_ascii_case(b".VC")
+            && name[11].is_ascii_hexdigit())
+}
 
 pub use age::{Callbacks, NoCallbacks, secrecy::SecretString};
 pub use archive::{encrypt_bundle, encrypt_bundle_with_progress};

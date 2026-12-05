@@ -41,7 +41,7 @@ pub enum ArchiveError {
         cleanup: io::Error,
     },
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, feature = "experimental-library-output")))]
     #[error("ciphertext staging file is reachable from an input tree")]
     StagingInInput,
 
