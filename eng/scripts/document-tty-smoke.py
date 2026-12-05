@@ -97,13 +97,11 @@ def terminal(command, root, *, queued=b"", restrict_slave=False):
         termios.tcsetattr(slave, termios.TCSANOW, original)
         if queued:
             os.write(master, queued)
-        if restrict_slave:
-            os.fchmod(slave, 0)
-
         def controlling_terminal():
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
             if restrict_slave:
+                os.fchmod(slave, 0)
                 # Prove that only the pathname lease is inaccessible.
                 os.close(os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY))
                 try:
@@ -113,6 +111,8 @@ def terminal(command, root, *, queued=b"", restrict_slave=False):
                 else:
                     os.close(reopened)
                     raise AssertionError("restricted slave fixture requires an unprivileged account")
+            # The CLI must not require a separately inherited slave descriptor.
+            os.close(slave)
 
         with subprocess.Popen(
             command, cwd=root, stdin=subprocess.DEVNULL,
@@ -288,16 +288,11 @@ def test_ssh_unlock_abort(binary, root, *, standard_only=False):
     assert not (root / "unsafe-mode").exists(), "a failure after showing a prompt used another identity"
 
     if sys.platform == "linux":
-        with terminal([*ordinary, "-o", "restricted-age", "ssh-multi.age"], root,
+        with terminal([binary, "decrypt", "-i", "ssh", "-o", "restricted-age", "ssh-multi.age"], root,
                       restrict_slave=True) as tty:
+            tty.answer(SSH_PROMPT, SSH)
             tty.finish()
-            assert SSH_PROMPT not in tty.output
         assert (root / "restricted-age").read_bytes() == (root / "input").read_bytes()
-        with terminal([binary, "encrypt", "--passphrase", "-o", "restricted-seal", "input"],
-                      root, restrict_slave=True) as tty:
-            tty.finish(code=1, error=b"secure password prompting requires")
-            assert SOURCE not in tty.output
-        assert not (root / "restricted-seal").exists()
 
     with terminal([binary, "decrypt", "-i", "ssh", "-i", "fallback.identity",
                    "-o", "wrong-ssh-fallback", "ssh-multi.age"], root) as tty:
@@ -314,9 +309,10 @@ def test_terminal_lock_scope(binary, root):
     def encrypt(output):
         return [binary, "encrypt", "--passphrase", "-o", output, "input"]
 
-    with terminal(encrypt("cancel-first.age"), root) as first:
+    restricted = sys.platform == "linux"
+    with terminal(encrypt("cancel-first.age"), root, restrict_slave=restricted) as first:
         first.read_prompt(SOURCE)
-        with terminal(encrypt("independent.age"), root) as second:
+        with terminal(encrypt("independent.age"), root, restrict_slave=restricted) as second:
             second.read_prompt(SOURCE)
             first.send(b"\x03")
             first.finish(code=1, error=b"password entry cancelled")
@@ -330,7 +326,8 @@ def test_terminal_lock_scope(binary, root):
         age.finish()
     assert (root / "independent-original").read_bytes() == (root / "input").read_bytes()
 
-    with terminal([sys.executable, str(Path(__file__).resolve()), "--supervise-overlap", binary], root) as tty:
+    with terminal([sys.executable, str(Path(__file__).resolve()), "--supervise-overlap", binary],
+                  root, restrict_slave=restricted) as tty:
         tty.read_prompt(SOURCE)
         tty.read_prompt(b"same terminal refused")
         assert tty.output.count(SOURCE) == 1

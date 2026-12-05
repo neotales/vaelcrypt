@@ -9,6 +9,7 @@ use std::{
     time::Instant,
 };
 
+#[cfg(target_os = "macos")]
 use rustix::fs::{FlockOperation, flock};
 use rustix::termios::{
     LocalModes, OptionalActions, QueueSelector, Termios, tcflush, tcgetattr, tcgetpgrp, tcsetattr,
@@ -104,6 +105,8 @@ fn prompt_with_limit(tty: &File, label: &str, limit: usize) -> Result<Secret> {
     let _terminal_lock = TerminalLock::acquire(tty).map_err(Error::preflight)?;
     // Once signals are armed, every error is fatal to the whole operation.
     let signals = PromptSignals::new()?;
+    signals.check_cancelled()?;
+    check_foreground(tty)?;
     let original = tcgetattr(tty).map_err(|_| Error::Terminal)?;
     let mut raw = original.clone();
     raw.make_raw();
@@ -179,100 +182,64 @@ fn check_single_thread() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-struct TerminalLock(File);
+struct TerminalLock<'a> {
+    tty: &'a File,
+    offset: libc::off_t,
+}
 
 #[cfg(target_os = "linux")]
-impl TerminalLock {
-    fn acquire(tty: &File) -> Result<Self> {
-        use rustix::{
-            fs::{FileType, fstat, fstatfs, major, minor},
-            termios::tcgetsid,
-        };
-        use std::path::{Component, Path};
+impl<'a> TerminalLock<'a> {
+    fn acquire(tty: &'a File) -> Result<Self> {
+        use rustix::fs::{FileType, fstat, major, minor};
 
-        // linux/magic.h: check the filesystem, not just the path spelling.
-        const DEVPTS_MAGIC: u64 = 0x1cd1;
-        const SYSFS_MAGIC: u64 = 0x6265_6572;
+        // Linux /dev/tty is character device 5:0. Only use that common inode
+        // as the registry, not an arbitrary terminal path or a writable lock
+        // file. The file description used here is also used for password I/O.
+        let stat = fstat(tty).map_err(|_| Error::Terminal)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::CharacterDevice
+            || (major(stat.st_rdev), minor(stat.st_rdev)) != (5, 0)
+        {
+            return Err(Error::Terminal);
+        }
         let mut device = 0_u32;
         // SAFETY: TIOCGDEV writes the underlying tty's encoded unsigned dev_t.
         if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGDEV, &mut device) } != 0 {
             return Err(Error::Terminal);
         }
-        // Linux new_decode_dev(), also used for tty_nr in procfs.
-        let device_major = (device >> 8) & 0x0fff;
-        let device_minor = (device & 0xff) | ((device >> 12) & 0x0f_ff00);
-        let open = |path: &Path| {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_NOFOLLOW)
-                .open(path)
-                .map_err(|_| Error::Terminal)
-        };
-        let session = tcgetsid(tty).map_err(|_| Error::Terminal)?;
-        let matches_terminal = |candidate: &File| {
-            fstat(candidate).is_ok_and(|stat| {
-                FileType::from_raw_mode(stat.st_mode) == FileType::CharacterDevice
-                    && major(stat.st_rdev) == device_major
-                    && minor(stat.st_rdev) == device_minor
-            }) && tcgetsid(candidate) == Ok(session)
-        };
-        let node = if (136..=143).contains(&device_major) {
-            let number = (device_major - 136) * 256 + device_minor;
-            let file = open(Path::new("/dev/pts").join(number.to_string()).as_path())?;
-            if !fstatfs(&file).is_ok_and(|stat| stat.f_type as u64 == DEVPTS_MAGIC)
-                || !matches_terminal(&file)
-            {
-                return Err(Error::Terminal);
-            }
-            file
-        } else {
-            // Use the actual kernel device name for virtual and physical
-            // consoles. Never flock the shared /dev/tty alias.
-            let description = File::open(format!(
-                "/sys/dev/char/{device_major}:{device_minor}/uevent"
-            ))
-            .map_err(|_| Error::Terminal)?;
-            if !fstatfs(&description).is_ok_and(|stat| stat.f_type as u64 == SYSFS_MAGIC) {
-                return Err(Error::Terminal);
-            }
-            let mut data = String::new();
-            description
-                .take(8193)
-                .read_to_string(&mut data)
-                .map_err(|_| Error::Terminal)?;
-            let name = data
-                .lines()
-                .find_map(|line| line.strip_prefix("DEVNAME="))
-                .filter(|name| !name.is_empty() && data.len() <= 8192)
-                .ok_or(Error::Terminal)?;
-            let relative = Path::new(name);
-            if !relative
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-            {
-                return Err(Error::Terminal);
-            }
-            let file = open(&Path::new("/dev").join(relative))?;
-            if !matches_terminal(&file) {
-                return Err(Error::Terminal);
-            }
-            file
-        };
-        flock(&node, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
-            if error == rustix::io::Errno::WOULDBLOCK {
-                Error::Busy
-            } else {
-                Error::Terminal
-            }
-        })?;
-        Ok(Self(node))
+        // Each real terminal device number gets one byte in the common inode.
+        // No reopening the underlying node: even mode-000 PTY slaves can
+        // have a usable controlling terminal. Separate devpts instances can
+        // reuse device numbers, so those particular PTYs may contend.
+        let offset = device as libc::off_t;
+        if offset < 0 {
+            return Err(Error::Terminal);
+        }
+        Self::apply(tty, offset, libc::F_WRLCK as libc::c_short)?;
+        Ok(Self { tty, offset })
+    }
+
+    fn apply(tty: &File, offset: libc::off_t, kind: libc::c_short) -> Result<()> {
+        // SAFETY: zero is the required l_pid for OFD locks and initializes
+        // any platform-specific fields. fcntl takes a live fd and flock pointer.
+        let mut range: libc::flock = unsafe { std::mem::zeroed() };
+        range.l_type = kind;
+        range.l_whence = libc::SEEK_SET as libc::c_short;
+        range.l_start = offset;
+        range.l_len = 1;
+        if unsafe { libc::fcntl(tty.as_raw_fd(), libc::F_OFD_SETLK, &range) } != 0 {
+            return match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EACCES | libc::EAGAIN) => Err(Error::Busy),
+                _ => Err(Error::Terminal),
+            };
+        }
+        Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for TerminalLock {
+impl Drop for TerminalLock<'_> {
     fn drop(&mut self) {
-        let _ = flock(&self.0, FlockOperation::Unlock);
+        let _ = Self::apply(self.tty, self.offset, libc::F_UNLCK as libc::c_short);
     }
 }
 

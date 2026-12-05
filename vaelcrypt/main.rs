@@ -145,8 +145,8 @@ Options:
   never uses it. '--no-self' skips auto-inclusion and does not remove explicit keys.
   Prefer dedicated age keys; SSH RSA is intended for offline interoperability.
   Password prompts require a foreground controlling terminal on Linux or
-  macOS, or an attached Windows console. Linux requires procfs and a
-  verifiable terminal device in devpts or via sysfs.
+  macOS, or an attached Windows console. Linux requires procfs and
+  open-file-description locks on the controlling /dev/tty device.
   macOS requires the session owner and a private per-user temporary directory.
   On macOS and Windows, ordinary age commands can prompt, including to
   unlock an SSH identity. The .vcrypt commands require
