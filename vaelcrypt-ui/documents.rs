@@ -142,6 +142,11 @@ impl DocumentSource {
         self.reviewed_file.is_some()
     }
 
+    /// The spelling actually revalidated by this source capability.
+    pub(crate) fn requested_path(&self) -> PathBuf {
+        self.root.join(&self.name)
+    }
+
     /// Open the same regular document for the worker or refuse a stale or linked source.
     pub(crate) fn open(&self) -> io::Result<std::fs::File> {
         Ok(self.open_cap()?.into_std())
@@ -516,6 +521,20 @@ pub(crate) struct Inventory {
     root_handle: Arc<Dir>,
 }
 
+impl Inventory {
+    fn source(&self, root: &Path, row: &Document) -> DocumentSource {
+        DocumentSource {
+            root: root.to_owned(),
+            root_object: self.root_object,
+            root_handle: self.root_handle.clone(),
+            name: row.name.clone(),
+            stamp: row.stamp,
+            reviewed_file: None,
+            library: true,
+        }
+    }
+}
+
 pub(crate) enum Problem {
     Read(io::ErrorKind),
     Create(&'static str),
@@ -536,6 +555,9 @@ pub(crate) struct Documents {
     pub(crate) search: TextEdit,
     pub(crate) filter: Filter,
     pub(crate) detail: Option<usize>,
+    pub(crate) detail_preview: Option<Result<vaelcrypt_core::DeclaredDocumentHeader, &'static str>>,
+    preview_request: Option<Arc<()>>,
+    preview_worker_active: bool,
 }
 
 impl Documents {
@@ -584,6 +606,9 @@ impl Default for Documents {
             search: TextEdit::new(""),
             filter: Filter::default(),
             detail: None,
+            detail_preview: None,
+            preview_request: None,
+            preview_worker_active: false,
         }
     }
 }
@@ -1156,6 +1181,8 @@ impl State {
         docs.scan_cancel = Some(stop.clone());
         docs.notice = None;
         docs.detail = None;
+        docs.detail_preview = None;
+        docs.preview_request = None;
         if std::thread::Builder::new()
             .name("ciphertext-inventory".into())
             .spawn(move || {
@@ -1260,6 +1287,8 @@ impl State {
         docs.chooser_pin = chooser_pin;
         docs.inventory = None;
         docs.detail = None;
+        docs.detail_preview = None;
+        docs.preview_request = None;
         docs.problem = None;
         docs.notice = None;
         self.scan_documents(false, false);
@@ -1292,8 +1321,85 @@ impl State {
         self.handoff_document(archive, false, tx);
     }
 
-    /// Transfer one recognized wrapper to the keyless, explicitly selected Queue mode.
+    /// Select a visible inventory row and independently inspect bound headers.
+    /// The worker reopens the reviewed file without following links. A stale
+    /// result is dropped when the user goes back or refreshes.
+    pub(crate) fn select_document_detail(&mut self, revision: u64, index: usize, tx: &mut Tx) {
+        let docs = &mut self.documents;
+        if self.page != Page::Documents
+            || docs.revision != revision
+            || docs.loading
+            || docs.problem.is_some()
+            || crate::filter::Pattern::parse(&docs.search.text).is_err()
+        {
+            return;
+        }
+        let (Some(root), Some(inventory)) = (&docs.root, &docs.inventory) else {
+            return;
+        };
+        let Some(row) = inventory.rows.get(index) else {
+            return;
+        };
+        docs.detail = Some(index);
+        docs.detail_preview = None;
+        docs.preview_request = None;
+        tx.focus("document-back", true);
+        if row.kind != Kind::Bound {
+            return;
+        }
+        if docs.preview_worker_active {
+            docs.detail_preview = Some(Err(
+                "Another header read is still running. Go back and retry.",
+            ));
+            return;
+        }
+        let source = inventory.source(root, row);
+        let Some(handle) = self.handle.clone() else {
+            docs.detail_preview = Some(Err("Couldn’t start header inspection."));
+            return;
+        };
+        let request = Arc::new(());
+        docs.preview_request = Some(request.clone());
+        docs.preview_worker_active = true;
+        if std::thread::Builder::new().name("document-header".into()).spawn(move || {
+            let preview = source.open()
+                .map_err(|_| "The document changed or couldn’t be opened. Refresh Documents and select it again.")
+                .and_then(|file| vaelcrypt_core::inspect_document_header(file).map_err(|error| match error {
+                    vaelcrypt_core::Error::DocumentUnsupported => "This .vcrypt version or encryption suite is not supported.",
+                    vaelcrypt_core::Error::Io(_) => "Couldn’t read the public header. Check access and refresh Documents.",
+                    _ => "The public header is invalid or incomplete. The encrypted body was not checked.",
+                }));
+            handle.update(move |state, _| {
+                let docs = &mut state.documents;
+                docs.preview_worker_active = false;
+                if docs.preview_request.as_ref().is_some_and(|active| Arc::ptr_eq(active, &request)) {
+                    docs.preview_request = None;
+                    docs.detail_preview = Some(preview);
+                }
+            });
+        }).is_err() {
+            docs.preview_worker_active = false;
+            docs.preview_request = None;
+            docs.detail_preview = Some(Err("Couldn’t start header inspection."));
+        }
+    }
+
+    /// Close the current detail and discard any pending preview result.
+    pub(crate) fn back_from_document(&mut self, tx: &mut Tx) {
+        self.documents.preview_request = None;
+        self.documents.detail_preview = None;
+        if let Some(i) = self.documents.detail.take() {
+            let key = format!("document-{i}");
+            tx.scroll_into_view_in("documents-list", &key);
+            tx.focus_when_shown(key, true);
+        }
+    }
+
+    /// Transfer one recognized wrapper to Queue for optional recovery or export.
     pub(crate) fn queue_bound_document(&mut self, tx: &mut Tx) {
+        if !adapter::VERIFIED_OUTPUT_AVAILABLE {
+            return;
+        }
         self.handoff_document(false, true, tx);
     }
 
@@ -1330,15 +1436,7 @@ impl State {
             );
             return;
         }
-        let source = DocumentSource {
-            root: root.clone(),
-            root_object: inventory.root_object,
-            root_handle: inventory.root_handle.clone(),
-            name: row.name.clone(),
-            stamp: row.stamp,
-            reviewed_file: None,
-            library: true,
-        };
+        let source = inventory.source(root, row);
         let path = root.join(&row.name);
         if source.open().is_err() {
             self.documents.notice =
@@ -1378,14 +1476,15 @@ impl State {
                 Some("Couldn’t add the checked document. Refresh and select it again.");
             return;
         };
-        let entry = &mut self.queue[index];
-        if entry.saved_to.is_some() {
+        if self.queue[index].saved_to.is_some() {
             self.documents.notice = Some(
                 "This entry already saved output in Queue. Remove it there before adding it again.",
             );
             return;
         }
-        entry.document_source = Some(source);
+        self.clear_export_review();
+        self.document_preview = None;
+        self.queue[index].assign_document(source);
         self.navigate(Page::Queue, tx);
         self.queue_notice = Some(if bound {
             "Documents handoff is pending only. Inspect the declared header, or explicitly choose recovery or export."
@@ -2562,6 +2661,96 @@ mod tests {
             assert!(s.documents.notice.unwrap().contains("already saved"));
             assert!(s.queue[0].document_source.is_none());
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bound_handoff_normalizes_export_review_and_retains_source_across_seal() {
+        use crate::adapter::{Failure, FileFormat, Job, Operation, OutputPolicy};
+        use rune::{Env, Runtime, TextEdit};
+
+        let temp = fixture_root();
+        let library = temp.path().join("docs");
+        fs::create_dir(&library).unwrap();
+        let actual = library.join("selected.vcrypt");
+        let alias = temp.path().join("other-name.vcrypt");
+        fs::write(
+            &actual,
+            b"vaelcrypt:\x01\x00\x21\x01\0\0\0\0\0\0\0\0\x0atext/plain",
+        )
+        .unwrap();
+        fs::hard_link(&actual, &alias).unwrap();
+        let mut rt = Runtime::new(
+            State {
+                page: Page::Documents,
+                documents: Documents {
+                    native_root: Some(library.clone()),
+                    root: Some(library.clone()),
+                    detail: Some(0),
+                    inventory: Some(inventory(&library).unwrap()),
+                    ..Documents::default()
+                },
+                ..State::default()
+            },
+            crate::view::render,
+            (700.0, 1100.0),
+            Env::default(),
+        );
+        let key = age::x25519::Identity::generate().to_public().to_string();
+        rt.update(|s, tx| {
+            s.set_mode(Mode::Decrypt);
+            s.select_document_action(DocumentAction::ExportAge);
+            s.add_sources(std::slice::from_ref(&alias));
+            s.queue_bound_document(tx);
+        });
+        assert!(rt.state.page == Page::Queue);
+        assert_eq!(rt.state.queue.len(), 1);
+        fs::remove_file(&alias).unwrap();
+        fs::write(&alias, b"unrelated synthetic replacement").unwrap();
+        rt.update(|s, tx| {
+            *s.edit_export_recipients() = TextEdit::new(&key);
+            s.start(tx);
+        });
+        let review = rt.state.export_review.as_ref().unwrap();
+        assert_eq!(review.path, actual);
+        assert_eq!(review.destination, library.join("selected.vcrypt.age"));
+
+        rt.update(|s, _| {
+            s.set_mode(Mode::Encrypt);
+            s.select_document_action(DocumentAction::Seal);
+        });
+        assert!(rt.state.export_review.is_none());
+        let entry = &rt.state.queue[0];
+        let subject = entry
+            .document_source
+            .as_ref()
+            .expect("seal keeps the checked handoff");
+        assert_eq!(entry.source, actual);
+        assert!(subject.open().is_ok());
+        fs::rename(&actual, library.join("prior")).unwrap();
+        std::os::unix::fs::symlink(alias, &actual).unwrap();
+        let fence = LibraryReview::for_documents(&rt.state.documents)
+            .inspect()
+            .unwrap();
+        let destination = library.join("sealed.vcrypt");
+        assert_eq!(
+            adapter::run_checked_format(
+                Job {
+                    source: actual,
+                    destination: destination.clone(),
+                    operation: Operation::EncryptRecipients(vec![key.parse().unwrap()])
+                },
+                Some(subject),
+                OutputPolicy {
+                    fence: &fence,
+                    selection: None
+                },
+                FileFormat::Seal("text/plain".into()),
+                |_| {}
+            ),
+            Err(Failure::DocumentSource)
+        );
+        assert!(!destination.exists());
     }
 
     #[cfg(unix)]

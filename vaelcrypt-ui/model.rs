@@ -136,6 +136,20 @@ pub(crate) struct Entry {
     pub(crate) document_source: Option<crate::documents::DocumentSource>,
 }
 
+impl Entry {
+    /// Keep display and default output based on the actual attested spelling.
+    /// A hard-link alias does not carry prior exact-output selections forward.
+    pub(crate) fn assign_document(&mut self, source: DocumentSource) {
+        let path = source.requested_path();
+        if path != self.source {
+            self.source = path;
+            self.destination_overrides = Default::default();
+        }
+        self.result = None;
+        self.document_source = Some(source);
+    }
+}
+
 pub(crate) struct State {
     pub(crate) handle: Option<AppHandle<Self>>,
     pub(crate) mode: Mode,
@@ -387,6 +401,10 @@ impl State {
             self.phase = Phase::Error(adapter::Failure::DocumentSource.message());
             return;
         };
+        if source.requested_path() != path {
+            self.phase = Phase::Error(adapter::Failure::DocumentSource.message());
+            return;
+        }
         let output = self
             .explicit_entry(entry)
             .or(self.explicit_folder())
@@ -1065,6 +1083,17 @@ impl State {
         {
             return;
         }
+        if self.packing()
+            && self
+                .queue
+                .iter()
+                .any(|entry| entry.saved_to.is_none() && entry.document_source.is_some())
+        {
+            self.phase = Phase::Error(
+                "Packing cannot use checked Documents handoffs. Remove those entries or select a single-file operation. No files were processed.",
+            );
+            return;
+        }
         let has_unpinned_output = if self.packing() {
             self.explicit_archive()
                 .or(self.explicit_folder())
@@ -1263,12 +1292,6 @@ impl State {
                             destination: destination.clone(),
                             operation: operation.clone(),
                         };
-                        let document = document.filter(|_| {
-                            matches!(
-                                operation,
-                                Operation::DecryptPassphrase(_) | Operation::DecryptIdentity { .. }
-                            )
-                        });
                         adapter::run_checked_format(
                             job,
                             document.as_ref(),

@@ -46,9 +46,10 @@ fixtures = {
     "seal": [tap(0.1, "format-document"), drop(0.3, "original"), tap(0.7, "key-mode"),
              tap(0.9, "include-sender"), tap(1.1, "recipient"), paste(1.3, source),
              tap(1.6, "start")],
-    "catalog": [tap(0.1, "nav-documents"), tap(1.0, "documents-search"),
-                paste(1.2, "renamed"), tap(1.5, "document-1"),
-                tap(1.9, "document-queue-bound"), tap(2.3, "inspect-0")],
+    "catalog": [drop(0.1, "original"), tap(0.4, "nav-documents"), tap(1.2, "documents-search"),
+                paste(1.4, "renamed"), tap(1.8, "document-1")],
+    "catalog-queue": [drop(0.1, "original"), tap(0.4, "nav-documents"), tap(1.5, "document-1"),
+                      tap(2.2, "nav-queue")],
     "recover": load("recover/input.vcrypt") + [tap(0.7, "document-recover")] + unlock(1.0) + [
         tap(1.8, "start")],
     "review": review("input.vcrypt"),
@@ -91,6 +92,10 @@ render catalog 195
 grep -Fq 'Declared / unverified' "$work/catalog-tree.json"
 grep -Fq 'MIME: application/octet-stream' "$work/catalog-tree.json"
 grep -Fq 'encrypted body not checked' "$work/catalog-tree.json"
+render catalog-queue 190
+grep -Fq 'Encrypt queue' "$work/catalog-queue-tree.json"
+grep -Fq '1 pending or failed' "$work/catalog-queue-tree.json"
+test ! -e "$work/original.age"
 test ! -e "$docs/renamed.recovered"
 
 render recover 175

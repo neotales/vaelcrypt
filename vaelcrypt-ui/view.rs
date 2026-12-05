@@ -422,6 +422,8 @@ fn document_controls(s: &State, p: &Palette) -> El {
         .children((document && !open).then(|| col().gap(8.0)
             .child(ink("Anyone holding a .vcrypt file can read its declared MIME and UTC encryption time, even after renaming it. Use Standard .age to avoid this disclosure.", BODY, p.warning).wrap())
             .child(field(p, "document-mime", "Declared MIME for this queue", &s.document_mime, enabled, |s| &mut s.document_mime))))
+        .children((!open && !adapter::VERIFIED_OUTPUT_AVAILABLE).then(|| ink(
+            format!(".vcrypt sealing is unavailable. {}", adapter::VERIFIED_OUTPUT_UNAVAILABLE), BODY, p.quiet).wrap()))
         .children((document && open).then(|| col().gap(8.0)
             .child(ink("Inspect needs no key and does not check the encrypted body. Recover and export authenticate the actual input again.", BODY, p.quiet).wrap())
             .child(row().w_full().flex_wrap().gap(8.0).role("radiogroup").label("Document action").focus_group()
@@ -431,7 +433,8 @@ fn document_controls(s: &State, p: &Palette) -> El {
                     enabled && adapter::PRIVATE_OUTPUT_AVAILABLE, |s, _| s.select_document_action(DocumentAction::Recover)))
                 .child(choice(p, "document-export", "Export standard age", s.document_action == DocumentAction::ExportAge,
                     enabled && adapter::VERIFIED_OUTPUT_AVAILABLE, |s, _| s.select_document_action(DocumentAction::ExportAge))))
-            .children((!adapter::PRIVATE_OUTPUT_AVAILABLE).then(|| ink("Private recovery is unavailable in this build.", BODY, p.quiet).wrap()))))
+            .children((!adapter::PRIVATE_OUTPUT_AVAILABLE).then(|| ink(adapter::PRIVATE_OUTPUT_UNAVAILABLE, BODY, p.quiet).wrap()))
+            .children((!adapter::VERIFIED_OUTPUT_AVAILABLE).then(|| ink(format!("Export is unavailable. {}", adapter::VERIFIED_OUTPUT_UNAVAILABLE), BODY, p.quiet).wrap()))))
 }
 
 fn document_preview(
@@ -453,41 +456,47 @@ fn document_preview(
         .fill(p.surface)
         .child(ink(name, LABEL, p.ink).wrap_anywhere());
     match preview {
-        Ok(header) => panel
-            .child(
-                ink(
-                    "Declared / unverified · encrypted body not checked",
-                    LABEL,
-                    p.warning,
-                )
-                .wrap(),
-            )
-            .child(
-                ink(
-                    format!(
-                        "Format version: {} · suite {} (binary age v1 with header binding)",
-                        header.format_version(),
-                        header.suite_id()
-                    ),
-                    BODY,
-                    p.ink,
-                )
-                .wrap(),
-            )
-            .child(ink(format!("MIME: {}", header.media_type()), BODY, p.ink).wrap_anywhere())
-            .child(
-                ink(
-                    format!(
-                        "Encryption time (UTC): {}",
-                        header.encryption_datetime_utc()
-                    ),
-                    BODY,
-                    p.ink,
-                )
-                .wrap(),
-            ),
+        Ok(header) => panel.child(document_header_claims(p, header)),
         Err(message) => panel.child(ink(*message, BODY, p.warning).wrap().role("status")),
     }
+}
+
+fn document_header_claims(p: &Palette, header: &vaelcrypt_core::DeclaredDocumentHeader) -> El {
+    col()
+        .gap(6.0)
+        .child(
+            ink(
+                "Declared / unverified · encrypted body not checked",
+                LABEL,
+                p.warning,
+            )
+            .wrap()
+            .role("status"),
+        )
+        .child(
+            ink(
+                format!(
+                    "Format version: {} · suite {} (binary age v1 with header binding)",
+                    header.format_version(),
+                    header.suite_id()
+                ),
+                BODY,
+                p.ink,
+            )
+            .wrap(),
+        )
+        .child(ink(format!("MIME: {}", header.media_type()), BODY, p.ink).wrap_anywhere())
+        .child(
+            ink(
+                format!(
+                    "Encryption time (UTC): {}",
+                    header.encryption_datetime_utc()
+                ),
+                BODY,
+                p.ink,
+            )
+            .wrap(),
+        )
 }
 
 fn export_controls(s: &State, p: &Palette) -> El {

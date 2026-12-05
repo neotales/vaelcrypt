@@ -36,6 +36,22 @@ pub(crate) const LIBRARY_FILESYSTEM: &str = if cfg!(target_os = "linux") {
     "Experimental library output requires fixed local NTFS with trusted ACLs."
 };
 
+pub(crate) const VERIFIED_OUTPUT_UNAVAILABLE: &str = if cfg!(any(target_os = "macos", windows)) {
+    "Verified publishing on this platform requires the experimental-library-output build feature. It is off by default."
+} else {
+    "Verified publishing is not available on this platform."
+};
+pub(crate) const PRIVATE_OUTPUT_UNAVAILABLE: &str = if cfg!(any(target_os = "macos", windows)) {
+    "Private recovery is unavailable in this build. It requires both experimental-library-output and experimental-private-output."
+} else {
+    "Private recovery is unavailable in this build."
+};
+pub(crate) const ARCHIVE_OUTPUT_UNAVAILABLE: &str = if cfg!(any(target_os = "macos", windows)) {
+    "Archive extraction is unavailable in this build. It requires both experimental-library-output and experimental-archive-output."
+} else {
+    "Archive extraction is unavailable in this build."
+};
+
 /// One file's credential. Intentionally not `Debug`.
 #[derive(Clone)]
 pub(crate) enum Operation {
