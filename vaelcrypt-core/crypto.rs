@@ -173,6 +173,21 @@ impl Identity {
     /// The tag is not authenticated at that point. Skipped or failed unlocks
     /// allow other identities to be tried, without re-prompting.
     pub fn read(input: impl Read, callbacks: impl Callbacks) -> Result<Vec<Self>> {
+        Self::read_with_passphrase(
+            input,
+            move |prompt| Ok(callbacks.request_passphrase(prompt)),
+        )
+    }
+
+    /// Like [`Self::read`], but a failed passphrase request aborts the entire
+    /// unlock. Return `Ok(None)` to skip this identity, `Ok(Some(...))` to
+    /// try a password, or `Err` to stop before trying another identity or
+    /// reading any decrypted payload. A wrong entered password still allows
+    /// the next identity to be tried.
+    pub fn read_with_passphrase(
+        input: impl Read,
+        request: impl Fn(&str) -> Result<Option<SecretString>> + Send + Sync + 'static,
+    ) -> Result<Vec<Self>> {
         let bytes = read_identity_bytes(input)?;
         if bytes.starts_with(b"-----BEGIN ") {
             // age does not expose KDF parameters. Inspect with ssh-key, then
@@ -198,7 +213,7 @@ impl Identity {
                     let tag = STANDARD_NO_PAD.encode(&Sha256::digest(blob)[..4]);
                     Box::new(LockedSshIdentity {
                         encrypted,
-                        callbacks,
+                        request,
                         stanza_type,
                         tag,
                     })
@@ -246,12 +261,14 @@ fn bounded_encrypted_ssh(bytes: &[u8]) -> Result<Option<Zeroizing<String>>> {
 
 struct LockedSshIdentity<C> {
     encrypted: age::ssh::EncryptedKey,
-    callbacks: C,
+    request: C,
     stanza_type: &'static str,
     tag: String,
 }
 
-impl<C: Callbacks> age::Identity for LockedSshIdentity<C> {
+impl<C: Fn(&str) -> Result<Option<SecretString>> + Send + Sync> age::Identity
+    for LockedSshIdentity<C>
+{
     fn unwrap_stanza(
         &self,
         stanza: &Stanza,
@@ -268,11 +285,31 @@ impl<C: Callbacks> age::Identity for LockedSshIdentity<C> {
         };
         let mut candidates = stanzas.iter().filter(matches).peekable();
         candidates.peek()?;
-        let passphrase = self
-            .callbacks
-            .request_passphrase("SSH identity passphrase: ")?;
+        let passphrase = match (self.request)("SSH identity passphrase: ") {
+            Ok(passphrase) => passphrase?,
+            Err(error) => {
+                // age stops on Some(Err) rather than trying another identity.
+                return Some(Err(age::DecryptError::Io(io::Error::other(
+                    IdentityPromptFailure(error),
+                ))));
+            }
+        };
         let unlocked = age::ssh::Identity::Unencrypted(self.encrypted.decrypt(passphrase).ok()?);
         candidates.find_map(|stanza| unlocked.unwrap_stanza(stanza))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("identity passphrase request failed")]
+struct IdentityPromptFailure(Error);
+
+fn unlock_error(error: age::DecryptError) -> Error {
+    match error {
+        age::DecryptError::Io(error) => match error.downcast::<IdentityPromptFailure>() {
+            Ok(failure) => failure.0,
+            Err(other) => Error::Decrypt(age::DecryptError::Io(other)),
+        },
+        other => Error::Decrypt(other),
     }
 }
 
@@ -431,7 +468,9 @@ pub(crate) fn with_decrypted<T>(
         Credentials::Identities(keys) if !input.is_scrypt() => {
             check_key_count(keys.len())?;
             progress.phase(ProgressEvent::Unlocking);
-            input.decrypt(keys.iter().map(|key| key.0.as_ref() as &dyn age::Identity))?
+            input
+                .decrypt(keys.iter().map(|key| key.0.as_ref() as &dyn age::Identity))
+                .map_err(unlock_error)?
         }
         Credentials::Passphrase(passphrase) if input.is_scrypt() => {
             check_passphrase(&passphrase)?;

@@ -44,6 +44,7 @@ pub mod appearance;
 mod archive;
 mod config_file;
 mod crypto;
+mod document;
 mod identity;
 mod keybook;
 mod native_archive;
@@ -141,6 +142,10 @@ pub use crypto::{
     Credentials, Encryption, Identity, Recipient, RecipientKind, decrypt, decrypt_with_progress,
     encrypt, encrypt_with_progress, write_checked_private_file, write_new_ciphertext_file,
     write_new_file, write_new_unnamed_file,
+};
+pub use document::{
+    DeclaredDocumentHeader, export_standard_age, export_standard_age_file, inspect_document_header,
+    recover_checked_document_file, recover_document_file, seal_document, seal_document_file,
 };
 pub use identity::{
     KeyKind, generate_checked_identity, generate_identity, generate_identity_unnamed,
@@ -269,6 +274,20 @@ pub enum Error {
     /// The two terminal passphrase prompts did not match.
     #[error("passphrases do not match")]
     PassphraseMismatch,
+    /// A secure CLI password prompt could not acquire or verify its terminal.
+    #[error(
+        "secure password prompting requires an available foreground controlling terminal or attached Windows console"
+    )]
+    PasswordPromptUnavailable,
+    /// Secure CLI prompting is disabled in this platform build.
+    #[error("secure password prompting is disabled in this build")]
+    PasswordPromptDisabled,
+    /// Terminal password entry was cancelled or timed out.
+    #[error("password entry cancelled")]
+    PasswordPromptCancelled,
+    /// Terminal input was empty, not UTF-8, or too long.
+    #[error("enter a nonempty UTF-8 password of at most 65536 bytes")]
+    InvalidPromptPassword,
     /// Bundle inputs must be regular files with distinct, portable basenames.
     #[error("bundle requires distinct portable file names and regular, non-symlink files")]
     BundleInput,
@@ -304,6 +323,24 @@ pub enum Error {
     /// Extraction could not finish due to invalid data, late authentication, or input I/O.
     #[error("could not verify the archive (invalid or incomplete stream, or input I/O failure)")]
     ArchiveStream,
+    /// The public document header is malformed or incomplete.
+    #[error("invalid or incomplete Vaelcrypt document header")]
+    DocumentHeader,
+    /// The writer was given a media type outside the document grammar.
+    #[error("invalid media type; use lowercase type/subtype without parameters")]
+    DocumentMediaType,
+    /// The wrapper format version or payload suite is not implemented.
+    #[error("unsupported Vaelcrypt document format version or suite")]
+    DocumentUnsupported,
+    /// The wrapper does not contain the required binary age v1 stream.
+    #[error("Vaelcrypt documents require a binary age v1 payload")]
+    DocumentAge,
+    /// The authenticated plaintext ended before the binding or its tag or digest did not match.
+    #[error("Vaelcrypt document header is not bound to the encrypted payload")]
+    DocumentBinding,
+    /// The writer's system clock cannot be represented by the wrapper.
+    #[error("system clock is outside the Vaelcrypt document timestamp range")]
+    DocumentClock,
     /// Encrypted ZIP creation is not available in this build or on this filesystem.
     #[error("encrypted ZIP creation is unavailable in this build or on this filesystem")]
     ZipUnsupported,

@@ -30,6 +30,7 @@ ssh-key = { version = "0.6", default-features = false, features = ["std", "ed255
 tar = { version = "0.4", default-features = false }
 tempfile = "3.27"
 thiserror = "2"
+time = { version = "0.3.55", default-features = false }
 tokio = { version = "1", features = ["rt"] }
 zeroize = "1"
 unicode-normalization = "0.1.26"
