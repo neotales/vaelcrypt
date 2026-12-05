@@ -41,16 +41,23 @@ OTHER_VOLUMES = {
     ),
 }
 FIXTURE_INPUTS = {"VAELCRYPT_TEST_PRIVATE_ROOT", "VAELCRYPT_TEST_7ZIP", *OTHER_VOLUMES}
+SHELL_CONTROLS = {"ENV", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE", "IFS",
+                  "POSIXLY_CORRECT", "PROMPT_COMMAND", "PS4", "ZDOTDIR"}
 
 
 def child_environment():
     # Only caller-facing Vaelcrypt inputs may cross the top-level process
     # boundary. Tests set their own child roles and paths when needed.
-    return {
-        name: value for name, value in os.environ.items()
-        if name.upper() != "PYTHONOPTIMIZE"
-        and (not name.upper().startswith("VAELCRYPT_") or name.upper() in FIXTURE_INPUTS)
-    }
+    # Do not let shell or Python startup hooks bypass the selected commands.
+    env = {"PYTHONNOUSERSITE": "1"}
+    for name, value in os.environ.items():
+        key = name.upper()
+        if key in SHELL_CONTROLS or key.startswith(("BASH_", "PYTHON")):
+            continue
+        if key.startswith("VAELCRYPT_") and key not in FIXTURE_INPUTS:
+            continue
+        env[name] = value
+    return env
 
 
 def capture(*args):
@@ -256,7 +263,7 @@ def check_lane_tools(lane, system, private_only):
     if lane == "ext4":
         require_tools("cc")
     elif lane == "linux-btrfs":
-        require_tools("bash", "python3")
+        require_tools("bash", "python3", "7z", "setsid")
         # headless-smoke.sh also runs the synthetic vault PTY smoke.
         run("python3", "-c", "import sqlite3")
     else:
@@ -315,14 +322,14 @@ def main():
           flush=True)
     print("Manual release gates are not covered by this run.", flush=True)
     require_tools("rustup", "cargo", "rustc")
+    check_lane_tools(lane, system, args.private_only)
+    run("rustup", "show")
     rustc_info = capture("rustc", "--version", "--verbose")
     print(rustc_info, end="", flush=True)
     expected_rust = re.search(r'^channel = "([^"]+)"$', Path("rust-toolchain.toml").read_text(),
                               re.MULTILINE)
     if expected_rust is None or f"release: {expected_rust[1]}" not in rustc_info.splitlines():
         raise SystemExit("Use the project Rust toolchain without a rustup override.")
-    check_lane_tools(lane, system, args.private_only)
-
     with tempfile.TemporaryDirectory(prefix="vaelcrypt-native-", dir=root) as scratch:
         set_fixture_environment(Path(scratch), system)
         if lane == "linux-btrfs":

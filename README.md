@@ -870,10 +870,10 @@ trusted writable fixture directory on the indicated filesystem. The script
 refuses an incorrect fixture rather than skipping tests:
 
 ```text
-python3 eng/scripts/native-acceptance.py ext4 --private-only --root <directory>
-python3 eng/scripts/native-acceptance.py apfs-sensitive --private-only --root <directory>
-python3 eng/scripts/native-acceptance.py apfs-insensitive --private-only --root <directory>
-python eng/scripts/native-acceptance.py ntfs --private-only --root <directory>
+python3 -I eng/scripts/native-acceptance.py ext4 --private-only --root <directory>
+python3 -I eng/scripts/native-acceptance.py apfs-sensitive --private-only --root <directory>
+python3 -I eng/scripts/native-acceptance.py apfs-insensitive --private-only --root <directory>
+python -I eng/scripts/native-acceptance.py ntfs --private-only --root <directory>
 ```
 
 Before enabling the experimental CLI backends in a release, collect those

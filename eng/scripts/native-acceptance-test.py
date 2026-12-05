@@ -102,6 +102,37 @@ print("test result: ok. 1 passed; 0 failed;")
                 self.assertEqual(os.environ["VAELCRYPT_NATIVE_CONSOLE_SUPERVISOR"], "independent")
             self.assertFalse(outside.exists())
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_shell_startup_cannot_report_success_for_a_failing_smoke(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hook = root / "startup.sh"
+            hook.write_text('touch "$STARTUP_MARKER"\nexit 0\n')
+            failing = root / "smoke.sh"
+            failing.write_text("""\
+if [[ $- == *x* ]] || shopt -q globstar || declare -F injected_hook >/dev/null; then
+    exit 40
+fi
+for name in BASH_ENV ENV CDPATH PYTHONPATH; do
+    if [[ -v $name ]]; then exit 41; fi
+done
+bash -c 'touch "$SMOKE_MARKER"; exit 29'
+""")
+            startup_marker, smoke_marker = root / "startup-called", root / "smoke-called"
+            poison = {
+                "BASH_ENV": str(hook), "ENV": str(hook),
+                "SHELLOPTS": "xtrace", "BASHOPTS": "globstar",
+                "BASH_FUNC_injected_hook%%": "() { exit 0; }",
+                "CDPATH": str(root), "PYTHONPATH": str(root),
+                "STARTUP_MARKER": str(startup_marker), "SMOKE_MARKER": str(smoke_marker),
+            }
+            with patch.dict(os.environ, poison):
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
+                    acceptance.run("bash", str(failing))
+            self.assertEqual(failed.exception.returncode, 29)
+            self.assertFalse(startup_marker.exists())
+            self.assertTrue(smoke_marker.exists())
+
     def test_vcrypt_uses_cargo_reported_artifact_not_stale_default_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp)
@@ -130,45 +161,79 @@ print("test result: ok. 1 passed; 0 failed;")
             tools.reset_mock()
             acceptance.check_lane_tools("linux-btrfs", "Linux", False)
             checked = {tool for call in tools.call_args_list for tool in call.args}
-            self.assertEqual(checked, {"python3", "bash", "age", "age-keygen", "ssh-keygen"})
+            self.assertEqual(checked, {"python3", "bash", "age", "age-keygen", "ssh-keygen",
+                                       "7z", "setsid"})
             run.assert_called_once_with("python3", "-c", "import sqlite3")
             tools.reset_mock()
             with patch.dict(os.environ, {"VAELCRYPT_TEST_7ZIP": "supplied-7zip"}):
                 acceptance.check_lane_tools("ntfs", "Windows", False)
             self.assertEqual([call.args for call in tools.call_args_list],
                              [("ssh-keygen",), ("supplied-7zip",)])
+        for missing in ("7z", "setsid"):
+            with self.subTest(missing=missing), patch.object(
+                acceptance.shutil, "which", side_effect=lambda name: None if name == missing else name
+            ), patch.object(acceptance, "run") as run:
+                with self.assertRaisesRegex(SystemExit, f"requires {missing} on PATH"):
+                    acceptance.check_lane_tools("linux-btrfs", "Linux", False)
+                run.assert_not_called()
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
-    def test_either_premature_export_stops_before_next_render(self):
+    def test_changed_review_requires_valid_tree_and_no_premature_export(self):
         script = (SCRIPTS / "document-headless-smoke.sh").read_text()
         start, end = "\nrender changed 245\n", "\nrender tampered 245\n"
         self.assertIn(start, script)
         after_changed = script.split(start, 1)[1]
         self.assertIn(end, after_changed)
-        # Run the actual checkpoint with a render stub that emits an
-        # invalidated review and injects one unexpected file at a time.
+        # Run the real checkpoint; stub only rendering and the grep read error.
         checkpoint = r"""
 set -euo pipefail
 work=$1
 docs=$1
+case_name=$2
+grep() {
+    if [[ "$case_name" == grep-error ]]; then return 2; fi
+    command grep "$@"
+}
 render() {
     if [[ "$1" == changed ]]; then
-        printf '%s\n' 'review invalidated' > "$work/changed-tree.json"
-        if [[ -n "$2" ]]; then touch "$docs/$2"; fi
+        case "$case_name" in
+            missing) return 0 ;;
+            empty) : > "$work/changed-tree.json"; return 0 ;;
+            malformed) printf '%s\n' '{"elements":[' > "$work/changed-tree.json"; return 0 ;;
+            wrong-schema) printf '%s\n' '{"elements":[{}],"accessibility":null}' > "$work/changed-tree.json"; return 0 ;;
+        esac
+        label='review invalidated'
+        if [[ "$case_name" == stale ]]; then label='Confirm export for this document'; fi
+        printf '{"elements":[{"role":"label"}],"accessibility":{"role":"window","children":[{"role":"label","name":"%s"}]}}\n' \
+            "$label" > "$work/changed-tree.json"
+        case "$case_name" in
+            *.age) touch "$docs/$case_name" ;;
+        esac
     else
         touch "$work/next-render"
     fi
 }
-render changed "${2:-}"
+render changed 245
 """ + after_changed.split(end, 1)[0] + end
-        for output in ("", "input.vcrypt.age", "other.vcrypt.age"):
-            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
-                result = subprocess.run(["bash", "-c", checkpoint, "guard-test", tmp, output],
+        cases = {
+            "clean": None,
+            "missing": "Missing, unreadable or empty changed-review tree",
+            "empty": "Missing, unreadable or empty changed-review tree",
+            "malformed": "Invalid changed-review tree",
+            "wrong-schema": "Invalid changed-review tree",
+            "grep-error": "Could not search changed-review tree (grep exited 2)",
+            "stale": "An earlier review survived",
+            "input.vcrypt.age": "premature export: input.vcrypt.age",
+            "other.vcrypt.age": "premature export: other.vcrypt.age",
+        }
+        for name, diagnostic in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(["bash", "-c", checkpoint, "guard-test", tmp, name],
                                         capture_output=True, text=True)
-                self.assertEqual(result.returncode, 1 if output else 0)
-                self.assertEqual(Path(tmp, "next-render").exists(), not output)
-                if output:
-                    self.assertIn(f"premature export: {output}", result.stderr)
+                self.assertEqual(result.returncode, 1 if diagnostic else 0, result.stderr)
+                self.assertEqual(Path(tmp, "next-render").exists(), diagnostic is None)
+                if diagnostic:
+                    self.assertIn(diagnostic, result.stderr)
 
 
 if __name__ == "__main__":

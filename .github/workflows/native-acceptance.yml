@@ -49,17 +49,22 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Select pinned Rust toolchain
-        run: rustup show
       - name: Run selected acceptance suite
         if: runner.os != 'Windows'
-        shell: bash
+        # Start Python directly: Bash can source BASH_ENV before the launcher.
+        shell: python3 -I {0}
         env:
           LANE: ${{ inputs.lane }}
-        run: python3 eng/scripts/native-acceptance.py "$LANE"
+        run: |
+          import os
+          import runpy
+          import sys
+
+          sys.argv = ["eng/scripts/native-acceptance.py", os.environ["LANE"]]
+          runpy.run_path(sys.argv[0], run_name="__main__")
       - name: Run selected acceptance suite on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           LANE: ${{ inputs.lane }}
-        run: python eng/scripts/native-acceptance.py $env:LANE
+        run: python -I eng/scripts/native-acceptance.py $env:LANE

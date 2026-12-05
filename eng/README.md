@@ -44,7 +44,7 @@ Use the same checkout and pinned Rust toolchain on the actual OS. For a local
 run, from the repository root:
 
 ```sh
-python3 eng/scripts/native-acceptance.py apfs-sensitive --root /absolute/private/fixture
+python3 -I eng/scripts/native-acceptance.py apfs-sensitive --root /absolute/private/fixture
 ```
 
 Use `python` instead of `python3` on Windows. `--root` takes precedence over
@@ -53,9 +53,12 @@ per-run directories for synthetic data and cleans them on normal exit,
 including normal test failures. After a forced stop, inspect the isolated
 fixture for leftovers and remove them only after all test processes stop.
 Do not put real keys, profiles or documents in test fixtures.
-Run with Python assertions enabled; the launcher refuses `-O`/`PYTHONOPTIMIZE`
-when they would disable its assertions. Test subprocesses receive no
-inherited `PYTHONOPTIMIZE` or internal `VAELCRYPT_*` test-child controls.
+Run with Python assertions enabled. `-I` ignores Python startup overrides;
+the launcher refuses `-O` or any other setting that disables assertions.
+Test subprocesses do not inherit shell startup hooks or imported Bash
+functions, Python startup overrides, or internal `VAELCRYPT_*` test-child
+controls. The self-hosted Unix workflow starts Python directly, not through an
+inherited shell. This does not sandbox the runner account, image or `PATH`.
 Linux test HOME and XDG directories are isolated inside the fixture; Cargo and
 Rustup retain their build-tool homes. Windows separate-volume tests also use
 the explicitly provisioned non-NTFS fixture paths.
@@ -63,7 +66,7 @@ the explicitly provisioned non-NTFS fixture paths.
 | Lane | Host and fixture | What it runs |
 | --- | --- | --- |
 | `ext4` | Linux; private local ext4, procfs, supported PTYs, stock `age`, `age-keygen`, OpenSSH and a C compiler | Private-file lifecycle, CLI, Rune and core checks; `.vcrypt` and ordinary age PTY smoke |
-| `linux-btrfs` | Linux; private local Btrfs with build space, Bash, stock `age`/`age-keygen`, OpenSSH, Python 3 with `sqlite3` (used by the synthetic vault smoke), and a working headless GPU backend (such as software Vulkan) | Rendered desktop and document smoke, plus stale keybook confirmation. Builds in an isolated Btrfs target directory for automatic Documents output |
+| `linux-btrfs` | Linux; private local Btrfs with build space, Bash, stock `age`/`age-keygen`, OpenSSH, `7z`, util-linux `setsid`, Python 3 with `sqlite3`, and a working headless GPU backend (such as software Vulkan) | Rendered desktop and document smoke, ZIP and synthetic vault PTY checks, plus stale keybook confirmation. Builds in an isolated Btrfs target directory for automatic Documents output |
 | `apfs-sensitive` | macOS; private case-sensitive local APFS with ownership enabled, PTYs, stock `age`, `age-keygen`, OpenSSH and maintained 7-Zip CLI | Default-off and opt-in private-file, archive/ZIP, library/backend, Rune control and `.vcrypt` tests, plus ordinary and experimental PTY smoke |
 | `apfs-insensitive` | Same as above on case-insensitive APFS | Same tests; this result cannot stand in for case-sensitive APFS |
 | `ntfs` | Windows; private fixed local NTFS, persistent ACLs and hard links, OpenSSH, maintained 7-Zip CLI and an ordinary interactive session that can create isolated classic consoles | Default-off and opt-in private-file, archive/ZIP, library/backend, Rune control, `.vcrypt` and classic-console tests. Does not cover ConPTY |
@@ -105,8 +108,10 @@ Provision Actions Runner 2.327.1 or newer (Checkout uses Node 24),
 Python 3.13+, `rustup` and the platform build SDK. Windows requires PowerShell 7
 for the workflow and Windows PowerShell (`powershell.exe`) with CIM for the
 volume probe. Pin and record the approved OS image, tools (including the external
-crypto/archive clients), and fixture capabilities in the runner image manifest. The workflow
-does not install or upgrade these system tools. Label the runner for its
+crypto/archive clients), and fixture capabilities in the runner image manifest.
+Verify inherited APFS/NTFS ACLs with a second ordinary account during
+provisioning; the launcher is not a preflight proof of effective ACL safety.
+The workflow does not install or upgrade these system tools. Label the runner for its
 verified lane and set `VAELCRYPT_TEST_PRIVATE_ROOT` in the runner process
 environment. For `windows-distinct-volumes`, set all three `VAELCRYPT_TEST_OTHER_VOLUME_*`
 variables there as well. Register the Windows `ntfs` runner in a real user
