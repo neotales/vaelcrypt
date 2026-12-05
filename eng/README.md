@@ -31,7 +31,10 @@ The workspace lockfile, Rune revision, Rust toolchain, Checkout action commit
 and [Ubuntu dependency snapshot](ci/ubuntu-noble.list) are pinned. GitHub's
 versioned OS labels are not immutable runner images: the job's runner image
 version, system tools and vendor SDKs can change. There is no claim of
-bit-for-bit reproducibility.
+bit-for-bit reproducibility. APT can keep newer preinstalled packages; the job
+logs the resulting package versions. When refreshing the hosted image baseline
+or fixing dependency drift, update the snapshot date in review and rerun the
+hosted Linux lane. Do not fall back to floating repositories.
 Missing dependencies and failing tests fail the job. A target that does not
 compile a platform-specific test is not evidence for that platform.
 
@@ -50,11 +53,17 @@ per-run directories for synthetic data and cleans them on normal exit,
 including normal test failures. After a forced stop, inspect the isolated
 fixture for leftovers and remove them only after all test processes stop.
 Do not put real keys, profiles or documents in test fixtures.
+Run with Python assertions enabled; the launcher refuses `-O`/`PYTHONOPTIMIZE`
+when they would disable its assertions. Test subprocesses receive no
+inherited `PYTHONOPTIMIZE` or internal `VAELCRYPT_*` test-child controls.
+Linux test HOME and XDG directories are isolated inside the fixture; Cargo and
+Rustup retain their build-tool homes. Windows separate-volume tests also use
+the explicitly provisioned non-NTFS fixture paths.
 
 | Lane | Host and fixture | What it runs |
 | --- | --- | --- |
 | `ext4` | Linux; private local ext4, procfs, supported PTYs, stock `age`, `age-keygen`, OpenSSH and a C compiler | Private-file lifecycle, CLI, Rune and core checks; `.vcrypt` and ordinary age PTY smoke |
-| `linux-btrfs` | Linux; private local Btrfs with build space, the Linux test tools, Python SQLite and a working headless GPU backend (such as software Vulkan) | Rendered desktop and document smoke, plus stale keybook confirmation. Builds in an isolated Btrfs target directory for automatic Documents output |
+| `linux-btrfs` | Linux; private local Btrfs with build space, Bash, stock `age`/`age-keygen`, OpenSSH, Python 3 with `sqlite3` (used by the synthetic vault smoke), and a working headless GPU backend (such as software Vulkan) | Rendered desktop and document smoke, plus stale keybook confirmation. Builds in an isolated Btrfs target directory for automatic Documents output |
 | `apfs-sensitive` | macOS; private case-sensitive local APFS with ownership enabled, PTYs, stock `age`, `age-keygen`, OpenSSH and maintained 7-Zip CLI | Default-off and opt-in private-file, archive/ZIP, library/backend, Rune control and `.vcrypt` tests, plus ordinary and experimental PTY smoke |
 | `apfs-insensitive` | Same as above on case-insensitive APFS | Same tests; this result cannot stand in for case-sensitive APFS |
 | `ntfs` | Windows; private fixed local NTFS, persistent ACLs and hard links, OpenSSH, maintained 7-Zip CLI and an ordinary interactive session that can create isolated classic consoles | Default-off and opt-in private-file, archive/ZIP, library/backend, Rune control, `.vcrypt` and classic-console tests. Does not cover ConPTY |
@@ -71,22 +80,32 @@ Wrong OS, volume, case mode, unsafe paths, missing tools/fixtures, and
 empty selected test harnesses fail. Backend checks validate ACL and filesystem
 capabilities beyond the runner's initial checks.
 
+Run `python3 eng/scripts/native-acceptance-test.py` to verify the launcher
+and checkpoint failure paths without native fixtures. The launcher and its
+regression tests use standard-library Python to match the existing native
+Python/Bash smoke scripts; this exception does not add a new scripting runtime
+or third-party packages.
+
 ### GitHub Actions runner setup
 
 [`Native fixture acceptance`](../.github/workflows/native-acceptance.yml) is
-manual and uses the `vaelcrypt-acceptance` self-hosted runner group. Before
-registering a runner, restrict the group to this reviewed workflow on the
-protected branch and configure the `native-acceptance` environment to require
-approval and allow that branch only. Never route fork PRs, arbitrary branches,
-or other workflows to these runners. The workflow also rejects an unprotected
-dispatch ref, but a check in workflow code is not a substitute for runner
+manual and uses the `vaelcrypt-acceptance` self-hosted runner group. GitHub
+requires the workflow file on the repository's default branch to dispatch it.
+Before registering a runner, verify the group allows only this repository and
+this workflow at the exact reviewed protected branch ref. Verify the
+`native-acceptance` environment requires approval and allows that branch only.
+Disable self-review and administrative bypass wherever supported. Never route
+fork PRs, arbitrary branches, or other workflows to these runners. The workflow
+also rejects an unprotected dispatch ref, but that is not a substitute for runner
 group restrictions. If those controls are unavailable, run the suite locally
 on the provisioned host instead.
 
 Use disposable hosts or resettable VM snapshots without production access.
-Provision Python 3.13+, `rustup` and the platform build SDK, and pin and
-record the approved OS image, tools (including the external crypto/archive
-clients), and fixture capabilities in the runner image manifest. The workflow
+Provision Actions Runner 2.327.1 or newer (Checkout uses Node 24),
+Python 3.13+, `rustup` and the platform build SDK. Windows requires PowerShell 7
+for the workflow and Windows PowerShell (`powershell.exe`) with CIM for the
+volume probe. Pin and record the approved OS image, tools (including the external
+crypto/archive clients), and fixture capabilities in the runner image manifest. The workflow
 does not install or upgrade these system tools. Label the runner for its
 verified lane and set `VAELCRYPT_TEST_PRIVATE_ROOT` in the runner process
 environment. For `windows-distinct-volumes`, set all three `VAELCRYPT_TEST_OTHER_VOLUME_*`

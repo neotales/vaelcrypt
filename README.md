@@ -1024,6 +1024,7 @@ fixture. The test creates isolated classic consoles; also repeat prompt
 ordering, redirected stdio, cancellation and restoration in actual ConPTY:
 
 ```powershell
+Remove-Item Env:VAELCRYPT_NATIVE_CONSOLE_SUPERVISOR -ErrorAction SilentlyContinue
 cargo test --locked -p vaelcrypt --test document --test native_prompt_disabled
 cargo test --locked -p vaelcrypt --features experimental-private-output --test native_console -- --ignored --exact native_windows_prompt_order_restoration_and_ssh_abort
 cargo test --locked -p vaelcrypt --features experimental-private-output,experimental-native-terminal-prompts --test native_console -- --ignored --exact native_windows_prompt_order_restoration_and_ssh_abort

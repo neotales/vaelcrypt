@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Install pinned Linux dependencies
+      - name: Install Linux dependencies from signed snapshot
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -61,6 +61,9 @@ jobs:
       - name: Formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
+      - name: Test acceptance failure paths
+        if: runner.os == 'Linux'
+        run: python3 eng/scripts/native-acceptance-test.py
       - name: Lint default workspace
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build CLI and desktop (default features)
