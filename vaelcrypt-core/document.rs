@@ -16,7 +16,9 @@ use crate::{
     write_checked_private_file, write_new_ciphertext_file,
 };
 
-const MAGIC: &[u8; 10] = b"vaelcrypt:";
+/// Leading bytes identifying a Vaelcrypt wrapper, independent of version.
+/// A match alone does not establish that the rest of the header is valid.
+pub const DOCUMENT_MAGIC: &[u8; 10] = b"vaelcrypt:";
 const VERSION: u8 = 1;
 const SUITE: u8 = 1;
 const FIXED_LEN: usize = 23;
@@ -78,17 +80,34 @@ impl DeclaredDocumentHeader {
 /// as declared/unverified. For recovery, validate the actual stream again.
 /// Reads can block: the byte bound is not a timeout.
 ///
-/// Example (Linux, in a trusted private-output directory):
+/// # Version 1 wire format
+///
+/// In order: the 10 bytes [`DOCUMENT_MAGIC`], version byte `1`, total
+/// public header length as big-endian `u16`, suite byte `1`, seconds since
+/// the Unix epoch as big-endian `u64` (maximum `253402300799`), a one-byte
+/// MIME length, and that many lowercase ASCII MIME bytes. Lengths must
+/// agree and there is no padding or extension data in this version. Both
+/// MIME components start with a lowercase ASCII letter or digit, followed
+/// by up to 126 letters, digits, or `!#$&^_.+-`, separated by a single `/`.
+///
+/// Suite 1 is binary age v1. Its authenticated plaintext begins with
+/// `vaelcrypt:bound-document:v1` plus NUL, then the 32-byte SHA-256 of the
+/// exact public header, then the source bytes. The hash is not an
+/// independent authenticator; it is protected by age's keyed
+/// authentication. A successful recovery binds the claims to this
+/// ciphertext, not to an author, a trusted MIME type, or a trusted clock.
+///
+/// # Example (Linux, using a private temporary directory)
 ///
 /// ```
 /// # #[cfg(target_os = "linux")]
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use age::secrecy::ExposeSecret;
 /// use std::{fs::File, io};
 /// use vaelcrypt_core::{
 ///     Credentials, Encryption, Error, Identity, NoCallbacks, Recipient,
 ///     export_standard_age_file, inspect_document_header, recover_document_file,
-/// #   seal_document_file,
+///     seal_document_file,
 /// };
 ///
 /// fn guidance(error: Error) -> &'static str {
@@ -101,23 +120,23 @@ impl DeclaredDocumentHeader {
 ///     }
 /// }
 ///
-/// # let work = tempfile::tempdir()?;
-/// # let document = work.path().join("document.vcrypt");
-/// # let original = work.path().join("original");
-/// # let exported = work.path().join("export.age");
-/// # let source = age::x25519::Identity::generate();
-/// # let source_recipient: Recipient = source.to_public().to_string().parse()?;
-/// # seal_document_file(b"example".as_slice(), &document, "text/plain",
-/// #     Encryption::Recipients(&[source_recipient]), None)?;
-/// # let keys = Identity::read(source.to_string().expose_secret().as_bytes(), NoCallbacks)?;
-/// # let export_key = age::x25519::Identity::generate();
-/// # let chosen_export_recipient: Recipient = export_key.to_public().to_string().parse()?;
+/// let work = tempfile::tempdir()?;
+/// let document = work.path().join("document.vcrypt");
+/// let original = work.path().join("original");
+/// let exported = work.path().join("export.age");
+/// let source = age::x25519::Identity::generate();
+/// let source_recipient: Recipient = source.to_public().to_string().parse()?;
+/// seal_document_file(b"example".as_slice(), &document, "text/plain",
+///     Encryption::Recipients(&[source_recipient]), None)?;
+/// let keys = Identity::read(source.to_string().expose_secret().as_bytes(), NoCallbacks)?;
+/// let export_key = age::x25519::Identity::generate();
+/// let chosen_export_recipient: Recipient = export_key.to_public().to_string().parse()?;
 /// let preview = inspect_document_header(File::open(&document)?).map_err(guidance)?;
 /// let preview_label = format!(
 ///     "Declared / unverified: {}, {} UTC epoch seconds",
 ///     preview.media_type(), preview.encryption_unix_seconds()
 /// ); // Render in the preview, not in logs or as a decision about file safety.
-/// # assert!(preview_label.starts_with("Declared / unverified:"));
+/// assert!(preview_label.starts_with("Declared / unverified:"));
 ///
 /// // Separate explicit actions: reopen at byte zero and authenticate the
 /// // actual bytes used for each action. The preview is not proof of validity.
@@ -127,9 +146,9 @@ impl DeclaredDocumentHeader {
 ///     File::open(&document)?, &exported, Credentials::Identities(&keys),
 ///     Encryption::Recipients(&[chosen_export_recipient]), None,
 /// ).map_err(guidance)?;
-/// # assert_eq!(std::fs::read(original)?, b"example");
-/// # Ok(())
-/// # }
+/// assert_eq!(std::fs::read(original)?, b"example");
+/// Ok(())
+/// }
 /// # #[cfg(not(target_os = "linux"))]
 /// # fn main() {}
 /// ```
@@ -325,7 +344,7 @@ impl Header {
     fn read(input: &mut impl Read) -> Result<Self> {
         let mut bytes = [0; MAX_HEADER_LEN];
         read_framing(input, &mut bytes[..11], Error::DocumentHeader)?;
-        if &bytes[..10] != MAGIC {
+        if &bytes[..10] != DOCUMENT_MAGIC {
             return Err(Error::DocumentHeader);
         }
         if bytes[10] != VERSION {
@@ -377,7 +396,7 @@ fn encode_header(media_type: &str, unix_seconds: u64) -> Result<Vec<u8>> {
     // The grammar limits each component to 127 bytes, plus one separator.
     let len = FIXED_LEN + media_type.len();
     let mut header = Vec::with_capacity(len);
-    header.extend_from_slice(MAGIC);
+    header.extend_from_slice(DOCUMENT_MAGIC);
     header.push(VERSION);
     header.extend_from_slice(&(len as u16).to_be_bytes());
     header.push(SUITE);

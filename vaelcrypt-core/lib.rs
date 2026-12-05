@@ -144,8 +144,9 @@ pub use crypto::{
     write_new_file, write_new_unnamed_file,
 };
 pub use document::{
-    DeclaredDocumentHeader, export_standard_age, export_standard_age_file, inspect_document_header,
-    recover_checked_document_file, recover_document_file, seal_document, seal_document_file,
+    DOCUMENT_MAGIC, DeclaredDocumentHeader, export_standard_age, export_standard_age_file,
+    inspect_document_header, recover_checked_document_file, recover_document_file, seal_document,
+    seal_document_file,
 };
 pub use identity::{
     KeyKind, generate_checked_identity, generate_identity, generate_identity_unnamed,
