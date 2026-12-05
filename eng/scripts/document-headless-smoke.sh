@@ -109,9 +109,46 @@ grep -Fq "$fingerprint" "$work/review-tree.json"
 test ! -e "$docs/input.vcrypt.age"
 
 render changed 245
-if grep -Fq 'Confirm export for this document' "$work/changed-tree.json"; then
+changed_tree="$work/changed-tree.json"
+if [[ -L "$changed_tree" || ! -f "$changed_tree" || ! -r "$changed_tree" || ! -s "$changed_tree" ]]; then
+    echo "Missing, unreadable or empty changed-review tree (expected a regular file): $changed_tree" >&2
+    exit 1
+fi
+python3 -I - "$changed_tree" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+try:
+    tree = json.loads(path.read_text(encoding="utf-8"))
+    elements = tree.get("elements") if isinstance(tree, dict) else None
+    root = tree.get("accessibility") if isinstance(tree, dict) else None
+    if not isinstance(elements, list) or not elements:
+        raise ValueError("expected nonempty Rune elements")
+    if not isinstance(root, dict) or not isinstance(root.get("children"), list) or not root["children"]:
+        raise ValueError("expected a populated accessibility root")
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict) or not isinstance(node.get("role"), str) or not node["role"]:
+            raise ValueError("accessibility node has no role")
+        children = node.get("children", [])
+        if not isinstance(children, list):
+            raise ValueError("accessibility children are not a list")
+        pending.extend(children)
+except (OSError, ValueError) as error:
+    sys.exit(f"Invalid changed-review tree: {path}: {error}")
+PY
+if grep -F -- 'Confirm export for this document' "$changed_tree" >/dev/null; then
     echo 'An earlier review survived a change of queued document.' >&2
     exit 1
+else
+    status=$?
+    if [[ "$status" -ne 1 ]]; then
+        echo "Could not search changed-review tree (grep exited $status): $changed_tree" >&2
+        exit 1
+    fi
 fi
 for output in "$docs/input.vcrypt.age" "$docs/other.vcrypt.age"; do
     if [[ -e "$output" || -L "$output" ]]; then
