@@ -1684,8 +1684,23 @@ mod tests {
         assert_eq!(peer.read_dir().unwrap().count(), 0);
     }
 
+    #[cfg(windows)]
+    fn assert_live_pin_blocks_rename(original: &Path, destination: &Path) {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let error = fs::rename(original, destination).expect_err("the live pin must deny rename");
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        assert!(original.is_dir());
+        assert!(!destination.exists());
+    }
+
+    fn assert_library_review_changed(review: LibraryReview) {
+        let error = review.inspect().err().expect("must reject stale identity");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "the reviewed library changed");
+    }
+
     #[test]
-    fn reviewed_library_handle_rejects_replacement_before_worker_acquisition() {
+    fn reviewed_library_handle_guards_worker_acquisition() {
         let temp = fixture_root();
         let library = temp.path().join("library");
         fs::create_dir(&library).unwrap();
@@ -1696,10 +1711,22 @@ mod tests {
             ..Documents::default()
         };
         let review = LibraryReview::for_documents(&docs);
-        fs::rename(&library, temp.path().join("prior")).unwrap();
-        fs::create_dir(&library).unwrap();
-        assert!(review.inspect().is_err());
-        assert_eq!(library.read_dir().unwrap().count(), 0);
+        let prior = temp.path().join("prior");
+        // The worker's review must retain the pin independently of Documents.
+        drop(docs);
+        #[cfg(windows)]
+        {
+            assert_live_pin_blocks_rename(&library, &prior);
+            drop(review.inspect().unwrap());
+            fs::rename(&library, &prior).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&library, &prior).unwrap();
+            fs::create_dir(&library).unwrap();
+            assert_library_review_changed(review);
+            assert_eq!(library.read_dir().unwrap().count(), 0);
+        }
     }
 
     #[test]
@@ -1708,8 +1735,14 @@ mod tests {
         let temp = fixture_root();
         let choice = temp.path().join("chosen");
         fs::create_dir(&choice).unwrap();
+        let native = temp.path().join("native");
         let state = State {
             page: Page::Documents,
+            documents: Documents {
+                root: Some(native.clone()),
+                native_root: Some(native),
+                ..Documents::default()
+            },
             ..State::default()
         };
         let mut rt = Runtime::new(
@@ -1726,13 +1759,54 @@ mod tests {
         assert_eq!(docs.root.as_ref(), Some(&choice));
         assert!(docs.inventory.is_none(), "test runtime has no scan worker");
         let reviewed = docs.reviewed_root().expect("chooser pinned the folder");
-        fs::rename(&choice, temp.path().join("original")).unwrap();
-        fs::create_dir(&choice).unwrap();
+        let original = temp.path().join("original");
+        let scan = || {
+            scan_reviewed_inventory(&choice, Some(reviewed.clone()), &AtomicBool::new(false), 10)
+        };
+        #[cfg(windows)]
+        {
+            assert_live_pin_blocks_rename(&choice, &original);
+            assert!(scan().is_ok());
+            drop(LibraryReview::for_documents(docs).inspect().unwrap());
+            drop(rt);
+            fs::rename(&choice, &original).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&choice, &original).unwrap();
+            fs::create_dir(&choice).unwrap();
+            assert!(matches!(scan(), Err(Problem::Changed)));
+            assert_library_review_changed(LibraryReview::for_documents(docs));
+        }
+    }
+
+    #[test]
+    fn a_live_sibling_pin_is_rejected_by_scan_and_worker_review() {
+        // Exercise the private identity checks without renaming a pinned
+        // directory (which Windows intentionally prevents).
+        let temp = fixture_root();
+        let requested = temp.path().join("requested");
+        let sibling = temp.path().join("sibling");
+        fs::create_dir(&requested).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let mut docs = Documents {
+            native_root: Some(requested.clone()),
+            root: Some(requested.clone()),
+            inventory: Some(inventory(&requested).unwrap()),
+            ..Documents::default()
+        };
+        assert!(LibraryReview::for_documents(&docs).inspect().is_ok());
+        docs.chooser_pin = Some(Arc::new(open_inventory_root(&sibling).unwrap()));
         assert!(matches!(
-            scan_reviewed_inventory(&choice, Some(reviewed.clone()), &AtomicBool::new(false), 10),
+            scan_reviewed_inventory(
+                &requested,
+                docs.reviewed_root().cloned(),
+                &AtomicBool::new(false),
+                10,
+            ),
             Err(Problem::Changed)
         ));
-        assert!(LibraryReview::for_documents(docs).inspect().is_err());
+        assert_library_review_changed(LibraryReview::for_documents(&docs));
     }
 
     #[cfg(target_os = "linux")]

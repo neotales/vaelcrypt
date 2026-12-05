@@ -37,11 +37,13 @@ fn recipient_rejects_noncanonical_ssh_and_x25519_encodings() {
 
 #[test]
 fn pin_approvals_cannot_be_applied_to_another_keybook() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("first.db");
+    let fixture = tempfile::tempdir().unwrap();
+    // SQLite's NOFOLLOW checks ancestors, including aliases in the test temp path.
+    let root = fixture.path().canonicalize().unwrap();
+    let path = root.join("first.db");
     let mut first = Keybook::open(&path).unwrap();
     let mut same_file = Keybook::open(&path).unwrap();
-    let mut second = Keybook::open(&root.path().join("second.db")).unwrap();
+    let mut second = Keybook::open(&root.join("second.db")).unwrap();
     let format_ed = |public: [u8; 32]| {
         let mut ssh = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
         ssh.extend(public);
@@ -80,6 +82,25 @@ fn pin_approvals_cannot_be_applied_to_another_keybook() {
     first.apply_pins(proposal).unwrap();
     assert_eq!(first.contacts(None).unwrap()[0].keys[0].as_str(), new);
     assert_eq!(second.contacts(None).unwrap()[0].keys[0].as_str(), old);
+}
+
+#[cfg(unix)]
+#[test]
+fn keybook_refuses_a_symlinked_ancestor_of_a_new_database() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let physical = root.join("physical");
+    let alias = root.join("alias");
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &alias).unwrap();
+
+    assert!(matches!(
+        Keybook::open(&alias.join("pins.db")),
+        Err(Error::Database(rusqlite::Error::SqliteFailure(error, _)))
+            if error.extended_code == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK
+    ));
+    assert_eq!(physical.read_dir().unwrap().count(), 0);
+    assert!(Keybook::open(&physical.join("pins.db")).is_ok());
 }
 
 #[cfg(not(any(

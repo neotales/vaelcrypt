@@ -221,7 +221,7 @@ fn forge_preview_displays_exact_pin_changes_and_requires_verification() {
     use vaelcrypt_core::{FetchedKeys, Keybook};
 
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("book.sqlite3");
+    let db = dir.path().canonicalize().unwrap().join("book.sqlite3");
     let old_key = core::generate_identity(&dir.path().join("old"), KeyKind::SshEd25519).unwrap();
     let new_key = core::generate_identity(&dir.path().join("new"), KeyKind::SshEd25519).unwrap();
     let proposal = |key: &core::Recipient| {
@@ -905,7 +905,8 @@ fn cached_keys_cover_retries_but_not_new_queue_entries() {
 fn narrow_keybook_buttons_fit_and_busy_input_keeps_its_value() {
     use crate::keybook::{Choice, Tab};
     let dir = tempfile::tempdir().unwrap();
-    let mut book = vaelcrypt_core::Keybook::open(&dir.path().join("keybook.sqlite3")).unwrap();
+    let db = dir.path().canonicalize().unwrap().join("keybook.sqlite3");
+    let mut book = vaelcrypt_core::Keybook::open(&db).unwrap();
     book.create_group("team").unwrap();
     book.create_group("other-team").unwrap();
     book.create_group("engineering").unwrap();
@@ -1220,7 +1221,8 @@ fn group_member_picker_keeps_checks_and_find_focuses_its_visible_filter() {
         model::Page,
     };
     let fixture = tempfile::tempdir().unwrap();
-    let mut book = vaelcrypt_core::Keybook::open(&fixture.path().join("keybook")).unwrap();
+    let db = fixture.path().canonicalize().unwrap().join("keybook");
+    let mut book = vaelcrypt_core::Keybook::open(&db).unwrap();
     book.create_group("team").unwrap();
     let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::default());
     rt.update(|s, _| {

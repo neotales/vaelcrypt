@@ -1,5 +1,16 @@
 use vaelcrypt_core::{Error, Keybook, Member, Recipient};
 
+/// Keep the temp directory alive and give SQLite a path without temp-root aliases.
+fn keybook_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("keybook.sqlite3");
+    (directory, path)
+}
+
 fn recipient() -> Recipient {
     age::x25519::Identity::generate()
         .to_public()
@@ -10,8 +21,7 @@ fn recipient() -> Recipient {
 
 #[test]
 fn reviewed_removal_unlinks_many_groups_but_not_equivalent_pins_or_approved_keys() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keybook.sqlite3");
+    let (_directory, path) = keybook_fixture();
     let mut desktop = Keybook::open(&path).unwrap();
     let mut cli = Keybook::open(&path).unwrap();
     let shared = recipient();
@@ -80,8 +90,7 @@ fn reviewed_removal_unlinks_many_groups_but_not_equivalent_pins_or_approved_keys
 
 #[test]
 fn inspected_addition_refuses_an_edited_target_and_replaced_contact() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keybook.sqlite3");
+    let (_directory, path) = keybook_fixture();
     let desktop = Keybook::open(&path).unwrap();
     let mut cli = Keybook::open(&path).unwrap();
     cli.create_group("team").unwrap();
@@ -111,8 +120,7 @@ fn inspected_addition_refuses_an_edited_target_and_replaced_contact() {
 
 #[test]
 fn version_one_pins_inline_keys_and_group_edges_survive_migration() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keybook.sqlite3");
+    let (_directory, path) = keybook_fixture();
     let legacy = rusqlite::Connection::open(&path).unwrap();
     let pinned = recipient();
     let inline = recipient();
@@ -183,8 +191,7 @@ fn version_one_pins_inline_keys_and_group_edges_survive_migration() {
 #[test]
 fn checked_additions_reject_identical_target_or_nested_replacements_atomically() {
     for replacement in ["team", "nested"] {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("keybook.sqlite3");
+        let (_directory, path) = keybook_fixture();
         let desktop = Keybook::open(&path).unwrap();
         let mut cli = Keybook::open(&path).unwrap();
         let inline = Member::Key(recipient());
@@ -241,8 +248,7 @@ fn checked_additions_reject_identical_target_or_nested_replacements_atomically()
 
 #[test]
 fn checked_group_writes_refuse_replacements_and_concurrent_membership_changes() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keybook.sqlite3");
+    let (_directory, path) = keybook_fixture();
     let mut desktop = Keybook::open(&path).unwrap();
     let mut cli = Keybook::open(&path).unwrap();
     let alice = Member::Contact("alice".into());
@@ -291,8 +297,8 @@ fn checked_group_writes_refuse_replacements_and_concurrent_membership_changes() 
 
 #[test]
 fn overlapping_selections_attribute_each_distinct_key_only_to_its_sources() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut book = Keybook::open(&directory.path().join("keybook.sqlite3")).unwrap();
+    let (_directory, path) = keybook_fixture();
+    let mut book = Keybook::open(&path).unwrap();
     let shared = recipient();
     let unique = recipient();
     let alice = Member::Contact("alice".into());
@@ -334,8 +340,8 @@ fn overlapping_selections_attribute_each_distinct_key_only_to_its_sources() {
 
 #[test]
 fn removing_direct_members_leaves_other_paths_and_key_pins_intact() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut book = Keybook::open(&directory.path().join("keybook.sqlite3")).unwrap();
+    let (_directory, path) = keybook_fixture();
+    let mut book = Keybook::open(&path).unwrap();
     let alice_key = recipient();
     let bob_key = recipient();
     let direct_key = recipient();

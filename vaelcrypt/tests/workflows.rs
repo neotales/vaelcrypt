@@ -877,7 +877,8 @@ fn remote_preview_requires_application_and_stale_changes_fail_atomically() {
     assert_eq!(first.keys().len(), 1);
     assert_eq!(first.skipped().get("ecdsa-sha2-nistp256"), Some(&1));
 
-    let database = root.join("keybook");
+    let physical_root = root.canonicalize().unwrap();
+    let database = physical_root.join("keybook");
     let mut book = Keybook::open(&database).unwrap();
     let mut concurrent = Keybook::open(&database).unwrap();
     let import = book.preview_import(first).unwrap();
@@ -952,7 +953,7 @@ fn remote_preview_requires_application_and_stale_changes_fail_atomically() {
     assert!(!unchanged.changed());
     book.apply_pins(unchanged).unwrap();
 
-    let unrelated = root.join("unrelated");
+    let unrelated = physical_root.join("unrelated");
     let connection = rusqlite::Connection::open(&unrelated).unwrap();
     connection
         .execute_batch("CREATE TABLE data (value TEXT); INSERT INTO data VALUES ('keep');")
