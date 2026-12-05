@@ -5,13 +5,22 @@ use std::path::{Path, PathBuf};
 use age::secrecy::ExposeSecret;
 use serde::Deserialize;
 use vaelcrypt_core::{
-    ARCHIVE_OUTPUT_AVAILABLE, Callbacks, Credentials, Encryption, Error, Identity, KeyKind,
-    Keybook, Member, PinUpdate, Publication, Recipient, Result, SecretString, SenderSettings,
+    ARCHIVE_OUTPUT_AVAILABLE, Credentials, Encryption, Error, Identity, KeyKind, Keybook, Member,
+    PinUpdate, Publication, Recipient, Result, SecretString, SenderSettings,
     create_archive_with_progress, decrypt_with_progress, encrypt_bundle_with_progress,
     encrypt_with_progress, extract_archive_with_progress, fetch_keys, generate_identity,
     identity_recipients, write_new_ciphertext_file, write_new_file,
 };
 
+mod document_command;
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-native-terminal-prompts",
+        any(target_os = "macos", windows)
+    )
+))]
+mod secure_terminal;
 mod terminal_progress;
 mod terminal_theme;
 #[cfg(target_os = "linux")]
@@ -33,6 +42,12 @@ Usage:
   vcrypt zip (extract | decrypt) [-o <output>] [<input>]
   vcrypt extract -o <output> (--identity=<file>... | --passphrase) <input>
   vcrypt decrypt [-o <output>] (--identity=<file>... | --passphrase) <input>
+  vcrypt document seal --public-metadata [--mime=<type>] [--db=<db>] [--no-self] -o <output> (--to=<recipient>... | --group=<group>...)... <input>
+  vcrypt document seal --public-metadata [--mime=<type>] --passphrase -o <output> <input>
+  vcrypt document inspect <input>
+  vcrypt document recover -o <output> (--identity=<file>... | --passphrase) <input>
+  vcrypt document export-age -o <output> (--identity=<file>... | --passphrase) [--db=<db>] (--to=<recipient>... | --group=<group>...)... <input>
+  vcrypt document export-age -o <output> (--identity=<file>... | --passphrase) --export-passphrase <input>
   vcrypt key add [--db=<db>] (--name=<name> <public-key> | <account>)
   vcrypt key refresh [--db=<db>] <account>
   vcrypt key list [--db=<db>] [--search=<term>]
@@ -65,10 +80,13 @@ Options:
   -i --identity=<file>      Read an age or OpenSSH private key file; repeatable.
   --to=<recipient>          Public key or pinned contact; repeatable. Quote SSH keys.
   --group=<group>           Include a saved group; repeatable.
-  --passphrase              Prompt on the controlling terminal.
+  --passphrase              Prompt on the controlling terminal or attached Windows console.
   --show-password           Display a generated ZIP password on the foreground controlling terminal.
   --no-self                 Do not auto-include your configured public key.
   --armor                   Produce ASCII-armored age output.
+  --public-metadata         Acknowledge that .vcrypt permanently exposes MIME and encryption time.
+  --mime=<type>             Declared lowercase type/subtype; defaults to application/octet-stream.
+  --export-passphrase       Prompt separately for a new standard age output passphrase.
   --db=<db>                 Use this SQLite file instead of the user-data keybook.
   --name=<name>             Assign a local name to a manually supplied public key.
   --search=<term>           Filter by contact name, fingerprint, or key type.
@@ -82,10 +100,15 @@ Options:
   --keep-original           Confirm you will retain a separately usable identity copy.
 
   Use '-' for stdin with an explicit output file. Output to stdout is not supported.
+  'document inspect' also reads stdin and prints declared, unverified metadata;
+  it does not check the encrypted body. 'encrypt' still produces standard age.
+  'document recover' saves only the original bytes and requires private output.
+  'document export-age' re-encrypts only the original into binary age for
+  explicitly chosen output credentials. It does not auto-include your key.
   Default output adds '.age' on encryption or removes it on decryption.
-  On Linux, 'encrypt', 'decrypt', 'bundle', 'archive', 'extract', and 'zip create'
-  can show best-effort plain progress on foreground controlling-terminal stderr
-  when procfs is available. Redirecting stderr disables progress.
+  On Linux, encrypt, decrypt, bundle, archive, extract, zip create and document
+  seal, recover and export-age can show best-effort progress on foreground
+  controlling-terminal stderr with procfs. Redirecting stderr disables progress.
   Counts track payload, not percentages: source bytes read when sealing,
   plaintext bytes read when decrypting, or file bytes staged when extracting.
   'Complete.' appears only after publication succeeds.
@@ -127,6 +150,13 @@ Options:
   Configure a public key you control with 'key self set'; passphrase mode
   never uses it. '--no-self' skips auto-inclusion and does not remove explicit keys.
   Prefer dedicated age keys; SSH RSA is intended for offline interoperability.
+  Password prompts require a foreground controlling terminal on Linux or
+  macOS, or an attached Windows console. Linux also requires procfs.
+  macOS and Windows prompts are disabled unless built with
+  experimental-native-terminal-prompts; native acceptance is pending.
+  Password input is limited to 65536 UTF-8 bytes and 120 seconds.
+  Backspace edits; Ctrl+C cancels. Other control input, including Ctrl+U
+  and Ctrl+W, cancels rather than editing a password.
   'decrypt' and 'key generate' require a trusted destination with private staging:
   Linux O_TMPFILE and procfs; macOS local APFS with ownership enabled and an
   owner-controlled parent without extended ACLs; or Windows fixed local NTFS
@@ -194,6 +224,11 @@ struct Args {
     cmd_zip: bool,
     cmd_extract: bool,
     cmd_decrypt: bool,
+    cmd_document: bool,
+    cmd_seal: bool,
+    cmd_inspect: bool,
+    cmd_recover: bool,
+    cmd_export_age: bool,
     cmd_key: bool,
     cmd_generate: bool,
     cmd_age: bool,
@@ -223,6 +258,8 @@ struct Args {
     #[cfg(target_os = "linux")]
     cmd_restore: bool,
     flag_armor: bool,
+    flag_mime: Option<String>,
+    flag_export_passphrase: bool,
     flag_passphrase: bool,
     flag_show_password: bool,
     flag_no_self: bool,
@@ -379,6 +416,9 @@ fn report_publication(
 }
 
 fn run(args: Args, style: &terminal_theme::TerminalStyle) -> Result<()> {
+    if args.cmd_document {
+        return document_command::run(&args, style);
+    }
     if args.cmd_zip {
         report_publication(style, "ZIP bundle", zip_command::run(&args)?);
         return Ok(());
@@ -567,7 +607,10 @@ fn with_credentials<T>(args: &Args, open: impl FnOnce(Credentials<'_>) -> Result
     } else {
         let mut keys = Vec::new();
         for path in &args.flag_identity {
-            keys.extend(Identity::read(File::open(path)?, TerminalCallbacks)?);
+            keys.extend(Identity::read_with_passphrase(
+                File::open(path)?,
+                |description| prompt(description).map(Some),
+            )?);
             if keys.len() > 128 {
                 return Err(Error::Limit);
             }
@@ -579,8 +622,7 @@ fn with_credentials<T>(args: &Args, open: impl FnOnce(Credentials<'_>) -> Result
 fn with_encryption(args: &Args, seal: impl FnOnce(Encryption<'_>) -> Result<()>) -> Result<()> {
     if args.flag_passphrase {
         let password = prompt("Passphrase: ")?;
-        let confirmed = prompt("Confirm passphrase: ")?;
-        if password.expose_secret() != confirmed.expose_secret() {
+        if password.expose_secret() != prompt("Confirm passphrase: ")?.expose_secret() {
             return Err(Error::PassphraseMismatch);
         }
         seal(Encryption::Passphrase(password))
@@ -723,24 +765,33 @@ fn invalid_input() -> Error {
 }
 
 fn prompt(description: &str) -> Result<SecretString> {
-    Ok(rpassword::prompt_password(description)?.into())
-}
+    #[cfg(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-native-terminal-prompts",
+            any(target_os = "macos", windows)
+        )
+    ))]
+    {
+        use secure_terminal::Error as PromptError;
 
-#[derive(Clone)]
-struct TerminalCallbacks;
-
-impl Callbacks for TerminalCallbacks {
-    fn display_message(&self, _: &str) {}
-
-    fn confirm(&self, _: &str, _: &str, _: Option<&str>) -> Option<bool> {
-        None
+        let bytes = secure_terminal::request(description).map_err(|error| match error {
+            PromptError::Terminal => Error::PasswordPromptUnavailable,
+            PromptError::Cancelled => Error::PasswordPromptCancelled,
+            PromptError::PasswordLength => Error::InvalidPromptPassword,
+        })?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error::InvalidPromptPassword)?;
+        Ok(SecretString::from(text))
     }
-
-    fn request_public_string(&self, _: &str) -> Option<String> {
-        None
-    }
-
-    fn request_passphrase(&self, _: &str) -> Option<SecretString> {
-        prompt("SSH identity passphrase: ").ok()
+    #[cfg(not(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-native-terminal-prompts",
+            any(target_os = "macos", windows)
+        )
+    )))]
+    {
+        let _ = description;
+        Err(Error::PasswordPromptDisabled)
     }
 }

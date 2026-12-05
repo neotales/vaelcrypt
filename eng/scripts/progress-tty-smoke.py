@@ -61,11 +61,9 @@ class Terminal:
         self.send_password(password)
 
     def send_password(self, password):
-        # rpassword writes the prompt before disabling echo; don't race echo disable.
-        deadline = time.monotonic() + 5
-        while termios.tcgetattr(self.master)[3] & (termios.ECHO | termios.ECHONL):
-            assert time.monotonic() < deadline, "password entry did not disable echo"
-            time.sleep(0.001)
+        assert not termios.tcgetattr(self.master)[3] & (termios.ECHO | termios.ECHONL), (
+            "prompt was visible before echo was disabled"
+        )
         os.write(self.master, password + b"\n")
 
     def feed(self, data):
