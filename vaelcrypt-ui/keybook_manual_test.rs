@@ -120,6 +120,10 @@ fn manual_import(db: &Path, fixtures: [Recipient; 2]) {
     assert!(timeout.contains("initial catalog: expected worker completion (timed out"));
     assert!(timeout.contains("Add enabled=false"));
     initial.finish(&mut rt);
+    assert!(
+        rt.state.keybook.catalog_loaded,
+        "initial catalog worker must load the fixture keybook"
+    );
 
     for (name, key) in ["offline-age", "offline-ssh"].into_iter().zip(&fixtures) {
         tap(&mut rt, "book-local");
@@ -168,12 +172,11 @@ fn manual_import(db: &Path, fixtures: [Recipient; 2]) {
 #[test]
 fn manual_keybook_waits_for_initial_catalog_save_and_reload() {
     let dir = tempfile::tempdir().unwrap();
+    // SQLite rejects links in ancestor components, including the macOS temp alias.
+    let db = dir.path().canonicalize().unwrap().join("keybook.sqlite3");
     let first = age::x25519::Identity::generate().to_public().to_string();
     let second = age::x25519::Identity::generate().to_public().to_string();
-    manual_import(
-        &dir.path().join("keybook.sqlite3"),
-        [first.parse().unwrap(), second.parse().unwrap()],
-    );
+    manual_import(&db, [first.parse().unwrap(), second.parse().unwrap()]);
 }
 
 #[test]
