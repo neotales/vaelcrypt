@@ -1,0 +1,79 @@
+name: Default CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  default:
+    name: Default (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Linux dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sources="$GITHUB_WORKSPACE/eng/ci/ubuntu-noble.list"
+          apt_options=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
+          sudo apt-get "${apt_options[@]}" install --yes --no-install-recommends \
+            age zstd 7zip libfontconfig1-dev libxkbcommon-dev libwayland-dev
+          for tool in age age-keygen ssh-keygen tar zstd 7z setsid cc; do
+            command -v "$tool"
+          done
+          dpkg-query -W age zstd 7zip libfontconfig1-dev libxkbcommon-dev libwayland-dev openssh-client tar util-linux
+          test "$(id -u)" -ne 0
+          test_tmp="$(mktemp -d "$HOME/.vaelcrypt-ci-tmp.XXXXXXXX")"
+          printf 'TMPDIR=%s\n' "$test_tmp" >> "$GITHUB_ENV"
+      - name: Select and verify native Rust toolchain
+        shell: bash
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          rustup show
+          rustc_info="$(rustc --version --verbose | tr -d '\r')"
+          printf '%s\n' "$rustc_info"
+          expected_rust="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p')"
+          test "$(sed -n 's/^release: //p' <<< "$rustc_info")" = "$expected_rust"
+          test "$(sed -n 's/^host: //p' <<< "$rustc_info")" = "$EXPECTED_TARGET"
+      - name: Formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Lint default workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build CLI and desktop (default features)
+        run: cargo build --locked --workspace
+      - name: Test default workspace
+        run: cargo test --locked --workspace
+      - name: Verify Windows executable subsystems
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          llvm-readobj --version
+          bash eng/scripts/windows-subsystems.sh target/debug/vaelcrypt-ui.exe target/debug/vcrypt.exe
+      - name: Report coverage boundary
+        shell: bash
+        run: |
+          echo 'Default build and test only. Native acceptance, rendered smoke and manual release gates are separate.' >> "$GITHUB_STEP_SUMMARY"

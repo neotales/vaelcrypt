@@ -8,7 +8,7 @@ fi
 
 check_subsystem() {
     local binary="$1" expected="$2" actual
-    actual="$(llvm-readobj --file-headers "$binary" | sed -n 's/^[[:space:]]*Subsystem: //p')"
+    actual="$(llvm-readobj --file-headers "$binary" | tr -d '\r' | sed -n 's/^[[:space:]]*Subsystem: //p')"
     if [[ "$actual" != "$expected" ]]; then
         printf '%s: expected %s, got %s\n' "${binary##*/}" "$expected" "${actual:-no PE subsystem}" >&2
         return 1
