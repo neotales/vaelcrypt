@@ -96,7 +96,10 @@ pub use native_archive::create_archive_to;
 ))]
 pub use platform_tree::VerifiedCiphertextTarget;
 #[cfg(all(windows, feature = "experimental-library-output"))]
-pub use platform_tree::{ReviewedWindowsPath, review_windows_path, windows_file_identity};
+pub use platform_tree::{
+    ReviewedWindowsPath, WindowsLibraryVolume, review_windows_library_volume, review_windows_path,
+    windows_file_identity,
+};
 #[cfg(any(
     target_os = "linux",
     all(

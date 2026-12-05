@@ -21,7 +21,10 @@ mod os;
 #[cfg(all(windows, feature = "experimental-library-output"))]
 pub(crate) use os::{ArchiveRoot, next_archive_name};
 #[cfg(all(windows, feature = "experimental-library-output"))]
-pub use os::{ReviewedWindowsPath, review_windows_path, windows_file_identity};
+pub use os::{
+    ReviewedWindowsPath, WindowsLibraryVolume, review_windows_library_volume, review_windows_path,
+    windows_file_identity,
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Kind {

@@ -432,6 +432,17 @@ enum AclPolicy {
 }
 
 fn open_drive(path: &Path, access: u32, share: u32) -> Result<(File, std::path::Components<'_>)> {
+    let (root, parts) = open_drive_directory(path, access, share)?;
+    require_ntfs(&root)
+        .map_err(|_| Error::ArchiveUnsupported("a fixed local NTFS volume is required"))?;
+    Ok((root, parts))
+}
+
+fn open_drive_directory(
+    path: &Path,
+    access: u32,
+    share: u32,
+) -> Result<(File, std::path::Components<'_>)> {
     let invalid = Error::ArchiveDestination("expected an ordinary absolute drive path");
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
@@ -448,10 +459,125 @@ fn open_drive(path: &Path, access: u32, share: u32) -> Result<(File, std::path::
         .share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(format!("{}:\\", char::from(letter)))?;
-    require_ntfs(&root)
-        .map_err(|_| Error::ArchiveUnsupported("a fixed local NTFS volume is required"))?;
     inspect(&root, Kind::Directory)?;
     Ok((root, parts))
+}
+
+#[cfg(feature = "experimental-library-output")]
+const VOLUME_ROOT_LEN: usize = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".len();
+
+#[cfg(feature = "experimental-library-output")]
+fn volume_guid(file: &File, require_root: bool) -> io::Result<[u16; VOLUME_ROOT_LEN]> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_OPENED, GetFinalPathNameByHandleW, VOLUME_NAME_GUID,
+    };
+    const FLAGS: u32 = FILE_NAME_OPENED | VOLUME_NAME_GUID;
+    // SAFETY: a live handle; NULL with zero capacity requests the needed size.
+    let required = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), null_mut(), 0, FLAGS) };
+    if required == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if required as usize > 32_768 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut buffer = vec![0; required as usize];
+    // SAFETY: live handle and writable UTF-16 buffer of the advertised size.
+    let written = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buffer.as_mut_ptr(), required, FLAGS)
+    };
+    if written == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = written as usize;
+    if written >= required || len < VOLUME_ROOT_LEN || (require_root && len != VOLUME_ROOT_LEN) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    // VOLUME_NAME_GUID is an OS volume identifier, not an NTFS serial
+    // number or a drive letter. Normalize its ASCII spelling for comparison.
+    let mut prefix = [0; VOLUME_ROOT_LEN];
+    prefix.copy_from_slice(&buffer[..VOLUME_ROOT_LEN]);
+    for unit in &mut prefix {
+        *unit = u16::from(
+            u8::try_from(*unit)
+                .map_err(|_| io::ErrorKind::InvalidData)?
+                .to_ascii_uppercase(),
+        );
+    }
+    if !prefix.starts_with(&r"\\?\VOLUME{".encode_utf16().collect::<Vec<_>>())
+        || !prefix.ends_with(&[b'}' as u16, b'\\' as u16])
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(prefix)
+}
+
+/// A verified confinement to a fixed local non-NTFS volume. This is not
+/// approval to publish on that volume or evidence that the library is absent.
+#[cfg(feature = "experimental-library-output")]
+pub struct WindowsLibraryVolume {
+    _root: File,
+    guid: [u16; VOLUME_ROOT_LEN],
+}
+
+#[cfg(feature = "experimental-library-output")]
+impl WindowsLibraryVolume {
+    /// Compare two live volume attestations, not their drive letters.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.guid == other.guid
+    }
+
+    /// Check an actual held object against this confined volume.
+    pub fn contains(&self, file: &File) -> io::Result<bool> {
+        Ok(self.guid == volume_guid(file, false)?)
+    }
+}
+
+/// Prove the complete existing prefix of an ordinary drive path is confined to
+/// a fixed local FAT, exFAT, or ReFS volume. Linked, remote, offline, unknown
+/// and unreadable paths are errors, never interpreted as a separate volume.
+#[cfg(feature = "experimental-library-output")]
+pub fn review_windows_library_volume(path: &Path) -> Result<WindowsLibraryVolume> {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationByHandleW},
+        System::WindowsProgramming::DRIVE_FIXED,
+    };
+    const ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+    let (root, parts) = open_drive_directory(path, ACCESS, SHARE | FILE_SHARE_DELETE)?;
+    let guid = volume_guid(&root, true)?;
+    let mut volume = [0; VOLUME_ROOT_LEN + 1];
+    volume[..VOLUME_ROOT_LEN].copy_from_slice(&guid);
+    let mut filesystem = [0u16; 32];
+    // SAFETY: live root and writable name buffer. The GUID path has a NUL
+    // terminator and denotes the actual local volume, not a mapped share.
+    if unsafe {
+        GetDriveTypeW(volume.as_ptr()) != DRIVE_FIXED
+            || GetVolumeInformationByHandleW(
+                root.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                filesystem.as_mut_ptr(),
+                filesystem.len() as u32,
+            ) == 0
+    } {
+        return Err(Error::ArchiveUnsupported(
+            "cannot attest the library volume",
+        ));
+    }
+    let name = String::from_utf16_lossy(filesystem.split(|&c| c == 0).next().unwrap_or_default());
+    if !matches!(name.as_str(), "FAT" | "FAT32" | "exFAT" | "ReFS") {
+        return Err(Error::ArchiveUnsupported(
+            "cannot attest a separate non-NTFS library volume",
+        ));
+    }
+    // Unlike the NTFS case the individual object IDs are not used to
+    // authorize any output. We need only prove volume confinement.
+    review_components(root.try_clone()?, parts, ACCESS, SHARE, |file| {
+        Ok(volume_guid(file, false)? == guid)
+    })?;
+    Ok(WindowsLibraryVolume { _root: root, guid })
 }
 
 /// Result of a read-only native review. Owns live handles, but does not attest
@@ -477,8 +603,21 @@ pub enum ReviewedWindowsPath {
 pub fn review_windows_path(path: &Path) -> Result<ReviewedWindowsPath> {
     const ACCESS: u32 = INSPECT | FILE_TRAVERSE | FILE_LIST_DIRECTORY;
     const REVIEW_SHARE: u32 = SHARE | FILE_SHARE_DELETE;
-    let (mut directory, parts) = open_drive(path, ACCESS, REVIEW_SHARE)?;
-    let volume = id(&directory)?.0;
+    let (root, parts) = open_drive(path, ACCESS, REVIEW_SHARE)?;
+    let volume = id(&root)?.0;
+    review_components(root, parts, ACCESS, REVIEW_SHARE, |file| {
+        Ok(id(file)?.0 == volume)
+    })
+}
+
+#[cfg(feature = "experimental-library-output")]
+fn review_components(
+    root: File,
+    parts: std::path::Components<'_>,
+    access: u32,
+    share: u32,
+    same_volume: impl Fn(&File) -> Result<bool>,
+) -> Result<ReviewedWindowsPath> {
     // Validate the entire spelling before calling a prefix conclusively absent.
     let names = parts
         .map(|part| match part {
@@ -486,41 +625,52 @@ pub fn review_windows_path(path: &Path) -> Result<ReviewedWindowsPath> {
             _ => Err(Error::ArchiveDestination("unsafe review path")),
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut held = vec![root];
     for name in names {
         let opened = match open_relative(
-            &directory,
+            held.last().expect("root"),
             &mut wide(name),
-            ACCESS,
-            REVIEW_SHARE,
+            access,
+            share,
             FILE_OPEN,
             0,
             null_mut(),
         ) {
             Ok(file) => file,
-            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            Err(Error::Io(error))
+                if error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32) =>
+            {
                 return Ok(ReviewedWindowsPath::Missing {
-                    ancestor: directory,
+                    ancestor: held.pop().expect("root"),
                     next: name.into(),
                 });
             }
             Err(error) => return Err(error),
         };
-        if id(&opened)?.0 != volume {
+        let directory = opened.metadata()?.is_dir();
+        inspect(
+            &opened,
+            if directory {
+                Kind::Directory
+            } else {
+                Kind::File
+            },
+        )?;
+        if !same_volume(&opened)? {
             return Err(Error::ArchiveDestination("unexpected volume crossing"));
         }
-        if opened.metadata()?.is_dir() {
-            inspect(&opened, Kind::Directory)?;
-            directory = opened;
+        if directory {
+            held.push(opened);
         } else {
-            inspect(&opened, Kind::File)?;
             return Ok(ReviewedWindowsPath::Obstructed {
-                ancestor: directory,
+                ancestor: held.pop().expect("root"),
                 next: name.into(),
                 file: opened,
             });
         }
     }
-    Ok(ReviewedWindowsPath::Directory(directory))
+    Ok(ReviewedWindowsPath::Directory(held.pop().expect("root")))
 }
 
 fn wide(leaf: &str) -> Vec<u16> {

@@ -6,7 +6,6 @@ use crate::{
     model::{Mode, Page, State},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
-#[cfg(not(all(windows, feature = "experimental-library-output")))]
 use cap_std::ambient_authority;
 use cap_std::{
     fs::{Dir, File, Metadata, OpenOptions},
@@ -60,6 +59,15 @@ type HandleObject = (u64, [u8; 16]);
 #[cfg(not(all(windows, feature = "experimental-library-output")))]
 type HandleObject = Object;
 
+/// Inventory may use the filesystem's ordinary metadata ID; publication
+/// checks always use a separate full handle identity instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InventoryObject {
+    Metadata(Object),
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    Native(HandleObject),
+}
+
 impl Object {
     fn of(meta: &Metadata) -> Self {
         Self(meta.dev(), meta.ino())
@@ -87,7 +95,7 @@ impl Stamp {
 #[derive(Clone)]
 pub(crate) struct DocumentSource {
     root: PathBuf,
-    root_object: HandleObject,
+    root_object: InventoryObject,
     root_handle: Arc<Dir>,
     name: OsString,
     stamp: Stamp,
@@ -96,8 +104,8 @@ pub(crate) struct DocumentSource {
 impl DocumentSource {
     /// Open the same regular document for the worker or refuse a stale or linked source.
     pub(crate) fn open(&self) -> io::Result<std::fs::File> {
-        let directory = open_root(&self.root)?;
-        if directory_identity(&directory)? != self.root_object {
+        let directory = open_inventory_root(&self.root)?;
+        if inventory_identity(&directory)? != self.root_object {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let file = regular(&self.root_handle, &self.name)?;
@@ -116,7 +124,7 @@ impl DocumentSource {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return false;
         };
-        open_root(parent)
+        open_inventory_root(parent)
             .and_then(|dir| dir.symlink_metadata(name))
             .is_ok_and(|meta| {
                 !linked(&meta) && meta.is_file() && Object::of(&meta) == self.stamp.object
@@ -180,8 +188,13 @@ impl OutputSelection {
 
 enum LibraryLocation {
     Present(Dir),
-    Missing { ancestor: Dir, next: OsString },
+    Missing {
+        ancestor: Dir,
+        next: OsString,
+    },
     NonDirectory(Arc<Obstruction>),
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    OtherVolume(vaelcrypt_core::WindowsLibraryVolume),
 }
 
 /// A regular file occupying an edge of the library path, with both objects held.
@@ -241,6 +254,9 @@ impl LibraryReview {
             let mut location = locate_root(path)?;
             if self.active.as_ref() == Some(path) {
                 match (&self.held, &self.obstruction, &location) {
+                    #[cfg(all(windows, feature = "experimental-library-output"))]
+                    (Some(previous), None, LibraryLocation::OtherVolume(volume))
+                        if volume.contains(&previous.try_clone()?.into_std_file())? => {}
                     (previous, Some(reviewed), LibraryLocation::NonDirectory(current))
                         if reviewed.matches(current)? =>
                     {
@@ -285,6 +301,10 @@ impl LibraryFence {
             Some((_, LibraryLocation::NonDirectory(_))) => Some(
                 "A regular file blocks the Documents location. Repair the path or choose an explicit output outside Documents. No files were processed.",
             ),
+            #[cfg(all(windows, feature = "experimental-library-output"))]
+            Some((_, LibraryLocation::OtherVolume(_))) => Some(
+                "Documents is on a different local filesystem that Rune cannot publish to. Choose an explicit trusted NTFS output for ciphertext.",
+            ),
             _ => Some(
                 "Create the Documents folder or choose another output. No files were processed.",
             ),
@@ -306,10 +326,15 @@ impl LibraryFence {
             .map(ancestry_object)
             .collect::<io::Result<Vec<_>>>()
             .map_err(|_| LibraryOutputBoundary)?;
-        if ids.is_empty() || document.is_some_and(|source| ids.contains(&source.root_object)) {
+        if ids.is_empty() {
             return Err(LibraryOutputBoundary);
         }
         let identity = |dir: &Dir| directory_identity(dir).map_err(|_| LibraryOutputBoundary);
+        if let Some(source) = document
+            && ids.contains(&identity(&source.root_handle)?)
+        {
+            return Err(LibraryOutputBoundary);
+        }
         if let Some(displaced) = &self.displaced
             && ids.contains(&identity(displaced)?)
         {
@@ -345,6 +370,16 @@ impl LibraryFence {
         };
         for (root, held) in &self.libraries {
             match (held, locate_root(root)) {
+                #[cfg(all(windows, feature = "experimental-library-output"))]
+                (LibraryLocation::OtherVolume(held), Ok(LibraryLocation::OtherVolume(current)))
+                    if ciphertext && held.same_as(&current) =>
+                {
+                    for actual in ancestry {
+                        if held.contains(actual).map_err(|_| LibraryOutputBoundary)? {
+                            return Err(LibraryOutputBoundary);
+                        }
+                    }
+                }
                 (LibraryLocation::Present(held), Ok(LibraryLocation::Present(current))) => {
                     let held = identity(held)?;
                     if held != identity(&current)? {
@@ -402,7 +437,7 @@ pub(crate) struct Inventory {
     pub(crate) unverified_stages: usize,
     pub(crate) unreadable: usize,
     pub(crate) limited: bool,
-    root_object: HandleObject,
+    root_object: InventoryObject,
     root_handle: Arc<Dir>,
 }
 
@@ -550,6 +585,18 @@ fn open_root(path: &Path) -> io::Result<Dir> {
         LibraryLocation::Present(dir) => Ok(dir),
         LibraryLocation::Missing { .. } => Err(io::ErrorKind::NotFound.into()),
         LibraryLocation::NonDirectory(_) => Err(io::ErrorKind::NotADirectory.into()),
+        #[cfg(all(windows, feature = "experimental-library-output"))]
+        LibraryLocation::OtherVolume(_) => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
+fn open_inventory_root(path: &Path) -> io::Result<Dir> {
+    match locate_inventory_root(path)? {
+        LibraryLocation::Present(dir) => Ok(dir),
+        LibraryLocation::Missing { .. } => Err(io::ErrorKind::NotFound.into()),
+        LibraryLocation::NonDirectory(_) => Err(io::ErrorKind::NotADirectory.into()),
+        #[cfg(all(windows, feature = "experimental-library-output"))]
+        LibraryLocation::OtherVolume(_) => unreachable!("inventory never attests a volume"),
     }
 }
 
@@ -577,12 +624,23 @@ pub(crate) fn check_private_parent(
 
 #[cfg(all(windows, feature = "experimental-library-output"))]
 fn locate_root(path: &Path) -> io::Result<LibraryLocation> {
-    use vaelcrypt_core::{Error, ReviewedWindowsPath, review_windows_path};
-    let reviewed = review_windows_path(path).map_err(|error| match error {
+    use vaelcrypt_core::{
+        Error, ReviewedWindowsPath, review_windows_library_volume, review_windows_path,
+    };
+    let map_error = |error| match error {
         Error::Io(error) | Error::ArchiveDestinationIo(error) => error,
         Error::ArchiveUnsupported(_) => io::ErrorKind::Unsupported.into(),
         _ => io::ErrorKind::InvalidData.into(),
-    })?;
+    };
+    let reviewed = match review_windows_path(path) {
+        Ok(reviewed) => reviewed,
+        Err(Error::ArchiveUnsupported(_)) => {
+            return review_windows_library_volume(path)
+                .map(LibraryLocation::OtherVolume)
+                .map_err(map_error);
+        }
+        Err(error) => return Err(map_error(error)),
+    };
     Ok(match reviewed {
         ReviewedWindowsPath::Directory(dir) => LibraryLocation::Present(Dir::from_std_file(dir)),
         ReviewedWindowsPath::Missing { ancestor, next } => LibraryLocation::Missing {
@@ -603,6 +661,10 @@ fn locate_root(path: &Path) -> io::Result<LibraryLocation> {
 
 #[cfg(not(all(windows, feature = "experimental-library-output")))]
 fn locate_root(path: &Path) -> io::Result<LibraryLocation> {
+    locate_inventory_root(path)
+}
+
+fn locate_inventory_root(path: &Path) -> io::Result<LibraryLocation> {
     use std::path::Component;
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -633,6 +695,9 @@ fn locate_root(path: &Path) -> io::Result<LibraryLocation> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut dir = Dir::open_ambient_dir(anchor, ambient_authority())?;
+    if linked(&dir.dir_metadata()?) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     for part in parts {
         let name = part.as_os_str();
         let before = match dir.symlink_metadata(name) {
@@ -825,6 +890,15 @@ fn held_file_identity(file: &File) -> io::Result<HandleObject> {
     file.metadata().map(|meta| Object::of(&meta))
 }
 
+fn inventory_identity(dir: &Dir) -> io::Result<InventoryObject> {
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    if let Ok(id) = directory_identity(dir) {
+        return Ok(InventoryObject::Native(id));
+    }
+    dir.dir_metadata()
+        .map(|meta| InventoryObject::Metadata(Object::of(&meta)))
+}
+
 fn scan_reviewed_inventory(
     path: &Path,
     reviewed: Option<Arc<Dir>>,
@@ -835,11 +909,11 @@ fn scan_reviewed_inventory(
         return Err(Problem::Read(io::ErrorKind::Interrupted));
     }
     let read_error = |error: io::Error| Problem::Read(error.kind());
-    let root = match locate_root(path).map_err(read_error)? {
+    let root = match locate_inventory_root(path).map_err(read_error)? {
         LibraryLocation::Present(dir) => {
             if let Some(held) = reviewed {
-                if directory_identity(&dir).map_err(read_error)?
-                    != directory_identity(&held).map_err(read_error)?
+                if inventory_identity(&dir).map_err(read_error)?
+                    != inventory_identity(&held).map_err(read_error)?
                 {
                     return Err(Problem::Changed);
                 }
@@ -853,6 +927,8 @@ fn scan_reviewed_inventory(
         LibraryLocation::Missing { .. } if reviewed.is_some() => return Err(Problem::Changed),
         LibraryLocation::Missing { .. } => return Err(Problem::Read(io::ErrorKind::NotFound)),
         LibraryLocation::NonDirectory(held) => return Err(Problem::Obstructed(held)),
+        #[cfg(all(windows, feature = "experimental-library-output"))]
+        LibraryLocation::OtherVolume(_) => unreachable!("inventory never attests a volume"),
     };
     scan_directory(root, stop, limit).map_err(read_error)
 }
@@ -865,7 +941,7 @@ fn scan_directory(root: Arc<Dir>, stop: &AtomicBool, limit: usize) -> io::Result
         unverified_stages: 0,
         unreadable: 0,
         limited: false,
-        root_object: directory_identity(&root)?,
+        root_object: inventory_identity(&root)?,
         root_handle: root.clone(),
     };
     for (index, entry) in root.entries()?.enumerate() {
@@ -1061,7 +1137,7 @@ impl State {
             |s: &mut Self, result, _| {
                 s.dialog = false;
                 match result {
-                    Ok(Some(path)) => match open_root(&path) {
+                    Ok(Some(path)) => match open_inventory_root(&path) {
                         Ok(dir) => s.select_documents_root(path, Some(Arc::new(dir))),
                         Err(_) => s.documents.notice = Some(
                             "Couldn’t pin the chosen Documents folder. Choose an existing, readable folder without links. The previous location is unchanged.",
@@ -1111,8 +1187,8 @@ impl State {
         if docs.loading || docs.problem.is_some() || self.page != Page::Documents {
             return;
         }
-        let same = open_root(path)
-            .and_then(|dir| directory_identity(&dir))
+        let same = open_inventory_root(path)
+            .and_then(|dir| inventory_identity(&dir))
             .is_ok_and(|object| object == inventory.root_object);
         docs.notice = if !same {
             Some("The folder changed. Refresh before opening it.")
@@ -1867,6 +1943,76 @@ mod tests {
         );
         assert_eq!(library.read_dir().unwrap().count(), 3);
         assert!(explicit_age.is_file());
+    }
+
+    #[cfg(all(
+        windows,
+        feature = "experimental-library-output",
+        feature = "experimental-private-output"
+    ))]
+    #[test]
+    #[ignore = "requires both a trusted NTFS fixture and a fixed local non-NTFS fixture"]
+    fn portable_windows_distinct_volume_allows_explicit_ciphertext_only() {
+        use adapter::{Completion, Job, Operation, OutputPolicy};
+
+        let ntfs =
+            std::env::var_os("VAELCRYPT_TEST_PRIVATE_ROOT").expect("configure the NTFS fixture");
+        let other = std::env::var_os("VAELCRYPT_TEST_OTHER_VOLUME_ROOT")
+            .expect("configure a fixed local FAT, exFAT, or ReFS fixture");
+        let output = tempfile::tempdir_in(ntfs).unwrap();
+        let library = tempfile::tempdir_in(other).unwrap();
+        fs::write(library.path().join("candidate.age"), AGE).unwrap();
+        let inventory = inventory(library.path()).unwrap();
+        assert_eq!(inventory.rows[0].label, "candidate.age");
+        let docs = Documents {
+            native_root: Some(library.path().to_owned()),
+            root: Some(library.path().to_owned()),
+            inventory: Some(inventory),
+            ..Documents::default()
+        };
+        let fence = LibraryReview::for_documents(&docs).inspect().unwrap();
+        assert!(fence.default_problem(library.path()).is_some());
+        let selection = OutputSelection::pin(output.path().to_owned(), true).unwrap();
+        let policy = OutputPolicy {
+            fence: &fence,
+            selection: Some(&selection),
+        };
+        let source = output.path().join("fixture.txt");
+        let destination = output.path().join("fixture.age");
+        fs::write(&source, b"synthetic").unwrap();
+        let key = age::x25519::Identity::generate();
+        let operation =
+            Operation::EncryptRecipients(vec![key.to_public().to_string().parse().unwrap()]);
+        assert_eq!(
+            adapter::run_checked(
+                Job {
+                    source,
+                    destination: destination.clone(),
+                    operation
+                },
+                None,
+                policy,
+                false,
+                |_| {}
+            ),
+            Ok(Completion::DurabilityUnconfirmed)
+        );
+        assert!(
+            fs::read(&destination)
+                .unwrap()
+                .starts_with(b"age-encryption.org/v1\n")
+        );
+        let plain = output.path().join("private");
+        let checked = vaelcrypt_core::write_checked_private_file(
+            &plain,
+            &|chain| fence.check(chain, None, &plain, false),
+            |_| panic!("an unqualified Documents volume must not permit plaintext staging"),
+        );
+        assert!(matches!(
+            checked,
+            Err(vaelcrypt_core::Error::LibraryOutputBoundary)
+        ));
+        assert!(!plain.exists());
     }
 
     #[cfg(target_os = "linux")]
