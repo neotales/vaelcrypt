@@ -438,6 +438,10 @@ def test_job_control(binary, root):
 
 
 if __name__ == "__main__":
+    if sys.flags.optimize:
+        sys.exit("Document PTY smoke requires Python assertions; run without -O or PYTHONOPTIMIZE.")
+    # A caller using -E can still carry this variable into PTY supervisors.
+    os.environ.pop("PYTHONOPTIMIZE", None)
     if sys.argv[1] == "--supervise-job":
         supervise_job(sys.argv[2:])
         sys.exit(0)

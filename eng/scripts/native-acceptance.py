@@ -40,10 +40,21 @@ OTHER_VOLUMES = {
         LIBRARY,
     ),
 }
+FIXTURE_INPUTS = {"VAELCRYPT_TEST_PRIVATE_ROOT", "VAELCRYPT_TEST_7ZIP", *OTHER_VOLUMES}
+
+
+def child_environment():
+    # Only caller-facing Vaelcrypt inputs may cross the top-level process
+    # boundary. Tests set their own child roles and paths when needed.
+    return {
+        name: value for name, value in os.environ.items()
+        if name.upper() != "PYTHONOPTIMIZE"
+        and (not name.upper().startswith("VAELCRYPT_") or name.upper() in FIXTURE_INPUTS)
+    }
 
 
 def capture(*args):
-    return subprocess.check_output(args, text=True, errors="replace")
+    return subprocess.check_output(args, text=True, errors="replace", env=child_environment())
 
 
 def require_tools(*tools):
@@ -131,7 +142,7 @@ def check_volume(root, lane, system):
 
 def run(*args):
     print("+", subprocess.list2cmdline(args), flush=True)
-    subprocess.run(args, check=True)
+    subprocess.run(args, check=True, env=child_environment())
 
 
 def cargo_test(*args, exact=None, ignored=False):
@@ -142,7 +153,8 @@ def cargo_test(*args, exact=None, ignored=False):
     if ignored:
         command.append("--ignored")
     print("+", subprocess.list2cmdline(command), flush=True)
-    result = subprocess.run(command, stdout=subprocess.PIPE, text=True, errors="replace")
+    result = subprocess.run(command, stdout=subprocess.PIPE, text=True, errors="replace",
+                            env=child_environment())
     print(result.stdout, end="", flush=True)
     result.check_returncode()
     summaries = re.findall(r"^test result: ok\. (\d+) passed;", result.stdout, re.MULTILINE)
@@ -198,6 +210,23 @@ def native_archives_and_library():
     )
 
 
+def build_vcrypt(features):
+    command = ("cargo", "build", "--locked", "-p", "vaelcrypt", "--bin", "vcrypt",
+               "--features", features, "--message-format=json-render-diagnostics")
+    print("+", subprocess.list2cmdline(command), flush=True)
+    artifacts = []
+    for line in capture(*command).splitlines():
+        event = json.loads(line)
+        if (event["reason"] == "compiler-artifact"
+                and event["target"]["name"] == "vcrypt"
+                and "bin" in event["target"]["kind"]
+                and event["executable"]):
+            artifacts.append(Path(event["executable"]))
+    if len(artifacts) != 1 or not artifacts[0].is_absolute() or not artifacts[0].is_file():
+        raise SystemExit("Cargo did not report exactly one built vcrypt executable.")
+    return artifacts[0]
+
+
 def document_and_terminal(system):
     cli = ("-p", "vaelcrypt")
     cargo_test(*cli, "--test", "document")
@@ -211,18 +240,52 @@ def document_and_terminal(system):
                        exact=CONSOLE_TEST, ignored=True)
         return
 
-    target = json.loads(capture(
-        "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"
-    ))["target_directory"]
-    binary = Path(target) / "debug" / "vcrypt"
-    smoke = (sys.executable, "eng/scripts/document-tty-smoke.py", str(binary))
-    run("cargo", "build", "--locked", *cli, "--features", PRIVATE)
-    run(*smoke, "--standard-only", "--private-output")
-    run("cargo", "build", "--locked", *cli, "--features", f"{PRIVATE},{PROMPTS}")
-    run(*smoke)
+    smoke = (sys.executable, "eng/scripts/document-tty-smoke.py")
+    run(*smoke, str(build_vcrypt(PRIVATE)), "--standard-only", "--private-output")
+    run(*smoke, str(build_vcrypt(f"{PRIVATE},{PROMPTS}")))
+
+
+def check_lane_tools(lane, system, private_only):
+    # The Linux Rune suite invokes ssh-keygen even in private-only mode.
+    if system == "Linux" or (not private_only and lane != "windows-distinct-volumes"):
+        require_tools("ssh-keygen")
+    if private_only or lane == "windows-distinct-volumes":
+        return
+    if system != "Windows":
+        require_tools("age", "age-keygen")
+    if lane == "ext4":
+        require_tools("cc")
+    elif lane == "linux-btrfs":
+        require_tools("bash", "python3")
+        # headless-smoke.sh also runs the synthetic vault PTY smoke.
+        run("python3", "-c", "import sqlite3")
+    else:
+        require_tools(os.environ.get("VAELCRYPT_TEST_7ZIP", "7z"))
+
+
+def set_fixture_environment(scratch, system):
+    temp = scratch / "tmp"
+    temp.mkdir(mode=0o700)
+    os.environ.update(TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp),
+                      VAELCRYPT_TEST_PRIVATE_ROOT=str(temp))
+    if system == "Linux":
+        # Some Linux fixtures use HOME to avoid a sticky /tmp ancestor.
+        # Keep build tool state at its original location, not in test HOME.
+        home = Path.home()
+        os.environ.setdefault("CARGO_HOME", str(home / ".cargo"))
+        os.environ.setdefault("RUSTUP_HOME", str(home / ".rustup"))
+        test_home = scratch / "home"
+        test_home.mkdir(mode=0o700)
+        os.environ["HOME"] = str(test_home)
+        for kind in ("CONFIG", "DATA", "CACHE", "STATE", "RUNTIME"):
+            directory = test_home / kind.lower()
+            directory.mkdir(mode=0o700)
+            os.environ[f"XDG_{kind}_HOME" if kind != "RUNTIME" else "XDG_RUNTIME_DIR"] = str(directory)
 
 
 def main():
+    if sys.flags.optimize:
+        raise SystemExit("Native acceptance requires Python assertions; run without -O or PYTHONOPTIMIZE.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("lane", choices=LANES)
     parser.add_argument("--root", default=os.environ.get("VAELCRYPT_TEST_PRIVATE_ROOT"),
@@ -258,21 +321,10 @@ def main():
                               re.MULTILINE)
     if expected_rust is None or f"release: {expected_rust[1]}" not in rustc_info.splitlines():
         raise SystemExit("Use the project Rust toolchain without a rustup override.")
-    if not args.private_only and lane != "windows-distinct-volumes":
-        if system != "Windows":
-            require_tools("age", "age-keygen")
-        require_tools("ssh-keygen")
-        if lane == "linux-btrfs":
-            require_tools("7z")
-        elif system != "Linux":
-            require_tools(os.environ.get("VAELCRYPT_TEST_7ZIP", "7z"))
+    check_lane_tools(lane, system, args.private_only)
 
     with tempfile.TemporaryDirectory(prefix="vaelcrypt-native-", dir=root) as scratch:
-        # Use this invocation's scratch for test-created plaintext and profiles.
-        temp = Path(scratch, "tmp")
-        temp.mkdir(mode=0o700)
-        os.environ.update(TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp),
-                          VAELCRYPT_TEST_PRIVATE_ROOT=str(temp))
+        set_fixture_environment(Path(scratch), system)
         if lane == "linux-btrfs":
             # The rendered checks create the automatic Documents library
             # beneath Cargo's output directory and require Btrfs there.
