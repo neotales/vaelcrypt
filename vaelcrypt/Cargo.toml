@@ -11,6 +11,7 @@ path = "main.rs"
 [features]
 experimental-private-output = ["vaelcrypt-core/experimental-private-output"]
 experimental-archive-output = ["vaelcrypt-core/experimental-archive-output"]
+# Enables document password prompts on macOS/Windows; ordinary age is independent.
 experimental-native-terminal-prompts = []
 
 [dependencies]

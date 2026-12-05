@@ -16,7 +16,7 @@ pub(super) fn prompt(tty: &File, label: &str) -> Result<Secret> {
 
 fn prompt_error(error: secure_terminal::Error) -> Error {
     match error {
-        secure_terminal::Error::Terminal => Error::Terminal,
+        secure_terminal::Error::Terminal | secure_terminal::Error::Busy => Error::Terminal,
         secure_terminal::Error::Cancelled => Error::Cancelled,
         secure_terminal::Error::PasswordLength => Error::PasswordLength,
     }

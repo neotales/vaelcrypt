@@ -13,13 +13,7 @@ use vaelcrypt_core::{
 };
 
 mod document_command;
-#[cfg(any(
-    target_os = "linux",
-    all(
-        feature = "experimental-native-terminal-prompts",
-        any(target_os = "macos", windows)
-    )
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod secure_terminal;
 mod terminal_progress;
 mod terminal_theme;
@@ -151,10 +145,19 @@ Options:
   never uses it. '--no-self' skips auto-inclusion and does not remove explicit keys.
   Prefer dedicated age keys; SSH RSA is intended for offline interoperability.
   Password prompts require a foreground controlling terminal on Linux or
-  macOS, or an attached Windows console. Linux also requires procfs.
-  macOS and Windows prompts are disabled unless built with
-  experimental-native-terminal-prompts; native acceptance is pending.
-  Password input is limited to 65536 UTF-8 bytes and 120 seconds.
+  macOS, or an attached Windows console. Linux requires procfs and a
+  verifiable terminal device in devpts or via sysfs.
+  macOS requires the session owner and a private per-user temporary directory.
+  On macOS and Windows, ordinary age commands can prompt, including to
+  unlock an SSH identity. The .vcrypt commands require
+  experimental-native-terminal-prompts for any password prompt on those OSes.
+  Windows requires an identifiable attached console and the nonblocking
+  ReadConsoleInputExW API. There is no fallback to blocking reads or stdin.
+  Native terminal behavior still needs platform acceptance testing.
+  Guarded input accepts up to 65536 UTF-8 bytes; the input deadline is
+  120 seconds where input reads do not block.
+  For an older input above that limit, use a trusted compatible age or
+  OpenSSH client to migrate a private copy; retain and verify the original.
   Backspace edits; Ctrl+C cancels. Other control input, including Ctrl+U
   and Ctrl+W, cancels rather than editing a password.
   'decrypt' and 'key generate' require a trusted destination with private staging:
@@ -602,14 +605,15 @@ fn open_input(path: &Path) -> Result<Box<dyn Read>> {
 }
 
 fn with_credentials<T>(args: &Args, open: impl FnOnce(Credentials<'_>) -> Result<T>) -> Result<T> {
+    let purpose = PromptPurpose::for_command(args);
     if args.flag_passphrase {
-        open(Credentials::Passphrase(prompt("Passphrase: ")?))
+        open(Credentials::Passphrase(prompt("Passphrase: ", purpose)?))
     } else {
         let mut keys = Vec::new();
         for path in &args.flag_identity {
             keys.extend(Identity::read_with_passphrase(
                 File::open(path)?,
-                |description| prompt(description).map(Some),
+                move |description| prompt(description, purpose).map(Some),
             )?);
             if keys.len() > 128 {
                 return Err(Error::Limit);
@@ -621,8 +625,9 @@ fn with_credentials<T>(args: &Args, open: impl FnOnce(Credentials<'_>) -> Result
 
 fn with_encryption(args: &Args, seal: impl FnOnce(Encryption<'_>) -> Result<()>) -> Result<()> {
     if args.flag_passphrase {
-        let password = prompt("Passphrase: ")?;
-        if password.expose_secret() != prompt("Confirm passphrase: ")?.expose_secret() {
+        let purpose = PromptPurpose::for_command(args);
+        let password = prompt("Passphrase: ", purpose)?;
+        if password.expose_secret() != prompt("Confirm passphrase: ", purpose)?.expose_secret() {
             return Err(Error::PassphraseMismatch);
         }
         seal(Encryption::Passphrase(password))
@@ -764,32 +769,45 @@ fn invalid_input() -> Error {
     io::Error::from(io::ErrorKind::InvalidInput).into()
 }
 
-fn prompt(description: &str) -> Result<SecretString> {
-    #[cfg(any(
-        target_os = "linux",
-        all(
-            feature = "experimental-native-terminal-prompts",
-            any(target_os = "macos", windows)
-        )
-    ))]
+/// Prompt routing is based on the explicit command, never on a filename or a
+/// failed attempt at a stricter mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptPurpose {
+    StandardAge,
+    Document,
+}
+
+impl PromptPurpose {
+    fn for_command(args: &Args) -> Self {
+        if args.cmd_document {
+            Self::Document
+        } else {
+            Self::StandardAge
+        }
+    }
+}
+
+fn prompt(description: &str, purpose: PromptPurpose) -> Result<SecretString> {
+    if purpose == PromptPurpose::Document
+        && cfg!(any(target_os = "macos", windows))
+        && !cfg!(feature = "experimental-native-terminal-prompts")
+    {
+        return Err(Error::PasswordPromptDisabled);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         use secure_terminal::Error as PromptError;
 
         let bytes = secure_terminal::request(description).map_err(|error| match error {
             PromptError::Terminal => Error::PasswordPromptUnavailable,
+            PromptError::Busy => Error::PasswordPromptBusy,
             PromptError::Cancelled => Error::PasswordPromptCancelled,
             PromptError::PasswordLength => Error::InvalidPromptPassword,
         })?;
         let text = std::str::from_utf8(&bytes).map_err(|_| Error::InvalidPromptPassword)?;
         Ok(SecretString::from(text))
     }
-    #[cfg(not(any(
-        target_os = "linux",
-        all(
-            feature = "experimental-native-terminal-prompts",
-            any(target_os = "macos", windows)
-        )
-    )))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = description;
         Err(Error::PasswordPromptDisabled)

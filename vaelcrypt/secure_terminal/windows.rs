@@ -21,9 +21,9 @@ use windows_sys::Win32::{
             CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT,
             CTRL_SHUTDOWN_EVENT, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
             ENABLE_VIRTUAL_TERMINAL_INPUT, FlushConsoleInputBuffer, GetConsoleMode,
-            GetConsoleProcessList, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, LEFT_ALT_PRESSED,
-            LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, SetConsoleCtrlHandler,
-            SetConsoleMode, WriteConsoleW,
+            GetConsoleProcessList, GetConsoleWindow, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD,
+            LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
+            SetConsoleCtrlHandler, SetConsoleMode, WriteConsoleW,
         },
         LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW, GetProcAddress},
         Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
@@ -113,12 +113,19 @@ struct ConsoleLock(OwnedHandle);
 
 impl ConsoleLock {
     fn acquire() -> Result<Self> {
-        // The session-local, conservative lock also excludes two cooperating
-        // requests in separate consoles in one Windows session.
-        let name: Vec<u16> = "Local\\Vaelcrypt.CliPasswordPrompt.v1"
-            .encode_utf16()
-            .chain([0])
-            .collect();
+        // SAFETY: no pointers. A pseudoconsole has a message-only window;
+        // without a console identity, do not contend on a global fallback.
+        let window = unsafe { GetConsoleWindow() };
+        if window.is_null() {
+            return Err(Error::Terminal);
+        }
+        let name: Vec<u16> = format!(
+            "Local\\Vaelcrypt.CliPasswordPrompt.v2.{:x}",
+            window as usize
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
         // SAFETY: name is terminated; the returned handle is not inheritable.
         let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
         if handle.is_null() {
@@ -133,6 +140,7 @@ impl ConsoleLock {
                 drop(Self(handle));
                 Err(Error::Terminal)
             }
+            WAIT_TIMEOUT => Err(Error::Busy),
             _ => Err(Error::Terminal),
         }
     }

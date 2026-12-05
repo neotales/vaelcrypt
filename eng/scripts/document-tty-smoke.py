@@ -199,24 +199,16 @@ def test_prompts(binary, root):
             tty.finish(code=1, error=expected, signal_exit=native_signal)
         assert not (root / destination).exists()
 
-    # Another process must not change terminal state or display a competing
-    # prompt while the shared lock is held. The first can still cancel cleanly.
-    with terminal(seal("first.vcrypt"), root) as first:
-        first.read_prompt(SOURCE)
-        with terminal(seal("overlap.vcrypt"), root) as second:
-            second.finish(code=1, error=b"secure password prompting requires")
-            assert SOURCE not in second.output
-        assert not termios.tcgetattr(first.master)[3] & (termios.ECHO | termios.ECHONL)
-        os.write(first.master, b"\x03")
-        first.finish(code=1, error=b"password entry cancelled")
-    assert not (root / "first.vcrypt").exists() and not (root / "overlap.vcrypt").exists()
     detached = subprocess.run(seal("detached.vcrypt"), cwd=root, start_new_session=True,
                               input=INPUT + b"\n", capture_output=True, timeout=5)
     assert detached.returncode == 1 and SOURCE not in detached.stdout + detached.stderr
     assert not (root / "detached.vcrypt").exists()
 
 
-def test_ssh_unlock_abort(binary, root):
+def test_ssh_unlock_abort(binary, root, *, standard_only=False):
+    if not (root / "ssh.pub").exists():
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-a", "4", "-N", SSH.decode(),
+                        "-C", "synthetic-tty-fixture", "-f", "ssh"], cwd=root, check=True)
     subprocess.run(["age-keygen", "-o", "fallback.identity"], cwd=root, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     fallback = subprocess.check_output(["age-keygen", "-y", "fallback.identity"],
@@ -226,6 +218,8 @@ def test_ssh_unlock_abort(binary, root):
         (["encrypt"], "ssh-multi.age"),
         (["document", "seal", "--public-metadata"], "ssh-multi.vcrypt"),
     ):
+        if standard_only and output.endswith(".vcrypt"):
+            continue
         subprocess.run([binary, *command, *recipients, "-o", output, "input"], cwd=root,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
 
@@ -234,7 +228,7 @@ def test_ssh_unlock_abort(binary, root):
         (["document", "recover"], "ssh-multi.vcrypt"),
         (["document", "export-age", "--to", fallback], "ssh-multi.vcrypt"),
     )
-    for index, (command, source) in enumerate(flows):
+    for index, (command, source) in enumerate(flows[:1] if standard_only else flows):
         unlock = [binary, *command, "-i", "ssh", "-i", "fallback.identity"]
         for ending in ("ctrl-c", "term"):
             destination = f"abort-{index}-{ending}"
@@ -258,6 +252,68 @@ def test_ssh_unlock_abort(binary, root):
         tty.answer(SSH_PROMPT, WRONG)
         tty.finish()
     assert (root / "wrong-ssh-fallback").read_bytes() == (root / "input").read_bytes()
+
+
+def test_terminal_lock_scope(binary, root):
+    def encrypt(output):
+        return [binary, "encrypt", "--passphrase", "-o", output, "input"]
+
+    with terminal(encrypt("cancel-first.age"), root) as first:
+        first.read_prompt(SOURCE)
+        with terminal(encrypt("independent.age"), root) as second:
+            second.read_prompt(SOURCE)
+            first.send(b"\x03")
+            first.finish(code=1, error=b"password entry cancelled")
+            second.send(INPUT + b"\n")
+            second.answer(CONFIRM, INPUT)
+            second.finish()
+    assert not (root / "cancel-first.age").exists()
+    with terminal(["age", "-d", "-o", "independent-original", "independent.age"], root) as age:
+        age.read_prompt(b"Enter passphrase", stock_age=True)
+        age.send(INPUT + b"\n")
+        age.finish()
+    assert (root / "independent-original").read_bytes() == (root / "input").read_bytes()
+
+    with terminal([sys.executable, str(Path(__file__).resolve()), "--supervise-overlap", binary], root) as tty:
+        tty.read_prompt(SOURCE)
+        tty.read_prompt(b"same terminal refused")
+        assert tty.output.count(SOURCE) == 1
+        tty.send(b"\x03")
+        tty.finish()
+    assert not (root / "first-shared.age").exists()
+    assert not (root / "second-shared.age").exists()
+
+
+def supervise_overlap(binary):
+    def encrypt(name):
+        return [binary, "encrypt", "--passphrase", "-o", name, "input"]
+
+    fd = os.open("/dev/tty", os.O_RDWR)
+    try:
+        original = termios.tcgetattr(fd)
+        with subprocess.Popen(encrypt("first-shared.age"), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+            try:
+                deadline = time.monotonic() + 15
+                while termios.tcgetattr(fd)[3] & termios.ECHO:
+                    assert time.monotonic() < deadline, "first shared prompt did not acquire terminal"
+                    time.sleep(0.005)
+                hidden = termios.tcgetattr(fd)
+                second = subprocess.run(encrypt("second-shared.age"), stdin=subprocess.DEVNULL,
+                                        capture_output=True, timeout=5)
+                assert second.returncode == 1 and not second.stdout
+                assert b"another password prompt is already active" in second.stderr
+                assert termios.tcgetattr(fd) == hidden
+                os.write(fd, b"same terminal refused\n")
+                stdout, stderr = first.communicate(timeout=15)
+                assert first.returncode == 1 and not stdout and b"password entry cancelled" in stderr
+                assert termios.tcgetattr(fd) == original
+            finally:
+                if first.poll() is None:
+                    first.kill()
+                    first.wait()
+    finally:
+        os.close(fd)
 
 
 def supervise_job(command):
@@ -332,9 +388,20 @@ if __name__ == "__main__":
     if sys.argv[1] == "--supervise-job":
         supervise_job(sys.argv[2:])
         sys.exit(0)
+    if sys.argv[1] == "--supervise-overlap":
+        supervise_overlap(sys.argv[2])
+        sys.exit(0)
     with tempfile.TemporaryDirectory(prefix="document-tty-") as root:
         binary = str(Path(sys.argv[1]).resolve())
+        if "--standard-only" in sys.argv[2:]:
+            (Path(root) / "input").write_bytes(b"synthetic ordinary age fixture\0\xff")
+            test_terminal_lock_scope(binary, Path(root))
+            if "--private-output" in sys.argv[2:]:
+                test_ssh_unlock_abort(binary, Path(root), standard_only=True)
+            print("Ordinary age PTY passed: stock-age interoperability, independent PTYs and same-terminal exclusion.")
+            sys.exit(0)
         test_prompts(binary, Path(root))
+        test_terminal_lock_scope(binary, Path(root))
         test_ssh_unlock_abort(binary, Path(root))
         test_job_control(binary, Path(root))
     print("Document PTY passed: immediate no-echo input, restore on exit/error/cancellation/signals, and exclusive prompts.")

@@ -280,6 +280,9 @@ pub enum Error {
         "secure password prompting requires an available foreground controlling terminal or attached Windows console"
     )]
     PasswordPromptUnavailable,
+    /// Another Vaelcrypt prompt holds the terminal lease.
+    #[error("another password prompt is already active on this terminal")]
+    PasswordPromptBusy,
     /// Secure CLI prompting is disabled in this platform build.
     #[error("secure password prompting is disabled in this build")]
     PasswordPromptDisabled,

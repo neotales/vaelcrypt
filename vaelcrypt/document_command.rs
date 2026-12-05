@@ -12,8 +12,8 @@ use vaelcrypt_core::{
 };
 
 use crate::{
-    Args, invalid_input, open_input, output_path, prompt, resolve_recipients, terminal_progress,
-    terminal_theme::TerminalStyle, with_credentials, with_encryption,
+    Args, PromptPurpose, invalid_input, open_input, output_path, prompt, resolve_recipients,
+    terminal_progress, terminal_theme::TerminalStyle, with_credentials, with_encryption,
 };
 
 /// Runs one named document operation without inferring format from a filename.
@@ -70,8 +70,10 @@ pub(crate) fn run(args: &Args, style: &TerminalStyle) -> Result<()> {
             })
         };
         if args.flag_export_passphrase {
-            let chosen = prompt("New export passphrase: ")?;
-            if chosen.expose_secret() != prompt("Confirm new export passphrase: ")?.expose_secret()
+            let chosen = prompt("New export passphrase: ", PromptPurpose::Document)?;
+            if chosen.expose_secret()
+                != prompt("Confirm new export passphrase: ", PromptPurpose::Document)?
+                    .expose_secret()
             {
                 return Err(Error::PassphraseMismatch);
             }

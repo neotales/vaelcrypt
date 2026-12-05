@@ -1,4 +1,4 @@
-#![cfg(all(windows, feature = "experimental-native-terminal-prompts"))]
+#![cfg(windows)]
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -262,65 +262,90 @@ fn native_windows_prompt_order_restoration_and_ssh_abort() {
     .unwrap();
     let root = work.path();
     fs::write(root.join("input"), PLAIN).unwrap();
-    let mut seal = console.run(
+    let mut ordinary = console.run(
         root,
-        &[
-            "document",
-            "seal",
-            "--public-metadata",
-            "--passphrase",
-            "-o",
-            "wrapped",
-            "input",
-        ],
+        &["encrypt", "--passphrase", "-o", "ordinary.age", "input"],
     );
-    console.expect_prompt(0, "Passphrase: ");
-    console.send(INPUT.encode_utf16().chain([13]));
-    console.expect_prompt(0, "Confirm passphrase: ");
-    console.send(INPUT.encode_utf16().chain([13]));
-    console.finish(&mut seal, 0, None);
-
-    let mut export = console.run(
-        root,
-        &[
-            "document",
-            "export-age",
-            "--passphrase",
-            "--export-passphrase",
-            "-o",
-            "exported.age",
-            "wrapped",
-        ],
-    );
-    for (label, answer) in [
-        ("Passphrase: ", INPUT),
-        ("New export passphrase: ", EXPORT),
-        ("Confirm new export passphrase: ", EXPORT),
-    ] {
+    for label in ["Passphrase: ", "Confirm passphrase: "] {
         console.expect_prompt(0, label);
-        console.send(answer.encode_utf16().chain([13]));
+        console.send(INPUT.encode_utf16().chain([13]));
     }
-    console.finish(&mut export, 0, None);
+    console.finish(&mut ordinary, 0, None);
     let mut plaintext = Vec::new();
     decrypt(
-        File::open(root.join("exported.age")).unwrap(),
+        File::open(root.join("ordinary.age")).unwrap(),
         &mut plaintext,
-        Credentials::Passphrase(SecretString::from(EXPORT)),
+        Credentials::Passphrase(SecretString::from(INPUT)),
     )
     .unwrap();
     assert_eq!(plaintext, PLAIN);
+    if PRIVATE_FILE_OUTPUT_AVAILABLE {
+        let mut open = console.run(
+            root,
+            &[
+                "decrypt",
+                "--passphrase",
+                "-o",
+                "ordinary-original",
+                "ordinary.age",
+            ],
+        );
+        console.expect_prompt(0, "Passphrase: ");
+        console.send(INPUT.encode_utf16().chain([13]));
+        console.finish(&mut open, 0, None);
+        assert_eq!(fs::read(root.join("ordinary-original")).unwrap(), PLAIN);
+    }
+    if cfg!(feature = "experimental-native-terminal-prompts") {
+        let mut seal = console.run(
+            root,
+            &[
+                "document",
+                "seal",
+                "--public-metadata",
+                "--passphrase",
+                "-o",
+                "wrapped",
+                "input",
+            ],
+        );
+        console.expect_prompt(0, "Passphrase: ");
+        console.send(INPUT.encode_utf16().chain([13]));
+        console.expect_prompt(0, "Confirm passphrase: ");
+        console.send(INPUT.encode_utf16().chain([13]));
+        console.finish(&mut seal, 0, None);
 
-    let seal_args = |out| {
-        [
-            "document",
-            "seal",
-            "--public-metadata",
-            "--passphrase",
-            "-o",
-            out,
-            "input",
-        ]
-    };
+        let mut export = console.run(
+            root,
+            &[
+                "document",
+                "export-age",
+                "--passphrase",
+                "--export-passphrase",
+                "-o",
+                "exported.age",
+                "wrapped",
+            ],
+        );
+        for (label, answer) in [
+            ("Passphrase: ", INPUT),
+            ("New export passphrase: ", EXPORT),
+            ("Confirm new export passphrase: ", EXPORT),
+        ] {
+            console.expect_prompt(0, label);
+            console.send(answer.encode_utf16().chain([13]));
+        }
+        console.finish(&mut export, 0, None);
+        let mut plaintext = Vec::new();
+        decrypt(
+            File::open(root.join("exported.age")).unwrap(),
+            &mut plaintext,
+            Credentials::Passphrase(SecretString::from(EXPORT)),
+        )
+        .unwrap();
+        assert_eq!(plaintext, PLAIN);
+    }
+
+    let seal_args = |out| ["encrypt", "--passphrase", "-o", out, "input"];
     let mut first = console.run(root, &seal_args("first"));
     console.expect_prompt(0, "Passphrase: ");
     let hidden = console.mode();
@@ -379,16 +404,19 @@ fn native_windows_prompt_order_restoration_and_ssh_abort() {
         console.finish(&mut console.run(root, &args), 0, None);
     };
     seal(&["encrypt"], "multi.age");
-    seal(&["document", "seal", "--public-metadata"], "multi.vcrypt");
-    let mut flows = vec![(
-        vec!["document", "export-age", "--to", &fallback],
-        "multi.vcrypt",
-    )];
+    let mut flows = Vec::new();
+    if cfg!(feature = "experimental-native-terminal-prompts") {
+        seal(&["document", "seal", "--public-metadata"], "multi.vcrypt");
+        flows.push((
+            vec!["document", "export-age", "--to", &fallback],
+            "multi.vcrypt",
+        ));
+        if PRIVATE_FILE_OUTPUT_AVAILABLE {
+            flows.push((vec!["document", "recover"], "multi.vcrypt"));
+        }
+    }
     if PRIVATE_FILE_OUTPUT_AVAILABLE {
-        flows.extend([
-            (vec!["decrypt"], "multi.age"),
-            (vec!["document", "recover"], "multi.vcrypt"),
-        ]);
+        flows.push((vec!["decrypt"], "multi.age"));
     }
     for (index, (command, source)) in flows.into_iter().enumerate() {
         for external in [false, true] {
