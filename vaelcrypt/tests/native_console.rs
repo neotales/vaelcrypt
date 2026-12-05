@@ -233,34 +233,7 @@ impl Console {
     }
 }
 
-#[test]
-#[ignore = "requires a native Windows host that can create an isolated console"]
-fn native_windows_prompt_order_restoration_and_ssh_abort() {
-    if std::env::var_os(SUPERVISOR).is_none() {
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--ignored", "--exact", TEST, "--nocapture"])
-            .env(SUPERVISOR, "1")
-            .creation_flags(CREATE_NEW_CONSOLE);
-        assert!(
-            ChildRun::run(&mut command)
-                .wait(Duration::from_secs(240))
-                .success()
-        );
-        return;
-    }
-
-    let console = Console::open();
-    let work = if PRIVATE_FILE_OUTPUT_AVAILABLE {
-        tempfile::tempdir_in(
-            std::env::var_os("VAELCRYPT_TEST_PRIVATE_ROOT")
-                .expect("configure a trusted disposable NTFS root for private output"),
-        )
-    } else {
-        tempfile::tempdir()
-    }
-    .unwrap();
-    let root = work.path();
+fn ordinary_roundtrip(console: &Console, root: &Path) {
     fs::write(root.join("input"), PLAIN).unwrap();
     let mut ordinary = console.run(
         root,
@@ -279,6 +252,48 @@ fn native_windows_prompt_order_restoration_and_ssh_abort() {
     )
     .unwrap();
     assert_eq!(plaintext, PLAIN);
+}
+
+fn isolated_console(role: &str) -> ChildRun {
+    ChildRun::run(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", TEST, "--nocapture"])
+            .env(SUPERVISOR, role)
+            .creation_flags(CREATE_NEW_CONSOLE),
+    )
+}
+
+#[test]
+#[ignore = "requires a native Windows host that can create isolated consoles"]
+fn native_windows_prompt_order_restoration_and_ssh_abort() {
+    match std::env::var(SUPERVISOR).as_deref() {
+        Ok("independent") => {
+            ordinary_roundtrip(&Console::open(), tempfile::tempdir().unwrap().path());
+            return;
+        }
+        Ok("supervisor") => {}
+        _ => {
+            assert!(
+                isolated_console("supervisor")
+                    .wait(Duration::from_secs(300))
+                    .success()
+            );
+            return;
+        }
+    }
+
+    let console = Console::open();
+    let work = if PRIVATE_FILE_OUTPUT_AVAILABLE {
+        tempfile::tempdir_in(
+            std::env::var_os("VAELCRYPT_TEST_PRIVATE_ROOT")
+                .expect("configure a trusted disposable NTFS root for private output"),
+        )
+    } else {
+        tempfile::tempdir()
+    }
+    .unwrap();
+    let root = work.path();
+    ordinary_roundtrip(&console, root);
     if PRIVATE_FILE_OUTPUT_AVAILABLE {
         let mut open = console.run(
             root,
@@ -349,8 +364,27 @@ fn native_windows_prompt_order_restoration_and_ssh_abort() {
     let mut first = console.run(root, &seal_args("first"));
     console.expect_prompt(0, "Passphrase: ");
     let hidden = console.mode();
+    assert!(
+        isolated_console("independent")
+            .wait(Duration::from_secs(45))
+            .success()
+    );
+    assert_eq!(
+        console.mode(),
+        hidden,
+        "independent console changed the first mode"
+    );
     let mut overlap = console.run(root, &seal_args("overlap"));
     assert_eq!(overlap.wait(Duration::from_secs(10)).code(), Some(1));
+    let mut error = String::new();
+    overlap
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(error.contains("another password prompt is already active"));
     assert_eq!(
         console.mode(),
         hidden,
@@ -427,6 +461,59 @@ fn native_windows_prompt_order_restoration_and_ssh_abort() {
         assert_eq!(fs::read(root.join("ssh-original")).unwrap(), PLAIN);
     }
     for (index, (command, source)) in flows.into_iter().enumerate() {
+        let detached_output = format!("detached-{index}");
+        let detached = Command::new(env!("CARGO_BIN_EXE_vcrypt"))
+            .args(&command)
+            .args([
+                "-i",
+                "ssh",
+                "-i",
+                "fallback",
+                "-o",
+                &detached_output,
+                source,
+            ])
+            .current_dir(root)
+            .creation_flags(DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(detached.stdout.is_empty());
+        if command == ["decrypt"] {
+            assert!(detached.status.success() && detached.stderr.is_empty());
+            assert_eq!(fs::read(root.join(&detached_output)).unwrap(), PLAIN);
+            let unrelated = age::x25519::Identity::generate();
+            fs::write(
+                root.join("nonmatching"),
+                unrelated.to_string().expose_secret(),
+            )
+            .unwrap();
+            let rejected = Command::new(env!("CARGO_BIN_EXE_vcrypt"))
+                .args([
+                    "decrypt",
+                    "-i",
+                    "ssh",
+                    "-i",
+                    "nonmatching",
+                    "-o",
+                    "unmatched",
+                    source,
+                ])
+                .current_dir(root)
+                .creation_flags(DETACHED_PROCESS)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(rejected.status.code(), Some(1));
+            assert!(!root.join("unmatched").exists());
+        } else {
+            assert_eq!(detached.status.code(), Some(1));
+            assert!(
+                String::from_utf8_lossy(&detached.stderr)
+                    .contains("secure password prompting requires")
+            );
+            assert!(!root.join(&detached_output).exists());
+        }
         for external in [false, true] {
             let output = format!("cancel-{index}-{external}");
             let mut args = command.clone();
