@@ -25,7 +25,7 @@ pub(crate) fn run(args: &Args, style: &TerminalStyle) -> Result<()> {
         writeln!(output, "Declared / unverified (encrypted body not checked)")?;
         writeln!(
             output,
-            "Format version: {}; suite: {}",
+            "Format version: {}; suite: {} (binary age v1 with header binding)",
             declared.format_version(),
             declared.suite_id()
         )?;

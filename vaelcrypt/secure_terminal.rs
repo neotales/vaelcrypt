@@ -1,4 +1,11 @@
 //! Native controlling-terminal password entry, without inherited stdio.
+//!
+//! The 120-second bound applies to input, not to terminal setup, mode
+//! restoration, or output syscalls. Locks coordinate cooperating Vaelcrypt
+//! processes and can contend across consoles; they cannot stop other programs
+//! from reading the terminal or altering its modes. Forced termination or
+//! terminal loss can prevent restoration. Native macOS and Windows backends
+//! are opt-in pending real terminal/console acceptance.
 
 use std::time::Duration;
 use zeroize::Zeroizing;

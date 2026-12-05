@@ -45,11 +45,16 @@ class PromptProcess:
             self.output += os.read(self.master, 4096)
             assert len(self.output) <= 8192, "unexpected terminal data"
         self.offset = position + len(label)
-        # Check the instant the prompt can be seen, without waiting or retrying.
-        hidden = termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG
         if stock_age:
-            hidden = termios.ECHO
-        assert termios.tcgetattr(self.master)[3] & hidden == 0, "prompt preceded echo disable"
+            # This external command only generates a legacy compatibility
+            # fixture. It may print its prompt before disabling echo.
+            while termios.tcgetattr(self.master)[3] & termios.ECHO:
+                assert time.monotonic() < deadline, "stock age did not disable echo"
+                time.sleep(0.005)
+        else:
+            # For Vaelcrypt, check at first prompt visibility, without retrying.
+            hidden = termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG
+            assert termios.tcgetattr(self.master)[3] & hidden == 0, "prompt preceded echo disable"
 
     def answer(self, label, password):
         self.read_prompt(label)
