@@ -844,7 +844,13 @@ fn cached_keys_cover_retries_but_not_new_queue_entries() {
         fs::write(path, b"fixture").unwrap();
     }
     let key = core::generate_identity(&dir.path().join("key"), KeyKind::Age).unwrap();
-    let mut rt = Runtime::new(State::default(), render, TEST_SIZE, Env::new(true, 1.0));
+    // This exercises retry state, not the layout of long native fixture paths.
+    let mut rt = Runtime::new(
+        State::default(),
+        render,
+        (1100.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(0.0);
     click(&mut rt, "key-mode");
     click(&mut rt, "include-sender");
@@ -1430,8 +1436,10 @@ fn queue_escapes_distinct_paths_and_does_not_prefill_a_rewritten_leaf() {
     state.add_sources(&[first, second]);
     let mut rt = Runtime::new(state, render, TEST_SIZE, Env::new(true, 1.0));
     rt.frame(0.0);
-    for (button, leaf) in [("output-0", "same\tname.age"), ("output-1", "samename.age")] {
-        click(&mut rt, button);
+    // Select through the Queue action so long fixture paths cannot clip the
+    // control. The neighboring rename test covers clicking the button.
+    for (id, leaf) in [(0, "same\tname.age"), (1, "samename.age")] {
+        rt.update(|s, tx| s.pick_entry_output(id, tx));
         rt.resolve_file_dialog(Some(dir.path().join(leaf))).unwrap();
         rt.frame(0.02);
     }
@@ -1443,7 +1451,7 @@ fn queue_escapes_distinct_paths_and_does_not_prefill_a_rewritten_leaf() {
             "{label} missing from Queue review"
         );
     }
-    click(&mut rt, "output-0");
+    rt.update(|s, tx| s.pick_entry_output(0, tx));
     assert!(rt.file_dialog().unwrap().1.file_name.is_none());
 }
 
