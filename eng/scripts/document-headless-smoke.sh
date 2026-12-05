@@ -113,7 +113,12 @@ if grep -Fq 'Confirm export for this document' "$work/changed-tree.json"; then
     echo 'An earlier review survived a change of queued document.' >&2
     exit 1
 fi
-test ! -e "$docs/input.vcrypt.age" && test ! -e "$docs/other.vcrypt.age"
+for output in "$docs/input.vcrypt.age" "$docs/other.vcrypt.age"; do
+    if [[ -e "$output" || -L "$output" ]]; then
+        echo "Review invalidation failed to prevent premature export: ${output##*/}" >&2
+        exit 1
+    fi
+done
 
 render tampered 245
 grep -Fq 'header is not bound' "$work/tampered-tree.json"
