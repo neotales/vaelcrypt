@@ -226,8 +226,36 @@ fn verified_tar_round_trips_a_separate_tree_and_refuses_its_output_parent() {
     let tree = fixture.path().join("source");
     fs::create_dir(&tree).unwrap();
     fs::create_dir(tree.join("empty")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tree.join("empty"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let input = tree.join("source.txt");
     fs::write(&input, b"synthetic").unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_EXECUTE;
+        // Deny execute to Everyone on this synthetic file only. The reader
+        // should still be able to archive it without requesting FILE_EXECUTE.
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(&input)
+                .args(["/deny", "*S-1-1-0:(X)"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            fs::OpenOptions::new()
+                .access_mode(FILE_EXECUTE)
+                .open(&input)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
     let output = fixture.path().join("result.tar.zst.age");
     let key = age::x25519::Identity::generate();
     let recipients = [key.to_public().to_string().parse().unwrap()];
@@ -238,6 +266,12 @@ fn verified_tar_round_trips_a_separate_tree_and_refuses_its_output_parent() {
     assert!(matches!(error, Error::ArchiveDestination(_)));
     assert!(!output.exists());
     assert_eq!(fixture.path().read_dir().unwrap().count(), 1);
+    let nested = tree.join("empty").join("nested.tar.zst.age");
+    assert!(matches!(
+        create_archive_to(std::slice::from_ref(&tree), acquire(&nested), mode()),
+        Err(Error::ArchiveDestination(_))
+    ));
+    assert_eq!(nested.parent().unwrap().read_dir().unwrap().count(), 0);
     committed(create_archive_to(&[tree], acquire(&output), mode()));
     let identity = Identity::read(key.to_string().expose_secret().as_bytes(), NoCallbacks).unwrap();
     let mut compressed = Vec::new();

@@ -280,15 +280,16 @@ fn walk_windows(
     visit(name, file, is_dir)?;
     if is_dir {
         let mut restart = true;
-        while let Some(leaf) = crate::platform_tree::next_archive_name(file, restart)? {
+        while let Some(entry) = crate::platform_tree::next_archive_entry(file, restart)? {
             restart = false;
+            let leaf = entry.name.as_str();
             if leaf == "." || leaf == ".." {
                 continue;
             }
-            check_input_component(&leaf)?;
+            check_input_component(leaf)?;
             let child = root
-                .open_child(file, &leaf)
-                .map_err(|_| unsafe_windows_input(&leaf))?;
+                .open_child(file, &entry)
+                .map_err(|_| unsafe_windows_input(leaf))?;
             let child_name = format!("{name}/{leaf}");
             walk_windows(
                 root,

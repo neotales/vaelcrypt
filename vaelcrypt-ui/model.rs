@@ -1198,7 +1198,11 @@ fn output_path(source: &Path, folder: Option<&Path>, mode: Mode, archive: bool) 
         .join(name)
 }
 
-const OUTPUT_PARENT_REQUIRED: &str = "Couldn’t pin the output parent. Choose a new name under an existing private parent (mode 0700) with no symbolic links.";
+const OUTPUT_PARENT_REQUIRED: &str = if cfg!(windows) {
+    "Couldn’t pin the output parent. Choose a new name under an existing private folder on fixed local NTFS with trusted ACLs and no reparse points."
+} else {
+    "Couldn’t pin the output parent. Choose a new name under an existing private parent (mode 0700) with no symbolic links."
+};
 
 fn picker_name(path: &Path) -> Option<String> {
     let name = path.file_name()?;

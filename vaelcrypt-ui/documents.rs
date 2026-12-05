@@ -257,6 +257,28 @@ impl LibraryReview {
                     #[cfg(all(windows, feature = "experimental-library-output"))]
                     (Some(previous), None, LibraryLocation::OtherVolume(volume))
                         if volume.contains(&previous.try_clone()?.into_std_file())? => {}
+                    #[cfg(all(windows, feature = "experimental-library-output"))]
+                    (previous, Some(reviewed), LibraryLocation::OtherVolume(volume)) => {
+                        let comparison: io::Result<bool> = (|| {
+                            if let Some(old) = previous
+                                && !volume.contains(&old.try_clone()?.into_std_file())?
+                            {
+                                return Ok(false);
+                            }
+                            volume.matches_obstruction(
+                                &reviewed.ancestor.try_clone()?.into_std_file(),
+                                &reviewed.next,
+                                &reviewed.file.try_clone()?.into_std(),
+                            )
+                        })();
+                        if !matches!(comparison, Ok(true)) {
+                            return Err(io::Error::other(
+                                "repair the separate library's obstruction before publishing",
+                            ));
+                        }
+                        // The whole volume is excluded, including any prior
+                        // active directory verified above to be on it.
+                    }
                     (previous, Some(reviewed), LibraryLocation::NonDirectory(current))
                         if reviewed.matches(current)? =>
                     {
@@ -372,8 +394,11 @@ impl LibraryFence {
             match (held, locate_root(root)) {
                 #[cfg(all(windows, feature = "experimental-library-output"))]
                 (LibraryLocation::OtherVolume(held), Ok(LibraryLocation::OtherVolume(current)))
-                    if ciphertext && held.same_as(&current) =>
+                    if ciphertext =>
                 {
+                    if !held.same_as(&current).map_err(|_| LibraryOutputBoundary)? {
+                        return Err(LibraryOutputBoundary);
+                    }
                     for actual in ancestry {
                         if held.contains(actual).map_err(|_| LibraryOutputBoundary)? {
                             return Err(LibraryOutputBoundary);
@@ -2013,6 +2038,44 @@ mod tests {
             Err(vaelcrypt_core::Error::LibraryOutputBoundary)
         ));
         assert!(!plain.exists());
+
+        let obstruction = library.path().join("obstruction");
+        fs::write(&obstruction, b"ordinary file").unwrap();
+        let blocked_library = obstruction.join("docs");
+        let mut reviewed = Documents {
+            native_root: Some(blocked_library.clone()),
+            root: Some(blocked_library.clone()),
+            ..Documents::default()
+        };
+        let result =
+            scan_reviewed_inventory(&blocked_library, None, &AtomicBool::new(false), SCAN_LIMIT);
+        assert!(matches!(result, Err(Problem::Obstructed(_))));
+        reviewed.apply_scan(result, false);
+        let fence = LibraryReview::for_documents(&reviewed).inspect().unwrap();
+        assert!(fence.default_problem(&blocked_library).is_some());
+        let destination = output.path().join("after-review.age");
+        let key = age::x25519::Identity::generate();
+        assert_eq!(
+            adapter::run_checked(
+                Job {
+                    source: output.path().join("fixture.txt"),
+                    destination: destination.clone(),
+                    operation: Operation::EncryptRecipients(vec![
+                        key.to_public().to_string().parse().unwrap()
+                    ]),
+                },
+                None,
+                OutputPolicy {
+                    fence: &fence,
+                    selection: Some(&selection)
+                },
+                false,
+                |_| {},
+            ),
+            Ok(Completion::DurabilityUnconfirmed)
+        );
+        assert!(destination.is_file());
+        assert_eq!(fs::read(obstruction).unwrap(), b"ordinary file");
     }
 
     #[cfg(target_os = "linux")]

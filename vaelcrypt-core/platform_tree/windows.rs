@@ -55,6 +55,8 @@ const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE; // never FILE_SHARE_DELET
 const INSPECT: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL;
 const RECALL_ON_OPEN: u32 = 0x0004_0000;
 const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const UNSAFE_ATTRIBUTES: u32 =
+    FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS;
 
 /// Held Windows TAR input root and the handles that anchor its spelling.
 #[cfg(feature = "experimental-library-output")]
@@ -70,7 +72,10 @@ impl ArchiveRoot {
         let (parent, leaf) = super::split(path)?;
         let policy = Policy::new_verified()?;
         let parents = policy.parents(parent, false)?;
-        let file = Self::child(&policy, parents.last().expect("root"), leaf)?;
+        let parent = parents.last().expect("root");
+        let entry =
+            lookup_entry(parent, leaf)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let file = Self::child(&policy, parent, &entry)?;
         Ok(Self {
             policy,
             _parents: parents,
@@ -78,28 +83,29 @@ impl ArchiveRoot {
         })
     }
 
-    pub(crate) fn open_child(&self, parent: &File, leaf: &str) -> Result<File> {
-        Self::child(&self.policy, parent, leaf)
+    pub(crate) fn open_child(&self, parent: &File, entry: &DirectoryEntry) -> Result<File> {
+        Self::child(&self.policy, parent, entry)
     }
 
-    fn child(policy: &Policy, parent: &File, leaf: &str) -> Result<File> {
-        super::name(leaf.as_ref())?;
+    fn child(policy: &Policy, parent: &File, entry: &DirectoryEntry) -> Result<File> {
+        let leaf = super::name(entry.name.as_ref())?;
+        let kind = entry.checked_kind()?;
         // Directory-list and file-read permissions use the same access bit.
-        // Deny shared writes and deletion for the lifetime of the read handle.
+        // Only request traverse on directories (it is FILE_EXECUTE on files).
         let file = open_relative(
             parent,
             &mut wide(leaf),
-            FILE_GENERIC_READ | FILE_TRAVERSE,
+            FILE_GENERIC_READ
+                | if kind == Kind::Directory {
+                    FILE_TRAVERSE
+                } else {
+                    0
+                },
             FILE_SHARE_READ,
             FILE_OPEN,
-            0,
+            options(kind),
             null_mut(),
         )?;
-        let kind = if file.metadata()?.is_dir() {
-            Kind::Directory
-        } else {
-            Kind::File
-        };
         inspect(&file, kind)?;
         if !same_volume(parent, &file)? {
             return Err(Error::ArchiveDestination("archive input crosses volumes"));
@@ -111,25 +117,84 @@ impl ArchiveRoot {
     }
 }
 
-/// Return one name from the opened directory's kernel enumeration cursor.
+/// A bounded directory record. Some attributes, notably RECALL_ON_OPEN,
+/// can be supplied by enumeration but omitted from subsequent handle queries.
 #[cfg(feature = "experimental-library-output")]
-pub(crate) fn next_archive_name(directory: &File, restart: bool) -> io::Result<Option<String>> {
+pub(crate) struct DirectoryEntry {
+    pub(crate) name: String,
+    attributes: u32,
+}
+
+#[cfg(feature = "experimental-library-output")]
+impl DirectoryEntry {
+    fn checked_kind(&self) -> io::Result<Kind> {
+        if self.attributes & UNSAFE_ATTRIBUTES != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(if self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            Kind::Directory
+        } else {
+            Kind::File
+        })
+    }
+}
+
+/// Return one entry with attributes from a held directory's kernel cursor.
+#[cfg(feature = "experimental-library-output")]
+pub(crate) fn next_archive_entry(
+    directory: &File,
+    restart: bool,
+) -> io::Result<Option<DirectoryEntry>> {
+    query_directory(directory, restart, None)
+}
+
+#[cfg(feature = "experimental-library-output")]
+fn lookup_entry(directory: &File, leaf: &str) -> io::Result<Option<DirectoryEntry>> {
+    // NT captures the filter on the first query. Every path-walk handle is
+    // queried for exactly one child; archive enumeration uses different handles.
+    let entry = query_directory(directory, true, Some(leaf))?;
+    if entry
+        .as_ref()
+        .is_some_and(|found| !found.name.eq_ignore_ascii_case(leaf))
+    {
+        // Don't use one entry's attributes to authorize a differently named open.
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(entry)
+}
+
+#[cfg(feature = "experimental-library-output")]
+fn query_directory(
+    directory: &File,
+    restart: bool,
+    leaf: Option<&str>,
+) -> io::Result<Option<DirectoryEntry>> {
     use windows_sys::{
         Wdk::Storage::FileSystem::{
-            FILE_NAMES_INFORMATION, FileNamesInformation, NtQueryDirectoryFile,
+            FILE_DIRECTORY_INFORMATION, FileDirectoryInformation, NtQueryDirectoryFile,
         },
         Win32::{
-            Foundation::{RtlNtStatusToDosError, STATUS_NO_MORE_FILES},
+            Foundation::{
+                RtlNtStatusToDosError, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, UNICODE_STRING,
+            },
             System::IO::IO_STATUS_BLOCK,
         },
     };
-    const HEADER: usize = offset_of!(FILE_NAMES_INFORMATION, FileName);
-    // NTFS names contain at most 255 UTF-16 units. Aligned room for the
+    const HEADER: usize = offset_of!(FILE_DIRECTORY_INFORMATION, FileName);
+    let mut filter = leaf.map(wide).unwrap_or_default();
+    let length =
+        u16::try_from(size_of_val(filter.as_slice())).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let query = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: filter.as_mut_ptr(),
+    };
+    // Accepted names contain at most 255 UTF-16 units. Aligned room for the
     // complete record; request only one to avoid an unbounded directory list.
-    let mut buffer = [0u64; 72];
+    let mut buffer = [0u64; 80];
     let mut status_block = IO_STATUS_BLOCK::default();
     // SAFETY: directory is a live synchronous handle opened for listing.
-    // All buffers are writable and the optional event/filter/APC are absent.
+    // The optional filter and its backing storage live through the call.
     let status = unsafe {
         NtQueryDirectoryFile(
             directory.as_raw_handle(),
@@ -139,13 +204,17 @@ pub(crate) fn next_archive_name(directory: &File, restart: bool) -> io::Result<O
             &mut status_block,
             buffer.as_mut_ptr().cast(),
             size_of_val(&buffer) as u32,
-            FileNamesInformation,
+            FileDirectoryInformation,
             true,
-            std::ptr::null(),
+            if leaf.is_some() {
+                &query
+            } else {
+                std::ptr::null()
+            },
             restart,
         )
     };
-    if status == STATUS_NO_MORE_FILES {
+    if status == STATUS_NO_MORE_FILES || (leaf.is_some() && status == STATUS_NO_SUCH_FILE) {
         return Ok(None);
     }
     if status != 0 {
@@ -161,8 +230,9 @@ pub(crate) fn next_archive_name(directory: &File, restart: bool) -> io::Result<O
     }
     // SAFETY: the initialized storage is aligned; check both the returned
     // byte count and the name length before viewing the variable tail.
-    let record = buffer.as_ptr().cast::<FILE_NAMES_INFORMATION>();
-    let length = unsafe { (*record).FileNameLength as usize };
+    let record = buffer.as_ptr().cast::<FILE_DIRECTORY_INFORMATION>();
+    let (length, attributes) =
+        unsafe { ((*record).FileNameLength as usize, (*record).FileAttributes) };
     if length == 0 || length % 2 != 0 || length > used - HEADER || length > 510 {
         return Err(invalid());
     }
@@ -172,7 +242,8 @@ pub(crate) fn next_archive_name(directory: &File, restart: bool) -> io::Result<O
             length / 2,
         )
     };
-    String::from_utf16(units).map(Some).map_err(|_| invalid())
+    let name = String::from_utf16(units).map_err(|_| invalid())?;
+    Ok(Some(DirectoryEntry { name, attributes }))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -212,9 +283,16 @@ impl Policy {
             }
             std::env::current_dir()?.join(path)
         };
-        let (root, parts) = open_drive(&absolute, INSPECT | FILE_TRAVERSE, SHARE)?;
-        let root_id = id(&root)?;
         let edge_policy = self.edge_policy();
+        let access = INSPECT | FILE_TRAVERSE;
+        #[cfg(feature = "experimental-library-output")]
+        let access = if edge_policy == AclPolicy::ExistingEdge {
+            access | FILE_LIST_DIRECTORY
+        } else {
+            access
+        };
+        let (root, parts) = open_drive(&absolute, access, SHARE)?;
+        let root_id = id(&root)?;
         self.acl(&root, edge_policy)?;
         let mut parents = vec![root];
         for part in parts {
@@ -222,7 +300,15 @@ impl Policy {
                 return Err(invalid);
             };
             let parent = parents.last().expect("root");
-            let next = open_dir(parent, super::name(part)?)?;
+            let leaf = super::name(part)?;
+            #[cfg(feature = "experimental-library-output")]
+            let next = if edge_policy == AclPolicy::ExistingEdge {
+                open_listed_directory(parent, leaf)?
+            } else {
+                open_dir(parent, leaf)?
+            };
+            #[cfg(not(feature = "experimental-library-output"))]
+            let next = open_dir(parent, leaf)?;
             if root_id.0 != id(&next)?.0 {
                 return Err(Error::ArchiveDestination("unexpected volume crossing"));
             }
@@ -529,13 +615,52 @@ fn volume_guid(file: &File, require_root: bool) -> io::Result<[u16; VOLUME_ROOT_
 pub struct WindowsLibraryVolume {
     _root: File,
     guid: [u16; VOLUME_ROOT_LEN],
+    location: ReviewedWindowsPath,
 }
 
 #[cfg(feature = "experimental-library-output")]
 impl WindowsLibraryVolume {
     /// Compare two live volume attestations, not their drive letters.
-    pub fn same_as(&self, other: &Self) -> bool {
-        self.guid == other.guid
+    pub fn same_as(&self, other: &Self) -> io::Result<bool> {
+        if self.guid != other.guid {
+            return Ok(false);
+        }
+        // An obstruction that was reviewed must remain the held object.
+        // Full object IDs are required for this more specific assertion.
+        match self.obstruction() {
+            Some((ancestor, next, file)) => other.matches_obstruction(ancestor, next, file),
+            None => Ok(true),
+        }
+    }
+
+    /// Compare a previously held obstruction and its parent with this walk.
+    /// Returns an error rather than guessing identity on a filesystem that
+    /// cannot supply full file IDs.
+    pub fn matches_obstruction(
+        &self,
+        parent: &File,
+        name: &std::ffi::OsStr,
+        file: &File,
+    ) -> io::Result<bool> {
+        let Some((actual_parent, actual_name, actual_file)) = self.obstruction() else {
+            return Ok(false);
+        };
+        Ok(name == actual_name
+            && self.contains(parent)?
+            && self.contains(file)?
+            && id(parent)? == id(actual_parent)?
+            && id(file)? == id(actual_file)?)
+    }
+
+    fn obstruction(&self) -> Option<(&File, &std::ffi::OsStr, &File)> {
+        match &self.location {
+            ReviewedWindowsPath::Obstructed {
+                ancestor,
+                next,
+                file,
+            } => Some((ancestor, next, file)),
+            _ => None,
+        }
     }
 
     /// Check an actual held object against this confined volume.
@@ -584,12 +709,16 @@ pub fn review_windows_library_volume(path: &Path) -> Result<WindowsLibraryVolume
             "cannot attest a separate non-NTFS library volume",
         ));
     }
-    // Unlike the NTFS case the individual object IDs are not used to
-    // authorize any output. We need only prove volume confinement.
-    review_components(root.try_clone()?, parts, ACCESS, SHARE, |file| {
+    // The volume proof alone does not authorize any output there. Keep
+    // the observed location as an additional witness for obstructions.
+    let location = review_components(root.try_clone()?, parts, ACCESS, SHARE, |file| {
         Ok(volume_guid(file, false)? == guid)
     })?;
-    Ok(WindowsLibraryVolume { _root: root, guid })
+    Ok(WindowsLibraryVolume {
+        _root: root,
+        guid,
+        location,
+    })
 }
 
 /// Result of a read-only native review. Owns live handles, but does not attest
@@ -639,40 +768,32 @@ fn review_components(
         .collect::<Result<Vec<_>>>()?;
     let mut held = vec![root];
     for name in names {
-        let opened = match open_relative(
-            held.last().expect("root"),
-            &mut wide(name),
-            access,
+        let parent = held.last().expect("root");
+        let Some(entry) = lookup_entry(parent, name)? else {
+            return Ok(ReviewedWindowsPath::Missing {
+                ancestor: held.pop().expect("root"),
+                next: name.into(),
+            });
+        };
+        let kind = entry.checked_kind()?;
+        let opened = open_relative(
+            parent,
+            &mut wide(&entry.name),
+            if kind == Kind::Directory {
+                access
+            } else {
+                FILE_READ_ATTRIBUTES
+            },
             share,
             FILE_OPEN,
-            0,
+            options(kind),
             null_mut(),
-        ) {
-            Ok(file) => file,
-            Err(Error::Io(error))
-                if error.raw_os_error()
-                    == Some(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32) =>
-            {
-                return Ok(ReviewedWindowsPath::Missing {
-                    ancestor: held.pop().expect("root"),
-                    next: name.into(),
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        let directory = opened.metadata()?.is_dir();
-        inspect(
-            &opened,
-            if directory {
-                Kind::Directory
-            } else {
-                Kind::File
-            },
         )?;
+        inspect(&opened, kind)?;
         if !same_volume(&opened)? {
             return Err(Error::ArchiveDestination("unexpected volume crossing"));
         }
-        if directory {
+        if kind == Kind::Directory {
             held.push(opened);
         } else {
             return Ok(ReviewedWindowsPath::Obstructed {
@@ -716,12 +837,7 @@ fn inspect(file: &File, kind: Kind) -> io::Result<()> {
         }
     }
     let attributes = info.dwFileAttributes;
-    if attributes
-        & (FILE_ATTRIBUTE_REPARSE_POINT
-            | FILE_ATTRIBUTE_OFFLINE
-            | RECALL_ON_OPEN
-            | RECALL_ON_DATA_ACCESS)
-        != 0
+    if attributes & UNSAFE_ATTRIBUTES != 0
         || (attributes & FILE_ATTRIBUTE_DIRECTORY != 0) != (kind == Kind::Directory)
         || (kind == Kind::File && info.nNumberOfLinks != 1)
     {
@@ -776,6 +892,25 @@ pub(super) fn open_dir(parent: &File, leaf: &str) -> io::Result<File> {
     let file = open(parent, leaf, INSPECT | FILE_TRAVERSE, FILE_DIRECTORY_FILE)?;
     inspect(&file, Kind::Directory)?;
     Ok(file)
+}
+
+#[cfg(feature = "experimental-library-output")]
+pub(super) fn open_listed_directory(parent: &File, leaf: &str) -> Result<File> {
+    let entry =
+        lookup_entry(parent, leaf)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    if entry.checked_kind()? != Kind::Directory {
+        return Err(Error::ArchiveDestination(
+            "an ancestor is not an ordinary directory",
+        ));
+    }
+    let next = open(
+        parent,
+        &entry.name,
+        INSPECT | FILE_TRAVERSE | FILE_LIST_DIRECTORY,
+        FILE_DIRECTORY_FILE,
+    )?;
+    inspect(&next, Kind::Directory)?;
+    Ok(next)
 }
 
 pub(super) fn exists(parent: &File, leaf: &str) -> io::Result<bool> {

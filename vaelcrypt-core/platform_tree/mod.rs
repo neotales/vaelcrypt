@@ -19,7 +19,7 @@ mod os;
 #[path = "windows.rs"]
 mod os;
 #[cfg(all(windows, feature = "experimental-library-output"))]
-pub(crate) use os::{ArchiveRoot, next_archive_name};
+pub(crate) use os::{ArchiveRoot, next_archive_entry};
 #[cfg(all(windows, feature = "experimental-library-output"))]
 pub use os::{
     ReviewedWindowsPath, WindowsLibraryVolume, review_windows_library_volume, review_windows_path,
@@ -305,7 +305,13 @@ impl<'a> VerifiedCiphertextTarget<'a> {
                     policy.private(&dir, Kind::Directory)?;
                     dir
                 }
-                Err(Error::OutputExists) => os::open_dir(current, component)?,
+                Err(Error::OutputExists) => {
+                    #[cfg(windows)]
+                    let existing = os::open_listed_directory(current, component)?;
+                    #[cfg(unix)]
+                    let existing = os::open_dir(current, component)?;
+                    existing
+                }
                 Err(error) => return Err(error),
             };
             if !os::same_volume(current, &created)? {
@@ -640,15 +646,15 @@ pub(crate) fn open_regular(path: &Path, _verified: bool) -> Result<File> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        let (parent, leaf) = split(path).map_err(|_| Error::ZipInput)?;
         #[cfg(all(windows, feature = "experimental-library-output"))]
-        let policy = if _verified {
-            os::Policy::new_verified()
-        } else {
-            os::Policy::new()
+        if _verified {
+            let input = os::ArchiveRoot::open(path).map_err(|_| Error::ZipInput)?;
+            if !input.file.metadata()?.is_file() {
+                return Err(Error::ZipInput);
+            }
+            return Ok(input.file);
         }
-        .map_err(|_| Error::ZipInput)?;
-        #[cfg(not(all(windows, feature = "experimental-library-output")))]
+        let (parent, leaf) = split(path).map_err(|_| Error::ZipInput)?;
         let policy = os::Policy::new().map_err(|_| Error::ZipInput)?;
         let parents = policy.parents(parent, false).map_err(|_| Error::ZipInput)?;
         os::open_regular(parents.last().expect("checked root"), leaf).map_err(|_| Error::ZipInput)

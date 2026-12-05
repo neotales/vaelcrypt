@@ -111,6 +111,7 @@ pub(crate) enum Failure {
     ArchiveCleanup(&'static str),
     ArchiveUnsupported,
     ArchiveEntry,
+    TarInput,
     ArchiveLimit,
     ArchiveStream,
     ZipInput,
@@ -179,10 +180,14 @@ impl Failure {
             }
             Self::KeyGeneration => "Couldn’t generate a private identity. No output was saved.",
             Self::ArchiveDestination => {
-                "Choose a private, stable extraction parent (mode 0700) or place the archive output outside the selected folders."
+                if cfg!(windows) {
+                    "Choose a private extraction parent on fixed local NTFS with trusted ACLs and no reparse points."
+                } else {
+                    "Choose a private, stable extraction parent (mode 0700) or place the archive output outside the selected folders."
+                }
             }
             Self::ArchiveDestinationIo(io::ErrorKind::NotFound) => {
-                "The extraction destination could not be reached. Use Output… to choose a new directory name under an existing private parent (mode 0700)."
+                "The extraction destination could not be reached. Use Output… to choose a new directory name under an existing private parent."
             }
             Self::ArchiveDestinationIo(io::ErrorKind::PermissionDenied) => {
                 "Permission denied while saving the extraction. Check access to the private parent or use Output… to choose another."
@@ -196,7 +201,11 @@ impl Failure {
                 "Couldn’t stage or publish the extraction. Check free space and permissions, or use Output… to choose another private parent."
             }
             Self::ArchiveDirectoryPermissions => {
-                "New staging directories need owner read, write, and search access. Restart with an umask that allows mode 0700, or choose another private parent if creation policy differs."
+                if cfg!(windows) {
+                    "Couldn’t verify private NTFS staging. Choose an owner-private folder with trusted ACLs."
+                } else {
+                    "New staging directories need owner read, write, and search access. Restart with an umask that allows mode 0700, or choose another private parent if creation policy differs."
+                }
             }
             Self::ArchiveCleanup(primary) => primary,
             Self::ArchiveUnsupported => {
@@ -204,6 +213,9 @@ impl Failure {
             }
             Self::ArchiveEntry => {
                 "The archive has an unsupported item, unsafe name, link, or duplicate path."
+            }
+            Self::TarInput => {
+                "Couldn’t pack an input. Use readable files and folders with distinct portable names. Links, offline files, and untrusted Windows source ACLs aren’t allowed."
             }
             Self::ArchiveLimit => {
                 "The archive exceeded a processing limit. No output was published."
@@ -634,6 +646,7 @@ fn ciphertext_error(error: Error) -> Failure {
             Failure::CiphertextDestination
         }
         Error::ArchiveDestinationIo(error) => Failure::CiphertextDestinationIo(error.kind()),
+        Error::ArchiveEntry => Failure::TarInput,
         Error::ArchiveUnsupported(_) => Failure::VerifiedOutputUnsupported,
         Error::ArchiveCleanup { primary, .. } => {
             Failure::ArchiveCleanup(ciphertext_error(*primary).message())
