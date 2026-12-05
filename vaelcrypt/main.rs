@@ -153,6 +153,10 @@ Options:
   experimental-native-terminal-prompts for any password prompt on those OSes.
   Windows requires an identifiable attached console and the nonblocking
   ReadConsoleInputExW API. There is no fallback to blocking reads or stdin.
+  Ordinary age decrypt/extract may skip a locked SSH identity if secure
+  prompt preflight finds no usable terminal. Supply a usable identity as
+  well. Cancellation, contention and in-progress prompt failures abort.
+  Document commands do not skip locked identities on terminal failure.
   Native terminal behavior still needs platform acceptance testing.
   Guarded input accepts up to 65536 UTF-8 bytes; the input deadline is
   120 seconds where input reads do not block.
@@ -613,7 +617,7 @@ fn with_credentials<T>(args: &Args, open: impl FnOnce(Credentials<'_>) -> Result
         for path in &args.flag_identity {
             keys.extend(Identity::read_with_passphrase(
                 File::open(path)?,
-                move |description| prompt(description, purpose).map(Some),
+                move |description| ssh_passphrase(description, purpose),
             )?);
             if keys.len() > 128 {
                 return Err(Error::Limit);
@@ -799,7 +803,8 @@ fn prompt(description: &str, purpose: PromptPurpose) -> Result<SecretString> {
         use secure_terminal::Error as PromptError;
 
         let bytes = secure_terminal::request(description).map_err(|error| match error {
-            PromptError::Terminal => Error::PasswordPromptUnavailable,
+            PromptError::Unavailable => Error::PasswordPromptUnavailable,
+            PromptError::Terminal => Error::PasswordPromptFailed,
             PromptError::Busy => Error::PasswordPromptBusy,
             PromptError::Cancelled => Error::PasswordPromptCancelled,
             PromptError::PasswordLength => Error::InvalidPromptPassword,
@@ -810,6 +815,20 @@ fn prompt(description: &str, purpose: PromptPurpose) -> Result<SecretString> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = description;
-        Err(Error::PasswordPromptDisabled)
+        Err(if purpose == PromptPurpose::StandardAge {
+            Error::PasswordPromptUnavailable
+        } else {
+            Error::PasswordPromptDisabled
+        })
+    }
+}
+
+/// Only a preflight refusal for ordinary age is equivalent to an absent
+/// identity. Do not downgrade cancellation, contention, or failure after
+/// entering secure prompt setup, even when another key could unlock the file.
+fn ssh_passphrase(description: &str, purpose: PromptPurpose) -> Result<Option<SecretString>> {
+    match prompt(description, purpose) {
+        Err(Error::PasswordPromptUnavailable) if purpose == PromptPurpose::StandardAge => Ok(None),
+        result => result.map(Some),
     }
 }

@@ -88,18 +88,31 @@ class PromptProcess:
 
 
 @contextmanager
-def terminal(command, root, *, queued=b""):
+def terminal(command, root, *, queued=b"", restrict_slave=False):
     master, slave = os.openpty()
+    mode = os.fstat(slave).st_mode & 0o7777
     try:
         original = termios.tcgetattr(slave)
         original[3] |= termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG
         termios.tcsetattr(slave, termios.TCSANOW, original)
         if queued:
             os.write(master, queued)
+        if restrict_slave:
+            os.fchmod(slave, 0)
 
         def controlling_terminal():
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            if restrict_slave:
+                # Prove that only the pathname lease is inaccessible.
+                os.close(os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY))
+                try:
+                    reopened = os.open(os.ttyname(slave), os.O_RDONLY | os.O_NOCTTY)
+                except PermissionError:
+                    pass
+                else:
+                    os.close(reopened)
+                    raise AssertionError("restricted slave fixture requires an unprivileged account")
 
         with subprocess.Popen(
             command, cwd=root, stdin=subprocess.DEVNULL,
@@ -113,6 +126,8 @@ def terminal(command, root, *, queued=b""):
                     child.kill()
                     child.wait()
     finally:
+        if restrict_slave:
+            os.fchmod(slave, mode)
         os.close(slave)
         os.close(master)
 
@@ -230,22 +245,59 @@ def test_ssh_unlock_abort(binary, root, *, standard_only=False):
     )
     for index, (command, source) in enumerate(flows[:1] if standard_only else flows):
         unlock = [binary, *command, "-i", "ssh", "-i", "fallback.identity"]
-        for ending in ("ctrl-c", "term"):
+        for ending in ("ctrl-c", "sigint", "term"):
             destination = f"abort-{index}-{ending}"
             with terminal([*unlock, "-o", destination, source], root) as tty:
                 tty.read_prompt(SSH_PROMPT)
                 if ending == "ctrl-c":
                     os.write(tty.master, b"\x03")
+                    external = None
                 else:
-                    os.kill(tty.child.pid, signal.SIGTERM)
-                native_signal = signal.SIGTERM if sys.platform == "darwin" and ending == "term" else None
+                    external = signal.SIGINT if ending == "sigint" else signal.SIGTERM
+                    os.kill(tty.child.pid, external)
+                native_signal = external if sys.platform == "darwin" else None
                 tty.finish(code=1, error=b"password entry cancelled", signal_exit=native_signal)
             assert not (root / destination).exists(), "cancelled unlock published with second identity"
         unavailable = f"unavailable-{index}"
-        failed = subprocess.run([*unlock, "-o", unavailable, source], cwd=root, start_new_session=True,
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
-        assert failed.returncode == 1 and b"secure password prompting requires" in failed.stderr
-        assert not (root / unavailable).exists(), "missing terminal used second identity"
+        detached = subprocess.run([*unlock, "-o", unavailable, source], cwd=root, start_new_session=True,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        assert not detached.stdout and SSH_PROMPT not in detached.stderr
+        if command == ["decrypt"]:
+            assert detached.returncode == 0 and not detached.stderr
+            assert (root / unavailable).read_bytes() == (root / "input").read_bytes()
+        else:
+            assert detached.returncode == 1 and b"secure password prompting requires" in detached.stderr
+            assert not (root / unavailable).exists(), "document mode skipped its locked identity"
+
+    subprocess.run(["age-keygen", "-o", "nonmatching.identity"], cwd=root, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    failed = subprocess.run([binary, "decrypt", "-i", "ssh", "-i", "nonmatching.identity",
+                             "-o", "unmatched", "ssh-multi.age"], cwd=root, start_new_session=True,
+                            input=SSH + b"\n", capture_output=True, timeout=5)
+    assert failed.returncode == 1 and not failed.stdout and SSH_PROMPT not in failed.stderr
+    assert not (root / "unmatched").exists(), "stdin must not substitute for a terminal"
+
+    ordinary = [binary, "decrypt", "-i", "ssh", "-i", "fallback.identity"]
+    with terminal([*ordinary, "-o", "unsafe-mode", "ssh-multi.age"], root) as tty:
+        tty.read_prompt(SSH_PROMPT)
+        modes = termios.tcgetattr(tty.master)
+        modes[3] |= termios.ECHO
+        termios.tcsetattr(tty.master, termios.TCSANOW, modes)
+        tty.send(b"public test input\n")
+        tty.finish(code=1, error=b"secure password prompting failed")
+    assert not (root / "unsafe-mode").exists(), "a failure after showing a prompt used another identity"
+
+    if sys.platform == "linux":
+        with terminal([*ordinary, "-o", "restricted-age", "ssh-multi.age"], root,
+                      restrict_slave=True) as tty:
+            tty.finish()
+            assert SSH_PROMPT not in tty.output
+        assert (root / "restricted-age").read_bytes() == (root / "input").read_bytes()
+        with terminal([binary, "encrypt", "--passphrase", "-o", "restricted-seal", "input"],
+                      root, restrict_slave=True) as tty:
+            tty.finish(code=1, error=b"secure password prompting requires")
+            assert SOURCE not in tty.output
+        assert not (root / "restricted-seal").exists()
 
     with terminal([binary, "decrypt", "-i", "ssh", "-i", "fallback.identity",
                    "-o", "wrong-ssh-fallback", "ssh-multi.age"], root) as tty:
@@ -409,4 +461,4 @@ if __name__ == "__main__":
         test_ssh_unlock_abort(binary, Path(root))
         test_job_control(binary, Path(root))
     print("Document PTY passed: immediate no-echo input, restore on exit/error/cancellation/signals, and exclusive prompts.")
-    print("SSH unlock PTY passed: Ctrl+C, SIGTERM, and unavailable terminal are fatal with a second matching identity.")
+    print("SSH unlock PTY passed: typed Ctrl+C, SIGINT, SIGTERM and unsafe modes abort; ordinary age alone can skip unavailable preflight.")

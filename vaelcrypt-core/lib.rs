@@ -275,11 +275,14 @@ pub enum Error {
     /// The two terminal passphrase prompts did not match.
     #[error("passphrases do not match")]
     PassphraseMismatch,
-    /// A secure CLI password prompt could not acquire or verify its terminal.
+    /// No supported terminal was found during secure password prompt preflight.
     #[error(
         "secure password prompting requires an available foreground controlling terminal or attached Windows console"
     )]
     PasswordPromptUnavailable,
+    /// Secure terminal setup, input or cleanup failed; no password is usable.
+    #[error("secure password prompting failed; no password was accepted")]
+    PasswordPromptFailed,
     /// Another Vaelcrypt prompt holds the terminal lease.
     #[error("another password prompt is already active on this terminal")]
     PasswordPromptBusy,

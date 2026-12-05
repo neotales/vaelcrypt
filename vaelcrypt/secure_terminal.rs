@@ -20,10 +20,24 @@ mod windows;
 pub(crate) use unix::{foreground, prompt};
 
 pub(crate) enum Error {
+    /// Preflight refused before installing a cancellation handler, changing
+    /// modes, or writing any part of the prompt.
+    Unavailable,
     Terminal,
     Busy,
     Cancelled,
     PasswordLength,
+}
+
+impl Error {
+    /// Classify terminal validation failures only at read-only preflight
+    /// sites. Busy and cancellation must not turn into a skipped identity.
+    fn preflight(self) -> Self {
+        match self {
+            Self::Terminal => Self::Unavailable,
+            other => other,
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, Error>;

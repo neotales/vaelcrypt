@@ -31,7 +31,11 @@ const SIGNALS: [libc::c_int; 7] = [
 ];
 
 pub(super) fn request(label: &str) -> Result<Secret> {
-    prompt_with_limit(&foreground()?, label, MAX_PASSWORD_BYTES)
+    prompt_with_limit(
+        &foreground().map_err(Error::preflight)?,
+        label,
+        MAX_PASSWORD_BYTES,
+    )
 }
 
 /// Admit only a foreground controlling terminal. Never read stdin or send a
@@ -95,9 +99,10 @@ fn prompt_with_limit(tty: &File, label: &str, limit: usize) -> Result<Secret> {
     let _prompt = PROMPT.try_lock().map_err(|_| Error::Terminal)?;
     // A process-directed signal must not reach an unmasked sibling. CLI work
     // is synchronous during prompts; refuse if that invariant changes.
-    check_single_thread()?;
-    check_foreground(tty)?;
-    let _terminal_lock = TerminalLock::acquire(tty)?;
+    check_single_thread().map_err(Error::preflight)?;
+    check_foreground(tty).map_err(Error::preflight)?;
+    let _terminal_lock = TerminalLock::acquire(tty).map_err(Error::preflight)?;
+    // Once signals are armed, every error is fatal to the whole operation.
     let signals = PromptSignals::new()?;
     let original = tcgetattr(tty).map_err(|_| Error::Terminal)?;
     let mut raw = original.clone();

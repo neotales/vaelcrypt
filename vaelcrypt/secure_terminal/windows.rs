@@ -46,14 +46,15 @@ static ACTIVE_MODE: Mutex<Option<(usize, u32)>> = Mutex::new(None);
 
 pub(super) fn request(label: &str) -> Result<Secret> {
     let _serial = SERIAL.try_lock().map_err(|_| Error::Terminal)?;
-    let input = console("CONIN$")?;
-    let output = console("CONOUT$")?;
-    check_attached()?;
-    console_mode(output.as_raw_handle())?;
+    let input = console("CONIN$").map_err(Error::preflight)?;
+    let output = console("CONOUT$").map_err(Error::preflight)?;
+    check_attached().map_err(Error::preflight)?;
+    console_mode(output.as_raw_handle()).map_err(Error::preflight)?;
     let _exclusive = ConsoleLock::acquire()?;
     // Refuse before altering modes or showing a prompt when Windows does
     // not offer an atomic nonblocking input read.
-    let reader = ReadNowait::load()?;
+    let reader = ReadNowait::load().map_err(Error::preflight)?;
+    // Once the control handler is being installed, failures cannot skip an identity.
     let mut handler = ControlHandler::install()?;
     let mut mode = Mode::new(&input)?;
     mode.hide()?;
@@ -117,7 +118,7 @@ impl ConsoleLock {
         // without a console identity, do not contend on a global fallback.
         let window = unsafe { GetConsoleWindow() };
         if window.is_null() {
-            return Err(Error::Terminal);
+            return Err(Error::Unavailable);
         }
         let name: Vec<u16> = format!(
             "Local\\Vaelcrypt.CliPasswordPrompt.v2.{:x}",
