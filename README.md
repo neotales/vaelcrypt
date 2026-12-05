@@ -27,6 +27,9 @@ cargo run --locked -p vaelcrypt-ui --release
 
 On Windows, launch `vaelcrypt-ui.exe` as a desktop app without a console.
 Run `vcrypt.exe` from a terminal for CLI commands and prompts.
+macOS and Windows desktop builds browse Documents by default, but do not
+publish Queue output or generate private keys. See the [experimental Rune
+features](#documents-library) before building a native test version.
 
 ## Desktop workflow
 
@@ -69,8 +72,8 @@ public key is its unverified embedded public key. Newly generated private keys
 are unencrypted. Choose trusted, stable, private destination folders for them
 and for decrypted files, outside Documents. Supported clients stage plaintext
 in an owner-only file and publish it without overwrite only on success. There
-is no weaker fallback. The macOS and Windows backends below are CLI opt-ins,
-not qualified for desktop publication:
+is no weaker fallback. The macOS and Windows backends below are experimental
+and unqualified for release:
 
 - **Linux:** the destination filesystem must support `O_TMPFILE`; accessible
   procfs is required for publication. This is stricter than the former CLI
@@ -96,17 +99,20 @@ not qualified for desktop publication:
   backend needs native verification before being considered supported.
 
 **Release gate:** macOS and Windows private output is disabled by default.
-For synthetic fixtures on native test hosts, explicitly build with
-`--features experimental-private-output`. Do not enable it in release builds
-until the native APFS and NTFS acceptance tests pass and the Windows named
-staging policy is accepted. Encryption and public-key derivation do not
-require this feature.
+For synthetic fixtures on native test hosts, build the CLI with
+`--features experimental-private-output`. Rune also requires
+`experimental-library-output` for checked private-file output and key
+generation. Do not enable these flags in release builds until the native
+acceptance tests pass and the Windows named staging policy is accepted.
+Ciphertext output and public-key derivation do not require the private-output flag.
 
 On Unix the destination is walked without following caller-chosen symlinks.
 Ancestors must be owned by you or root and not writable by group or other
 users. A root-owned sticky directory such as `/tmp` can be an ancestor but
-not the output parent. macOS recognizes the system root aliases for `/etc`,
-`/tmp` and `/var`, and rejects ancestors with ACL grants. These checks do not
+not the output parent. The macOS CLI private-file backend recognizes the system
+root aliases for `/etc`, `/tmp` and `/var`; Rune still requires a no-follow
+review of its requested output parent. The macOS backends reject ancestor
+ACL grants. These checks do not
 defend against privileged users, same-account manipulation, or untrusted
 filesystem filters and namespaces. Keep the path and its permissions stable
 until publication finishes.
@@ -126,13 +132,21 @@ match literal substrings by default; `*` (any sequence) and `?` (one character)
 enable whole-field glob matching. Escape `*`, `?`, or `\` with a backslash to
 match it literally. Invalid patterns show an error without changing saved data.
 
-Documents defaults to `vaelcrypt/docs` under the OS-native per-user local data
-directory (on Linux, an absolute `$XDG_DATA_HOME` or `~/.local/share`). It is
-not the personal Documents folder. **Choose location…** selects an existing
+Documents means Vaelcrypt's library, not the OS personal Documents folder.
+The native per-user defaults are:
+
+| Platform | Documents path |
+| --- | --- |
+| Linux | `$XDG_DATA_HOME/vaelcrypt/docs` if `$XDG_DATA_HOME` is absolute; otherwise `~/.local/share/vaelcrypt/docs` |
+| macOS | `~/Library/Application Support/vaelcrypt/docs` |
+| Windows | `%LOCALAPPDATA%\vaelcrypt\data\docs` |
+
+On Windows Rune uses the resolved Local AppData known folder, not a shell
+variable override. **Choose location…** selects an existing
 library for the session and pins it when the chooser returns; no files are
 moved. **Use default location** restores the native path even if it is missing.
-**Create folder** is explicit
-and requires the native data base to exist already. Browsing does not create
+Where publication is enabled, **Create folder** is explicit and requires the
+native data base to exist already. Browsing does not create
 anything. Refresh to see changes made outside Rune. If the reviewed directory
 was replaced, choose it again to approve the new object. Inventory checks at most
 16,384 immediate entries and reports partial results when it reaches that limit.
@@ -147,23 +161,64 @@ under trusted, link-free ancestors on a supported local filesystem, and a
 portable UTF-8 output name. Selecting a destination pins its parent; if it
 changes, choose it again. If a regular file blocks a previously reviewed
 location, refresh Documents to recheck the obstruction. A verified explicit
-ciphertext output outside Documents is still possible. Uninspectable
-library paths, including links, must be repaired before publication. Rune
-never falls back beside the source or replaces an existing output. Desktop
-Queue publication and private-key generation are not enabled on macOS or
-Windows; browsing remains available. Cross-compilation does not qualify APFS
-or NTFS for publication.
+ciphertext output outside Documents is still possible when the boundary can
+be verified. Rune never falls back beside the source or replaces an existing
+output.
+
+On macOS and Windows, Rune's output features are **off by default**. Select
+features on `vaelcrypt-ui` itself; enabling them only for the CLI or core does
+not enable Rune's controls.
+
+| Rune features on macOS and Windows | Operations enabled for native testing |
+| --- | --- |
+| None, or archive/private features without `experimental-library-output` | Browse Documents; no checked Queue output or private-key generation |
+| `experimental-library-output` | Explicit native Documents creation; checked age-file and TAR encryption to Documents or a verified explicit destination |
+| Library + `experimental-archive-output` | Also recipient ZIP publication and TAR extraction outside Documents |
+| Library + `experimental-private-output` | Also individual file decryption and private-key generation outside Documents |
+
+For example, `cargo build --locked -p vaelcrypt-ui --features experimental-library-output`
+builds the ciphertext-only test configuration. See the [native Rune publication
+gate](#native-rune-publication-gate) for fixture commands. Do not package
+macOS or Windows releases with these opt-ins.
+
+Experimental publication requires a private output parent under trusted,
+link-free ancestors: local APFS with ownership enabled on macOS, or fixed
+local NTFS with trusted ACLs on Windows. Verified ciphertext and TAR
+extraction output names must start with an ASCII letter or digit. If Rune
+can prove the Windows library is confined to a separate fixed local FAT,
+FAT32, exFAT or ReFS volume, it may publish
+**ciphertext only** to a verified explicit NTFS destination. Rune does not
+publish to that library, and this exception does not permit plaintext or
+private-key output anywhere. An unresolved native locator or an
+unverifiable library boundary (for example, a network redirect or a reparse
+point that prevents attestation) blocks publication even with an explicit
+destination. A reviewed regular-file obstruction must still match the
+held file and parent by full file IDs; repair the obstruction if those IDs
+are unavailable or no longer match. Do not treat it as an absent library.
 
 Labels distinguish age markers, TAR filename hints, ZIP first-entry encryption
 flags, and ZIP delivery folders containing ZIP and age markers. These
 checks are not authentication or extraction. Rune does not extract ZIP or
-support 7z. On Linux, recognized age files can be queued for decryption.
+support 7z. Recognized age files can be queued for decryption or extraction
+when the corresponding output backend is enabled.
+Rune counts entries with reserved staging names separately from recognized
+documents. The count is not proof of a save or that Rune owns an entry.
+Inspect names in the file manager; do not remove an entry based only on its name.
 Rune does not save decrypted output or generated private identities inside Documents.
-The no-follow checks cover output paths and Documents handoffs; ordinary Queue
-file inputs can still follow a symbolic link. Keep library and output paths stable
-while jobs run, and avoid mount aliases. If a job reports **Saved with warning**,
-verify the output before doing anything else; publication already happened
-and the parent directory could not be synced.
+The no-follow checks cover output paths and Documents handoffs; ordinary
+single-file Queue inputs can still follow a symbolic link. Keep library and
+output paths stable while jobs run, and avoid mount aliases. If a job reports
+**Saved with warning**,
+verify the output and do not retry; publication already happened, but parent
+directory durability was not confirmed. On Windows this is the expected
+result for checked ciphertext and tree publication, not evidence that a sync
+attempt failed.
+
+For Rust callers migrating from the Linux-only API,
+`VerifiedCiphertextTarget::create_library` now returns an owned `File` rather
+than `()`. Keep that directory handle live while comparing the next reviewed
+object, then drop it. `require_library_filesystem` now takes `&mut self`; bind
+the target with `let mut` to retain the library checks through publication.
 
 ### Native encrypted archives
 
@@ -175,6 +230,16 @@ Documents default. Either output must be outside the selected trees. To restore,
 choose **Decrypt** with
 **Archive mode** on, add encrypted archives, and choose **Extract queue**.
 Each archive gets a new output directory, by default ending in `-extracted`.
+On macOS and Windows these desktop actions require the features above.
+Experimental Windows TAR reads files and folders through retained handles on
+trusted local NTFS. Shared writable trees, links, reparse points and
+uninspectable sources are refused. The walker checks directory records for
+offline and recall flags before opening children and rechecks the opened
+handles. Regular files need read access, not execute access; directories
+need listing and traversal access. Keep sources stable during the job.
+Provider-backed placeholder behavior has not been qualified on native
+Windows. The checked Windows desktop input rules do not change the legacy
+CLI TAR command.
 
 From a private directory under a stable path (for example, in your Linux home
 directory), with a previously generated age identity:
@@ -711,10 +776,9 @@ termination. Use two ordinary accounts to verify access to ancestry, stage
 and published tree. Test cross-host artifact exchange. Cross-linking is not
 native acceptance or a power-loss guarantee.
 
-The desktop adapter tests below cover backend behavior, not production Rune
-Queue round trips. Rune publication is disabled on these platforms. Native
-desktop round trips are a separate release gate once the verified desktop
-publishers are implemented.
+The desktop adapter tests below cover the archive backend in isolation. They
+do not enable or verify Rune's checked Queue. Use the separate [native Rune
+publication gate](#native-rune-publication-gate) for the desktop opt-ins.
 
 ```sh
 cargo test --locked -p vaelcrypt-core --test portable_opt_out
@@ -725,6 +789,52 @@ cargo test --locked -p vaelcrypt-core --features experimental-archive-output --t
 cargo test --locked -p vaelcrypt --features experimental-archive-output --test native_tree
 cargo test --locked -p vaelcrypt-ui --features experimental-archive-output native_desktop_tree_worker
 ```
+
+### Native Rune publication gate
+
+Run these commands on each native test host, not on a cross-build host. Use an
+ordinary non-administrator account and set `VAELCRYPT_TEST_PRIVATE_ROOT` to
+an existing, disposable, owner-private directory with trusted ancestors.
+Run the APFS lane on both case-sensitive and case-insensitive volumes with
+ownership enabled, and the Windows lane on fixed local NTFS under an ordinary
+profile. Run the separate [private-output release gate](#native-private-output-release-gate)
+when qualifying decrypted-file output and key generation.
+
+```sh
+# Default-off and feature unification: opting in only in core must not enable Rune.
+cargo test --locked -p vaelcrypt-ui portable_rune_controls
+cargo test --locked -p vaelcrypt-core -p vaelcrypt-ui --features vaelcrypt-core/experimental-library-output,vaelcrypt-core/experimental-archive-output,vaelcrypt-core/experimental-private-output portable_rune_controls
+cargo test --locked -p vaelcrypt-ui --features experimental-library-output portable_rune_controls
+
+# Handle-bound library and checked worker fixtures.
+cargo test --locked -p vaelcrypt-core --features experimental-library-output --test portable_library
+cargo test --locked -p vaelcrypt-ui --features experimental-library-output,experimental-archive-output,experimental-private-output portable_documents_checked_worker
+```
+
+On Windows, also set `VAELCRYPT_TEST_OTHER_VOLUME_ROOT` to a disposable
+directory on a separate fixed local FAT, FAT32, exFAT or ReFS volume. Keep
+`VAELCRYPT_TEST_PRIVATE_ROOT` on NTFS. Run the ignored test explicitly; a
+missing fixture must fail this lane, not count as a skipped pass:
+
+```sh
+cargo test --locked -p vaelcrypt-ui --features experimental-library-output,experimental-private-output portable_windows_distinct_volume_allows_explicit_ciphertext_only -- --ignored
+```
+
+These are backend and control-state tests, not acceptance of native resolver
+behavior or file dialogs. Before enabling defaults, exercise the actual Rune
+Queue and chooser in fresh disposable profiles. Verify native location
+resolution, explicit creation and cancellation, default and explicit round
+trips, chooser replacement refusal, private outputs blocked inside Documents,
+and unconfirmed durability treated as a saved result. On Windows, also verify
+that an attested non-NTFS library refuses implicit output before an explicit
+NTFS chooser succeeds; changed or unavailable attestation must refuse
+publication. Test present, missing and browsed-obstructed separate-volume
+libraries and verify that an unmatchable obstruction blocks publication.
+Test nested output-parent rejection, linked and otherwise unsafe source
+inputs, and the read-without-execute permission case. Use real provider-backed
+fixtures to verify recall-on-open and offline rejection before a content open,
+including selected roots and library ancestry. Cross-builds do not qualify
+either platform for release.
 
 ### Linux verification
 
