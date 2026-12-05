@@ -10,6 +10,20 @@ use vaelcrypt_core::{
     Recipient, SecretString,
 };
 
+pub(crate) const VERIFIED_OUTPUT_AVAILABLE: bool = core::VERIFIED_CIPHERTEXT_OUTPUT_AVAILABLE;
+pub(crate) const ARCHIVE_OUTPUT_AVAILABLE: bool =
+    VERIFIED_OUTPUT_AVAILABLE && core::ARCHIVE_OUTPUT_AVAILABLE;
+pub(crate) const PRIVATE_OUTPUT_AVAILABLE: bool =
+    VERIFIED_OUTPUT_AVAILABLE && core::PRIVATE_FILE_OUTPUT_AVAILABLE;
+
+pub(crate) const LIBRARY_FILESYSTEM: &str = if cfg!(target_os = "linux") {
+    "Library output requires local Btrfs."
+} else if cfg!(target_os = "macos") {
+    "Experimental library output requires local APFS with ownership enabled."
+} else {
+    "Experimental library output requires fixed local NTFS with trusted ACLs."
+};
+
 /// One file's credential. Intentionally not `Debug`.
 #[derive(Clone)]
 pub(crate) enum Operation {
@@ -110,7 +124,7 @@ impl Failure {
                 "Verified desktop output is unavailable for this platform or filesystem. Nothing was published."
             }
             Self::LibraryFilesystemUnsupported => {
-                "Automatic Documents output requires a verified local Btrfs directory. Choose a different trusted output."
+                "Documents isn’t on a supported local filesystem. Repair the library location or choose a different trusted output."
             }
             Self::CiphertextDestination => {
                 "Choose a portable output name under an existing owner-only folder with trusted, link-free ancestors. Archive output must also be outside the selected folders."
@@ -258,6 +272,16 @@ impl OutputPolicy<'_> {
         if let Some(selection) = self.selection {
             selection.check(ancestry)?;
         }
+        #[cfg(all(
+            feature = "experimental-library-output",
+            any(target_os = "macos", windows)
+        ))]
+        if !ciphertext {
+            // The opt-in CLI private backends have their own path rules.
+            // Rune additionally requires the requested, no-follow spelling
+            // to denote the actual retained parent at both policy checks.
+            crate::documents::check_private_parent(path, ancestry)?;
+        }
         self.fence.check(ancestry, document, path, ciphertext)
     }
 }
@@ -285,7 +309,7 @@ pub(crate) fn run_checked(
     unpack: bool,
     notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
-    if !cfg!(target_os = "linux") {
+    if !VERIFIED_OUTPUT_AVAILABLE {
         return Err(Failure::VerifiedOutputUnsupported);
     }
     run_file(job, source, Some(policy), unpack, notify)
@@ -326,7 +350,13 @@ pub(crate) fn pack_checked(
     zip: bool,
     mut notify: impl FnMut(Progress),
 ) -> Result<Completion, Failure> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-library-output",
+            any(target_os = "macos", windows)
+        )
+    ))]
     {
         notify(Progress::Preparing);
         let map_error = |error| match error {
@@ -336,9 +366,15 @@ pub(crate) fn pack_checked(
         let target = acquire_ciphertext(destination, policy).map_err(map_error)?;
         let mode = match (&operation, zip) {
             (Operation::EncryptRecipients(recipients), true) => {
+                #[cfg(any(target_os = "linux", feature = "experimental-archive-output"))]
                 return core::create_recipient_zip_to(inputs, target, recipients)
                     .map(Completion::from)
                     .map_err(zip_error);
+                #[cfg(not(any(target_os = "linux", feature = "experimental-archive-output")))]
+                {
+                    let _ = recipients;
+                    return Err(zip_error(Error::ZipUnsupported));
+                }
             }
             (Operation::EncryptPassphrase(passphrase), false) => {
                 Encryption::Passphrase(passphrase.clone())
@@ -350,7 +386,13 @@ pub(crate) fn pack_checked(
             .map(Completion::from)
             .map_err(map_error)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-library-output",
+            any(target_os = "macos", windows)
+        )
+    )))]
     {
         let _ = (inputs, destination, operation, policy, zip, &mut notify);
         Err(if zip {
@@ -361,12 +403,18 @@ pub(crate) fn pack_checked(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-library-output",
+        any(target_os = "macos", windows)
+    )
+))]
 fn acquire_ciphertext<'a>(
     path: &'a Path,
     policy: OutputPolicy<'a>,
 ) -> core::Result<core::VerifiedCiphertextTarget<'a>> {
-    let target = core::VerifiedCiphertextTarget::acquire(path, move |chain| {
+    let mut target = core::VerifiedCiphertextTarget::acquire(path, move |chain| {
         policy.check(chain, None, path, true)
     })?;
     if path
@@ -383,7 +431,13 @@ fn seal_checked(
     policy: Option<OutputPolicy<'_>>,
     write: impl FnOnce(&mut File) -> core::Result<()>,
 ) -> core::Result<Completion> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-library-output",
+            any(target_os = "macos", windows)
+        )
+    ))]
     if let Some(policy) = policy {
         return acquire_ciphertext(path, policy)?
             .seal(write)
@@ -607,9 +661,8 @@ pub(crate) fn generate_checked_identity(
     .map_err(output_error)
 }
 
-/// Whether the desktop has a qualified backend for private identity output.
-pub(crate) const KEY_OUTPUT_AVAILABLE: bool =
-    cfg!(target_os = "linux") && core::PRIVATE_FILE_OUTPUT_AVAILABLE;
+/// Whether the desktop includes both checked private output and its library fence.
+pub(crate) const KEY_OUTPUT_AVAILABLE: bool = PRIVATE_OUTPUT_AVAILABLE;
 
 #[derive(Clone)]
 struct SshPassphrase(Option<SecretString>);

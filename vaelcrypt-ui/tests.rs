@@ -771,7 +771,7 @@ fn zip_export_requires_recipients_and_has_no_decrypt_mode() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn absent_library_locator_requires_an_explicit_encryption_destination() {
+fn missing_native_library_locator_blocks_default_and_explicit_publication() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("plaintext");
     fs::write(&source, b"synthetic fixture").unwrap();
@@ -786,7 +786,7 @@ fn absent_library_locator_requires_an_explicit_encryption_destination() {
     assert!(format!("{:?}", rt.accessibility_tree()).contains("Output: choose a destination"));
     click(&mut rt, "start");
     assert!(
-        format!("{:?}", rt.accessibility_tree()).contains("No native Documents path is available")
+        matches!(rt.state.phase, Phase::Error(message) if message.contains("No native Documents path is available"))
     );
     click(&mut rt, "destination");
     let explicit = dir.path().join("explicit-folder");
@@ -797,6 +797,11 @@ fn absent_library_locator_requires_an_explicit_encryption_destination() {
         rt.state.destination(&rt.state.queue[0]),
         explicit.join("plaintext.age")
     );
+    click(&mut rt, "start");
+    assert!(
+        matches!(rt.state.phase, Phase::Error(message) if message.contains("No native Documents path is available"))
+    );
+    assert!(!explicit.join("plaintext.age").exists());
     assert!(!dir.path().join("plaintext.age").exists());
 }
 
@@ -1487,8 +1492,9 @@ fn identity_output_round_trip(kind: KeyKind, public_prefix: &str) {
     let identity = dir.path().join("identity.txt");
     let selection = crate::documents::OutputSelection::pin(identity.clone(), false).unwrap();
     let mut state = State::default();
-    state.documents.native_root = None;
-    state.documents.root = None;
+    let absent = Some(dir.path().join("documents"));
+    state.documents.native_root = absent.clone();
+    state.documents.root = absent;
     let generate = || {
         adapter::generate_checked_identity(
             &identity,

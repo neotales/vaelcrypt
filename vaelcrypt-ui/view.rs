@@ -1,7 +1,7 @@
 //! The Rune view, using the active desktop palette.
 
 use crate::{
-    adapter::{Completion, Progress},
+    adapter::{self, Completion, Progress},
     appearance::Palette,
     model::{Credential, Mode, Page, Phase, SenderStatus, State, display_name},
 };
@@ -200,20 +200,18 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             .role("checkbox")
             .checked(s.archive),
         )
-        .children(
-            (is_encrypt && vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE).then(|| {
-                button(
-                    p,
-                    "zip-mode",
-                    "ZIP export",
-                    s.zip_export,
-                    enabled,
-                    State::toggle_zip_export,
-                )
-                .role("checkbox")
-                .checked(s.zip_export)
-            }),
-        )
+        .children((is_encrypt && adapter::ARCHIVE_OUTPUT_AVAILABLE).then(|| {
+            button(
+                p,
+                "zip-mode",
+                "ZIP export",
+                s.zip_export,
+                enabled,
+                State::toggle_zip_export,
+            )
+            .role("checkbox")
+            .checked(s.zip_export)
+        }))
         .child(ink(
             if is_encrypt {
                 "MODE  /  ENCRYPT"
@@ -253,7 +251,7 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                 .child(
                     ink(
                         if s.defaults_to_library() && s.documents.root.is_none() {
-                            "No native Documents location. Choose a different output.".into()
+                            "No active Documents location.".into()
                         } else if s.packing() {
                             path_label(&s.archive_destination())
                         } else {
@@ -272,11 +270,13 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
                     )
                     .wrap_anywhere(),
                 )
-                .children((s.defaults_to_library() || !cfg!(target_os = "linux")).then(|| ink(
-                    if cfg!(target_os = "linux") {
-                        "Queue checks the Documents folder when you start. If it’s missing, create it in Documents or choose another output. Library output requires local Btrfs."
+                .children((s.defaults_to_library() || s.documents.native_root.is_none() || !adapter::VERIFIED_OUTPUT_AVAILABLE).then(|| ink(
+                    if s.documents.native_root.is_none() {
+                        "No native Documents path is available to verify the library boundary. Output is blocked.".into()
+                    } else if adapter::VERIFIED_OUTPUT_AVAILABLE {
+                        format!("Queue checks Documents when you start. If it’s missing, create it in Documents or choose another output. {}", adapter::LIBRARY_FILESYSTEM)
                     } else {
-                        "Verified Queue publication is not enabled on this platform."
+                        "Verified Queue publication is not enabled in this build.".into()
                     }, BODY, p.quiet,
                 ).wrap())),
         )
@@ -341,13 +341,13 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             action,
             true,
             enabled
-                && cfg!(target_os = "linux")
+                && adapter::VERIFIED_OUTPUT_AVAILABLE
                 && s.pending() > 0
                 && (is_encrypt
                     || if s.archive {
-                        vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE
+                        adapter::ARCHIVE_OUTPUT_AVAILABLE
                     } else {
-                        vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE
+                        adapter::PRIVATE_OUTPUT_AVAILABLE
                     }),
             State::start,
         ));
@@ -361,22 +361,24 @@ pub(crate) fn render(s: &State, _: &mut Cx<State>) -> El {
             .child(source)
             .child(credential)
             .child(destination)
-            .children((is_encrypt && cfg!(target_os = "linux")).then(|| ink(
+            .children((is_encrypt && adapter::VERIFIED_OUTPUT_AVAILABLE).then(|| ink(
                 "Saving encrypted output requires an existing owner-only folder, trusted link-free ancestors, and a portable UTF-8 name.",
                 BODY, p.quiet,
             ).wrap()))
             .children((!is_encrypt || s.packing()).then(|| ink(
                 if s.zip_export {
                     "Creates archive.zip and an age-encrypted password.age together under a private parent with stable, link-free ancestors. ZIP metadata is visible and not authenticated by the ZIP. The envelope does not identify the sender. ZIP extraction is not supported."
+                } else if s.packing() && cfg!(windows) {
+                    "Experimental Windows TAR can pack regular files only. Folder inputs are not supported."
                 } else if s.packing() {
                     "Packs pending files and folders into one binary age archive. Keep sources unchanged and save outside the selected folders."
                 } else if s.archive && cfg!(target_os = "linux") {
                     "Extraction writes named plaintext staging in the shown output’s parent. Use a private parent (mode 0700) with no symlinks or group/other-writable ancestors. An interruption or cleanup error can leave plaintext behind. Check that parent for owner-only .vaelcrypt-stage-* leftovers once no extraction is running."
-                } else if s.archive && vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE {
+                } else if s.archive && adapter::ARCHIVE_OUTPUT_AVAILABLE {
                     "Experimental extraction. Use a private parent on supported local APFS or NTFS, with stable, link-free ancestors. An interruption or cleanup error can leave private plaintext staging behind."
                 } else if s.archive {
                     "Archive extraction is disabled in this build."
-                } else if !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
+                } else if !adapter::PRIVATE_OUTPUT_AVAILABLE {
                     "This build cannot securely save decrypted files."
                 } else if cfg!(windows) {
                     "Experimental on Windows. Use a trusted folder on local NTFS. Decryption uses a named, owner-only stage. Metadata handles can delay deletion; system or storage failure can leave private staging behind."

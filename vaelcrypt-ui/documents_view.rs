@@ -2,13 +2,16 @@
 
 use super::{BODY, LABEL, MICRO, Palette, button, filter_bar, ink, list_row, virtual_list};
 use crate::{
+    adapter::{
+        ARCHIVE_OUTPUT_AVAILABLE, LIBRARY_FILESYSTEM, PRIVATE_OUTPUT_AVAILABLE,
+        VERIFIED_OUTPUT_AVAILABLE,
+    },
     documents::{Kind, Problem, path_text},
     filter::Pattern,
     model::State,
 };
 use rune::{El, col, row, tok::TextStyle};
 use std::io::ErrorKind;
-use vaelcrypt_core::{ARCHIVE_OUTPUT_AVAILABLE, PRIVATE_FILE_OUTPUT_AVAILABLE};
 
 pub(super) fn render(s: &State, p: &Palette) -> El {
     let docs = &s.documents;
@@ -50,17 +53,19 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
             _ => "Couldn’t read the Documents location. Check the folder and refresh.",
         })
     } else if docs.root.is_none() {
-        Some("No native per-user data location is available. Choose a local folder.")
+        Some(
+            "No native per-user data location is available. You can choose a folder to browse, but Queue needs a verifiable native location.",
+        )
     } else {
         None
     };
     col().w_full().gap(10.0)
         .child(ink("Documents", TextStyle::new(25.0, 650.0), p.ink).role("heading"))
         .child(ink("Candidates identified by format markers, not validated contents. Filenames, sizes, counts and timestamps remain visible; ZIP can also reveal archive metadata.", BODY, p.quiet).wrap())
-        .child(ink(if cfg!(target_os = "linux") {
-            "This is Queue’s default for new ciphertext. Browsing does not verify it for saving. Queue checks the folder when you start encryption; library output requires local Btrfs. Plaintext stays outside Documents."
+        .child(ink(if VERIFIED_OUTPUT_AVAILABLE {
+            format!("This is Queue’s default for new ciphertext. Browsing does not verify it for saving. Queue checks the folder when you start encryption. {LIBRARY_FILESYSTEM} Plaintext stays outside Documents.")
         } else {
-            "Verified desktop publication is unavailable on this build. Browsing remains available."
+            "Verified desktop publication is unavailable on this build. Browsing remains available.".into()
         }, BODY, p.quiet).wrap())
         .child(panel
             .child(ink("LIBRARY LOCATION", MICRO, p.accent))
@@ -99,14 +104,14 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                             "An encryption flag was found in the first ZIP entry. Other entries have not been inspected. Rune does not extract ZIP files."
                         }, BODY, p.quiet).wrap())
                         .children(item.kind.is_age().then(|| {
-                            let valid = cfg!(target_os = "linux") && ready && Pattern::parse(&docs.search.text).is_ok();
+                            let valid = ready && Pattern::parse(&docs.search.text).is_ok();
                             row().w_full().flex_wrap().gap(8.0)
-                                .child(button(p, "document-decrypt", "Queue to decrypt…", false, valid && PRIVATE_FILE_OUTPUT_AVAILABLE,
+                                .child(button(p, "document-decrypt", "Queue to decrypt…", false, valid && PRIVATE_OUTPUT_AVAILABLE,
                                     |s, tx| s.queue_document(false, tx)))
                                 .child(button(p, "document-extract", "Queue to extract…", false, valid && ARCHIVE_OUTPUT_AVAILABLE,
                                     |s, tx| s.queue_document(true, tx)))
                         }))
-                        .children((item.kind.is_age() && (!PRIVATE_FILE_OUTPUT_AVAILABLE || !ARCHIVE_OUTPUT_AVAILABLE)).then(|| {
+                        .children((item.kind.is_age() && (!PRIVATE_OUTPUT_AVAILABLE || !ARCHIVE_OUTPUT_AVAILABLE)).then(|| {
                             ink("Unavailable actions require private output support on this build and platform.", BODY, p.quiet).wrap()
                         }));
                 }
@@ -148,8 +153,12 @@ pub(super) fn render(s: &State, p: &Palette) -> El {
                             }) } else { node }
                         })))
                     .children((inventory.skipped + inventory.incomplete + inventory.unreadable > 0).then(|| {
-                        ink(format!("{} skipped (links, staging, or unrecognized) · {} incomplete ZIP pairs · {} unreadable.",
+                        ink(format!("{} skipped (links or unrecognized) · {} incomplete ZIP pairs · {} unreadable.",
                             inventory.skipped, inventory.incomplete, inventory.unreadable), BODY, p.quiet).wrap()
+                    }))
+                    .children((inventory.unverified_stages > 0).then(|| {
+                        ink(format!("{} unverified staging names. These are not confirmed saves; Rune won’t remove them.",
+                            inventory.unverified_stages), BODY, p.warning).wrap()
                     }))
             })))
 }

@@ -10,6 +10,7 @@ path = "main.rs"
 
 [features]
 experimental-private-output = ["vaelcrypt-core/experimental-private-output"]
+experimental-library-output = ["vaelcrypt-core/experimental-library-output"]
 experimental-archive-output = ["vaelcrypt-core/experimental-archive-output"]
 
 [dependencies]

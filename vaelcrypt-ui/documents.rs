@@ -1,12 +1,14 @@
 //! Flat, local ciphertext inventory. Reads bounded format markers, never payloads.
 
 use crate::{
+    adapter,
     filter::Filter,
     model::{Mode, Page, State},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+#[cfg(not(all(windows, feature = "experimental-library-output")))]
+use cap_std::ambient_authority;
 use cap_std::{
-    ambient_authority,
     fs::{Dir, File, Metadata, OpenOptions},
     time::SystemTime,
 };
@@ -14,7 +16,7 @@ use rune::{FileDialogOptions, TextEdit, Tx};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Seek, SeekFrom},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -53,6 +55,11 @@ impl Kind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Object(u64, u64);
 
+#[cfg(all(windows, feature = "experimental-library-output"))]
+type HandleObject = (u64, [u8; 16]);
+#[cfg(not(all(windows, feature = "experimental-library-output")))]
+type HandleObject = Object;
+
 impl Object {
     fn of(meta: &Metadata) -> Self {
         Self(meta.dev(), meta.ino())
@@ -80,7 +87,7 @@ impl Stamp {
 #[derive(Clone)]
 pub(crate) struct DocumentSource {
     root: PathBuf,
-    root_object: Object,
+    root_object: HandleObject,
     root_handle: Arc<Dir>,
     name: OsString,
     stamp: Stamp,
@@ -90,7 +97,7 @@ impl DocumentSource {
     /// Open the same regular document for the worker or refuse a stale or linked source.
     pub(crate) fn open(&self) -> io::Result<std::fs::File> {
         let directory = open_root(&self.root)?;
-        if Object::of(&directory.dir_metadata()?) != self.root_object {
+        if directory_identity(&directory)? != self.root_object {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let file = regular(&self.root_handle, &self.name)?;
@@ -160,19 +167,11 @@ impl OutputSelection {
     /// Match the native publisher's actual parent against the still-live object.
     pub(crate) fn check(&self, ancestry: &[std::fs::File]) -> vaelcrypt_core::Result<()> {
         use vaelcrypt_core::Error::ReviewedOutputChanged;
-        let actual = ancestry
-            .last()
-            .ok_or(ReviewedOutputChanged)?
-            .try_clone()
-            .and_then(|file| Dir::from_std_file(file).dir_metadata())
+        let actual = ancestry_object(ancestry.last().ok_or(ReviewedOutputChanged)?)
             .map_err(|_| ReviewedOutputChanged)?;
-        let selected = self
-            .parent
-            .as_ref()
-            .ok_or(ReviewedOutputChanged)?
-            .dir_metadata()
+        let selected = directory_identity(self.parent.as_ref().ok_or(ReviewedOutputChanged)?)
             .map_err(|_| ReviewedOutputChanged)?;
-        if Object::of(&actual) != Object::of(&selected) {
+        if actual != selected {
             return Err(ReviewedOutputChanged);
         }
         Ok(())
@@ -196,7 +195,7 @@ impl Obstruction {
     fn matches(&self, current: &Self) -> io::Result<bool> {
         Ok(self.next == current.next
             && directory_identity(&self.ancestor)? == directory_identity(&current.ancestor)?
-            && Object::of(&self.file.metadata()?) == Object::of(&current.file.metadata()?))
+            && held_file_identity(&self.file)? == held_file_identity(&current.file)?)
     }
 }
 
@@ -224,6 +223,12 @@ impl LibraryReview {
     /// Pin both libraries, or establish absence through the no-follow walk.
     /// This can block and runs on the file worker, not the UI thread.
     pub(crate) fn inspect(self) -> io::Result<LibraryFence> {
+        if self.native.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "native library location unavailable",
+            ));
+        }
         let mut libraries = Vec::new();
         let mut displaced = None;
         for path in [self.native.as_ref(), self.active.as_ref()]
@@ -262,7 +267,13 @@ impl LibraryReview {
 
 impl LibraryFence {
     /// Identify a configured library spelling, even when it is unavailable.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(
+            feature = "experimental-library-output",
+            any(target_os = "macos", windows)
+        )
+    ))]
     pub(crate) fn is_configured_root(&self, root: &Path) -> bool {
         self.libraries.iter().any(|(path, _)| path == root)
     }
@@ -292,11 +303,7 @@ impl LibraryFence {
         use vaelcrypt_core::Error::LibraryOutputBoundary;
         let ids = ancestry
             .iter()
-            .map(|file| {
-                file.try_clone()
-                    .and_then(|file| Dir::from_std_file(file).dir_metadata())
-                    .map(|meta| Object::of(&meta))
-            })
+            .map(ancestry_object)
             .collect::<io::Result<Vec<_>>>()
             .map_err(|_| LibraryOutputBoundary)?;
         if ids.is_empty() || document.is_some_and(|source| ids.contains(&source.root_object)) {
@@ -326,12 +333,15 @@ impl LibraryFence {
         if direct_parent.is_some() && direct_parent.as_ref() != ids.last() {
             return Err(LibraryOutputBoundary);
         }
-        let blocks_edge = |held: Object, next: &OsStr| {
+        // On APFS/NTFS reserve the immediate parent of an absent or
+        // obstructed edge instead of guessing aliases and name equivalence.
+        let blocks_edge = |held: HandleObject, next: &OsStr| {
             ids.last() == Some(&held)
-                && output.file_name().is_some_and(|leaf| {
-                    leaf.as_encoded_bytes()
-                        .eq_ignore_ascii_case(next.as_encoded_bytes())
-                })
+                && (!cfg!(target_os = "linux")
+                    || output.file_name().is_some_and(|leaf| {
+                        leaf.as_encoded_bytes()
+                            .eq_ignore_ascii_case(next.as_encoded_bytes())
+                    }))
         };
         for (root, held) in &self.libraries {
             match (held, locate_root(root)) {
@@ -389,9 +399,10 @@ pub(crate) struct Inventory {
     pub(crate) rows: Vec<Document>,
     pub(crate) skipped: usize,
     pub(crate) incomplete: usize,
+    pub(crate) unverified_stages: usize,
     pub(crate) unreadable: usize,
     pub(crate) limited: bool,
-    root_object: Object,
+    root_object: HandleObject,
     root_handle: Arc<Dir>,
 }
 
@@ -439,7 +450,7 @@ impl Documents {
 
     /// Only a missing native directory can be created here, never a chosen folder.
     pub(crate) fn can_create(&self) -> bool {
-        cfg!(target_os = "linux")
+        adapter::VERIFIED_OUTPUT_AVAILABLE
             && !self.loading
             && self.root.is_some()
             && self.root == self.native_root
@@ -467,17 +478,31 @@ impl Default for Documents {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(
+        feature = "experimental-library-output",
+        any(target_os = "macos", windows)
+    )
+))]
 fn creation_problem(error: vaelcrypt_core::Error) -> Problem {
     use io::ErrorKind;
     use vaelcrypt_core::Error;
 
     Problem::Create(match error {
         Error::LibraryFilesystemUnsupported => {
-            "Can’t create Documents here: the native location must be on local Btrfs. Choose a different output folder in Queue."
+            if cfg!(target_os = "linux") {
+                "Can’t create Documents here: the native location must be on local Btrfs. Choose a different output folder in Queue."
+            } else {
+                "Can’t create Documents on this filesystem. Check the local APFS or NTFS location or choose another output folder in Queue."
+            }
         }
         Error::ArchiveDirectoryPermissions => {
-            "Can’t verify a private Documents folder. The vaelcrypt folder and its docs child must be owned by you with mode 0700. Check them, then refresh."
+            if cfg!(windows) {
+                "Can’t verify a private Documents folder. Check that you own the app directories and their ACLs permit only trusted access."
+            } else {
+                "Can’t verify a private Documents folder. The vaelcrypt folder and its docs child must be owned by you with mode 0700. Check them, then refresh."
+            }
         }
         Error::ArchiveDestination(_) | Error::OutputExists => {
             "Can’t verify the native Documents path. Check for links, conflicting entries, changed folders, or ancestors writable by others, then refresh."
@@ -528,7 +553,57 @@ fn open_root(path: &Path) -> io::Result<Dir> {
     }
 }
 
+/// Require the private backend's actual directory to match the no-follow
+/// spelling, even for an output derived from a regular Queue source.
+#[cfg(all(
+    feature = "experimental-library-output",
+    any(target_os = "macos", windows)
+))]
+pub(crate) fn check_private_parent(
+    output: &Path,
+    ancestry: &[std::fs::File],
+) -> vaelcrypt_core::Result<()> {
+    use vaelcrypt_core::Error::ReviewedOutputChanged;
+    let reviewed = output.parent().ok_or(ReviewedOutputChanged)?;
+    let actual = ancestry.last().ok_or(ReviewedOutputChanged)?;
+    let parent = open_root(reviewed).map_err(|_| ReviewedOutputChanged)?;
+    if directory_identity(&parent).map_err(|_| ReviewedOutputChanged)?
+        != ancestry_object(actual).map_err(|_| ReviewedOutputChanged)?
+    {
+        return Err(ReviewedOutputChanged);
+    }
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "experimental-library-output"))]
 fn locate_root(path: &Path) -> io::Result<LibraryLocation> {
+    use vaelcrypt_core::{Error, ReviewedWindowsPath, review_windows_path};
+    let reviewed = review_windows_path(path).map_err(|error| match error {
+        Error::Io(error) | Error::ArchiveDestinationIo(error) => error,
+        Error::ArchiveUnsupported(_) => io::ErrorKind::Unsupported.into(),
+        _ => io::ErrorKind::InvalidData.into(),
+    })?;
+    Ok(match reviewed {
+        ReviewedWindowsPath::Directory(dir) => LibraryLocation::Present(Dir::from_std_file(dir)),
+        ReviewedWindowsPath::Missing { ancestor, next } => LibraryLocation::Missing {
+            ancestor: Dir::from_std_file(ancestor),
+            next,
+        },
+        ReviewedWindowsPath::Obstructed {
+            ancestor,
+            next,
+            file,
+        } => LibraryLocation::NonDirectory(Arc::new(Obstruction {
+            ancestor: Dir::from_std_file(ancestor),
+            next,
+            file: File::from_std(file),
+        })),
+    })
+}
+
+#[cfg(not(all(windows, feature = "experimental-library-output")))]
+fn locate_root(path: &Path) -> io::Result<LibraryLocation> {
+    use std::path::Component;
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -591,7 +666,7 @@ fn linked(meta: &Metadata) -> bool {
     {
         use cap_std::fs::MetadataExt as _;
         // Reject all reparse points, including junctions and offline placeholders.
-        meta.file_attributes() & 0x400 != 0
+        meta.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0
     }
     #[cfg(not(windows))]
     {
@@ -726,8 +801,28 @@ fn is_tar(name: &str) -> bool {
     .any(|suffix| name.ends_with(suffix))
 }
 
-fn directory_identity(dir: &Dir) -> io::Result<Object> {
+#[cfg(not(all(windows, feature = "experimental-library-output")))]
+fn directory_identity(dir: &Dir) -> io::Result<HandleObject> {
     dir.dir_metadata().map(|meta| Object::of(&meta))
+}
+
+#[cfg(all(windows, feature = "experimental-library-output"))]
+fn directory_identity(dir: &Dir) -> io::Result<HandleObject> {
+    ancestry_object(&dir.try_clone()?.into_std_file())
+}
+
+fn ancestry_object(file: &std::fs::File) -> io::Result<HandleObject> {
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    return vaelcrypt_core::windows_file_identity(file);
+    #[cfg(not(all(windows, feature = "experimental-library-output")))]
+    directory_identity(&Dir::from_std_file(file.try_clone()?))
+}
+
+fn held_file_identity(file: &File) -> io::Result<HandleObject> {
+    #[cfg(all(windows, feature = "experimental-library-output"))]
+    return vaelcrypt_core::windows_file_identity(&file.try_clone()?.into_std());
+    #[cfg(not(all(windows, feature = "experimental-library-output")))]
+    file.metadata().map(|meta| Object::of(&meta))
 }
 
 fn scan_reviewed_inventory(
@@ -748,7 +843,9 @@ fn scan_reviewed_inventory(
                 {
                     return Err(Problem::Changed);
                 }
-                held
+                // Created Windows handles deny delete sharing during creation.
+                // Keep the freshly revalidated review handle while idle instead.
+                if cfg!(windows) { Arc::new(dir) } else { held }
             } else {
                 Arc::new(dir)
             }
@@ -765,6 +862,7 @@ fn scan_directory(root: Arc<Dir>, stop: &AtomicBool, limit: usize) -> io::Result
         rows: Vec::new(),
         skipped: 0,
         incomplete: 0,
+        unverified_stages: 0,
         unreadable: 0,
         limited: false,
         root_object: directory_identity(&root)?,
@@ -783,8 +881,10 @@ fn scan_directory(root: Arc<Dir>, stop: &AtomicBool, limit: usize) -> io::Result
             continue;
         };
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with(".vaelcrypt-stage-") {
-            result.skipped += 1;
+        if vaelcrypt_core::is_ciphertext_stage_name(&name) {
+            // A reserved spelling is not proof that this instance is ours.
+            // Report it as unverified and leave the entry untouched.
+            result.unverified_stages += 1;
             continue;
         }
         let Ok(metadata) = root.symlink_metadata(&name) else {
@@ -896,23 +996,36 @@ impl State {
             .name("ciphertext-inventory".into())
             .spawn(move || {
                 let result = if create {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(
+                        target_os = "linux",
+                        all(
+                            feature = "experimental-library-output",
+                            any(target_os = "macos", windows)
+                        )
+                    ))]
                     if stop.load(Ordering::Relaxed) {
                         Err(Problem::Create(
                             "Documents creation was interrupted. Refresh to check the folder.",
                         ))
                     } else {
                         vaelcrypt_core::VerifiedCiphertextTarget::create_library(&path)
+                            .map(|file| Some(Arc::new(Dir::from_std_file(file))))
                             .map_err(creation_problem)
                     }
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(
+                        target_os = "linux",
+                        all(
+                            feature = "experimental-library-output",
+                            any(target_os = "macos", windows)
+                        )
+                    )))]
                     Err(Problem::Create(
                         "Native Documents creation is unavailable on this platform.",
                     ))
                 } else {
-                    Ok(())
+                    Ok(reviewed)
                 }
-                .and_then(|()| scan_reviewed_inventory(&path, reviewed, &stop, SCAN_LIMIT));
+                .and_then(|reviewed| scan_reviewed_inventory(&path, reviewed, &stop, SCAN_LIMIT));
                 handle.update(move |s, _| {
                     let docs = &mut s.documents;
                     docs.loading = false;
@@ -999,8 +1112,8 @@ impl State {
             return;
         }
         let same = open_root(path)
-            .and_then(|dir| dir.dir_metadata())
-            .is_ok_and(|meta| Object::of(&meta) == inventory.root_object);
+            .and_then(|dir| directory_identity(&dir))
+            .is_ok_and(|object| object == inventory.root_object);
         docs.notice = if !same {
             Some("The folder changed. Refresh before opening it.")
         } else if open::that_detached(path).is_err() {
@@ -1148,8 +1261,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            (found.incomplete, found.skipped, found.unreadable),
-            (1, 5, 0)
+            (
+                found.incomplete,
+                found.skipped,
+                found.unreadable,
+                found.unverified_stages
+            ),
+            (1, 4, 0, 1)
         );
         fs::write(path.join("Archive.ZIP"), ZIP).unwrap();
         fs::write(path.join("Password.AGE"), AGE).unwrap();
@@ -1570,6 +1688,187 @@ mod tests {
         assert_eq!(original.read_dir().unwrap().count(), 0);
     }
 
+    #[cfg(all(
+        feature = "experimental-library-output",
+        feature = "experimental-private-output",
+        feature = "experimental-archive-output",
+        any(target_os = "macos", windows)
+    ))]
+    #[test]
+    fn portable_documents_checked_worker_uses_default_and_explicit_parents_and_fences_plaintext() {
+        use adapter::{Completion, Failure, Job, Operation, OutputPolicy};
+        use vaelcrypt_core::{KeyKind, VerifiedCiphertextTarget};
+
+        let base = std::env::var_os("VAELCRYPT_TEST_PRIVATE_ROOT")
+            .expect("set VAELCRYPT_TEST_PRIVATE_ROOT to a disposable private native fixture");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("portable-documents-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let fixture = builder.tempdir_in(base).unwrap();
+        let library = fixture.path().join(if cfg!(windows) {
+            "vaelcrypt/data/docs"
+        } else {
+            "vaelcrypt/docs"
+        });
+        let docs = Documents {
+            native_root: Some(library.clone()),
+            root: Some(library.clone()),
+            ..Documents::default()
+        };
+        assert!(
+            LibraryReview::for_documents(&docs)
+                .inspect()
+                .unwrap()
+                .default_problem(&library)
+                .is_some()
+        );
+        assert!(!library.exists());
+        drop(VerifiedCiphertextTarget::create_library(&library).unwrap());
+        let fence = LibraryReview::for_documents(&docs).inspect().unwrap();
+        assert!(fence.default_problem(&library).is_none());
+        let default = OutputPolicy {
+            fence: &fence,
+            selection: None,
+        };
+        let selection = OutputSelection::pin(fixture.path().to_path_buf(), true).unwrap();
+        let explicit = OutputPolicy {
+            fence: &fence,
+            selection: Some(&selection),
+        };
+
+        let identity = fixture.path().join("identity");
+        let recipient = vaelcrypt_core::generate_identity(&identity, KeyKind::Age).unwrap();
+        let input = fixture.path().join("source.txt");
+        fs::write(&input, b"synthetic Rune publication").unwrap();
+        let seal = || Operation::EncryptRecipients(vec![recipient.clone()]);
+        let unseal = || Operation::DecryptIdentity {
+            path: identity.clone(),
+            ssh_passphrase: None,
+        };
+        let published = if cfg!(windows) {
+            Completion::DurabilityUnconfirmed
+        } else {
+            Completion::Saved
+        };
+        let age = library.join("source.txt.age");
+        assert_eq!(
+            adapter::run_checked(
+                Job {
+                    source: input.clone(),
+                    destination: age.clone(),
+                    operation: seal()
+                },
+                None,
+                default,
+                false,
+                |_| {}
+            ),
+            Ok(published),
+        );
+        let tar = library.join("archive.tar.zst.age");
+        assert_eq!(
+            adapter::pack_checked(
+                std::slice::from_ref(&input),
+                &tar,
+                seal(),
+                default,
+                false,
+                |_| {}
+            ),
+            Ok(published),
+        );
+        let zip = library.join("zip-delivery");
+        assert_eq!(
+            adapter::pack_checked(
+                std::slice::from_ref(&input),
+                &zip,
+                seal(),
+                default,
+                true,
+                |_| {}
+            ),
+            Ok(published),
+        );
+        assert_eq!(inventory(&library).unwrap().rows.len(), 3);
+        assert!(!fixture.path().join("source.txt.age").exists());
+        let explicit_age = fixture.path().join("explicit.age");
+        assert_eq!(
+            adapter::run_checked(
+                Job {
+                    source: input.clone(),
+                    destination: explicit_age.clone(),
+                    operation: seal()
+                },
+                None,
+                explicit,
+                false,
+                |_| {}
+            ),
+            Ok(published),
+        );
+        for (archive, source) in [(false, age), (true, tar)] {
+            assert_eq!(
+                adapter::run_checked(
+                    Job {
+                        source: source.clone(),
+                        destination: library.join("blocked"),
+                        operation: unseal()
+                    },
+                    None,
+                    default,
+                    archive,
+                    |_| {}
+                ),
+                Err(Failure::DocumentsDestination),
+            );
+            let restored = fixture
+                .path()
+                .join(if archive { "extracted" } else { "restored.txt" });
+            let result = adapter::run_checked(
+                Job {
+                    source,
+                    destination: restored.clone(),
+                    operation: unseal(),
+                },
+                None,
+                explicit,
+                archive,
+                |_| {},
+            );
+            assert_eq!(
+                result,
+                Ok(if archive {
+                    published
+                } else {
+                    Completion::Saved
+                })
+            );
+            let restored = if archive {
+                restored.join("source.txt")
+            } else {
+                restored
+            };
+            assert_eq!(fs::read(restored).unwrap(), b"synthetic Rune publication");
+        }
+        let secret = library.join("blocked-key");
+        let key_selection = OutputSelection::pin(secret.clone(), false).unwrap();
+        assert_eq!(
+            adapter::generate_checked_identity(
+                &secret,
+                KeyKind::SshEd25519,
+                LibraryReview::for_documents(&docs),
+                &key_selection
+            ),
+            Err(Failure::DocumentsDestination),
+        );
+        assert_eq!(library.read_dir().unwrap().count(), 3);
+        assert!(explicit_age.is_file());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn private_identity_output_cannot_use_either_documents_root() {
@@ -1757,7 +2056,7 @@ mod tests {
         assert_eq!(fs::read(&filename).unwrap(), AGE);
         rt.update(|s, tx| {
             s.start(tx);
-            if vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE {
+            if adapter::PRIVATE_OUTPUT_AVAILABLE {
                 assert!(matches!(s.phase, Phase::Error(message) if message.contains("outside Documents")));
             }
             s.page = Page::Documents;

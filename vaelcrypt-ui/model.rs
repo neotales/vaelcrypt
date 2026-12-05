@@ -312,8 +312,7 @@ impl State {
 
     /// Opt into recipient-only ZIP creation, never ZIP extraction.
     pub(crate) fn toggle_zip_export(&mut self, _: &mut Tx) {
-        if vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE && self.editable() && self.mode == Mode::Encrypt
-        {
+        if adapter::ARCHIVE_OUTPUT_AVAILABLE && self.editable() && self.mode == Mode::Encrypt {
             self.zip_export = !self.zip_export;
             self.archive = false;
             if self.zip_export {
@@ -762,9 +761,9 @@ impl State {
             || self.pending() == 0
             || (self.mode == Mode::Decrypt
                 && if self.archive {
-                    !vaelcrypt_core::ARCHIVE_OUTPUT_AVAILABLE
+                    !adapter::ARCHIVE_OUTPUT_AVAILABLE
                 } else {
-                    !vaelcrypt_core::PRIVATE_FILE_OUTPUT_AVAILABLE
+                    !adapter::PRIVATE_OUTPUT_AVAILABLE
                 })
         {
             return;
@@ -787,9 +786,15 @@ impl State {
             self.phase = Phase::Error(OUTPUT_PARENT_REQUIRED);
             return;
         }
+        if self.documents.native_root.is_none() {
+            self.phase = Phase::Error(
+                "No native Documents path is available to verify the library boundary. No files were processed.",
+            );
+            return;
+        }
         if self.defaults_to_library() && self.documents.root.is_none() {
             self.phase = Phase::Error(
-                "No native Documents path is available. Choose another output; no files were processed.",
+                "Choose an active Documents location or an explicit output. No files were processed.",
             );
             return;
         }
@@ -826,7 +831,7 @@ impl State {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        if !cfg!(target_os = "linux") {
+        if !adapter::VERIFIED_OUTPUT_AVAILABLE {
             self.phase = Phase::Error(
                 "Verified desktop output is unavailable on this platform; no files were processed.",
             );
